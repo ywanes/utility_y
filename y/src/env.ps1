@@ -52,7 +52,7 @@ cd c:/y
 curl.exe -L "https://www.datanucleus.org/downloads/maven2/oracle/ojdbc6/11.2.0.3/ojdbc6-11.2.0.3.jar" -o ojdbc6.jar
 curl.exe -L "https://repo.clojars.org/com/microsoft/sqljdbc4/3.0/sqljdbc4-3.0.jar" -o sqljdbc4-3.0.jar
 curl.exe -L "https://adams.cms.waikato.ac.nz/nexus/repository/public/mysql/mysql-connector-java/8.0.26/mysql-connector-java-8.0.26.jar" -o mysql-connector-java-8.0.26.jar
-curl.exe -L "https://artifacts-oss.talend.com/nexus/content/groups/public/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar" -o postgresql-42.7.5.jar
+curl.exe -L "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar" -o postgresql-42.7.5.jar
 curl.exe -L "https://repo1.maven.org/maven2/com/jcraft/jsch/0.1.55/jsch-0.1.55.jar" -o jsch-0.1.55.jar
 curl.exe -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/Y.java" -o Y.java
 

@@ -5383,7 +5383,7 @@ cat buffer.log
 
     public Connection loadJar_getConnection(String url, String user, String password) throws Exception{
         if ( url.startsWith("jdbc:postgresql:") )
-            return loadJar_getConnection("postgresql-42.7.5.jar", "org.postgresql.Driver", "https://artifacts-oss.talend.com/nexus/content/groups/public/org/postgresql/postgresql/42.7.5/", url, user, password);
+            return loadJar_getConnection("postgresql-42.7.5.jar", "org.postgresql.Driver", "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar", url, user, password);
         return null;
     }
     public Connection loadJar_getConnection(String jar, String className, String indexOfdown, String url, String user, String password) throws Exception{
@@ -5540,9 +5540,9 @@ cat buffer.log
             //System.out.println(e.toString());
             /*
             if ( isWindows() )
-                System.err.println("warming... comando pendente!!\ncurl \"https://artifacts-oss.talend.com/nexus/content/groups/public/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar\" > \"c:\\y\\postgresql-42.7.5.jar\"");
+                System.err.println("warming... comando pendente!!\ncurl \"https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar\" > \"c:\\y\\postgresql-42.7.5.jar\"");
             else
-                System.err.println("warming... comando pendente!!\ncurl https://artifacts-oss.talend.com/nexus/content/groups/public/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar > /opt/y/postgresql-42.7.5.jar");
+                System.err.println("warming... comando pendente!!\ncurl https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar > /opt/y/postgresql-42.7.5.jar");
             */
         }                
     }	
