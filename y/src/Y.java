@@ -2608,10 +2608,18 @@ cat buffer.log
             winget(args);
             return;
         }
+        if ( args[0].equals("vnc") ){
+            args=removeParm(0, args);
+            try{
+                new VncClient().main(args);
+            }catch(Exception e){
+                erroFatal(e);
+            }
+            return;
+        }
         if ( args[0].equals("services") ){
             args=removeParm(0, args);
-            new Service(args);
-            //winget(args);
+            new Service(args);            
             return;
         }
         if ( args[0].equals("update") || args[0].equals("u") ){
@@ -52006,6 +52014,773 @@ exit 0
 }
 //</editor-fold>
 
+//<editor-fold desc="VncClient">
+class VncClient extends javax.swing.JPanel implements Runnable,
+        java.awt.event.KeyListener, java.awt.event.MouseListener,
+        java.awt.event.MouseMotionListener, java.awt.event.MouseWheelListener,
+        java.awt.event.ComponentListener, java.awt.event.WindowFocusListener {
+    private final java.net.Socket sock;
+    private final java.io.DataInputStream in;
+    private final java.io.OutputStream out;
+    private final Object fbLock = new Object();
+    private java.awt.image.BufferedImage img;
+    private int[] pix;
+    private volatile int fbW, fbH;
+    private String vmName = "VM";
+    private javax.swing.JFrame frame;
+    private volatile boolean running = true;
+    private volatile boolean extResize, xvpOk, extClip;
+    private boolean userSized;
+    private double scale = 1;
+    private int offX, offY, buttons, lastX, lastY;
+    private final boolean[] pressed = new boolean[256];
+    private final javax.swing.Timer resizeTimer;
+    private volatile String lastClip;
+    private final String cliPassword;
+    VncClient() {
+        sock = null;
+        in = null;
+        out = null;
+        resizeTimer = null;
+        cliPassword = null;
+    }
+    private VncClient(String host, int port, String password) throws java.io.IOException {
+        cliPassword = password;
+        sock = new java.net.Socket(host, port);
+        sock.setTcpNoDelay(true);
+        in = new java.io.DataInputStream(new java.io.BufferedInputStream(sock.getInputStream(), 1 << 16));
+        out = sock.getOutputStream();
+        resizeTimer = new javax.swing.Timer(400, e -> requestGuestSize());
+        resizeTimer.setRepeats(false);
+        handshake();
+    }
+    private void handshake() throws java.io.IOException {
+        byte[] ver = new byte[12];
+        in.readFully(ver);
+        if (!new String(ver, java.nio.charset.StandardCharsets.US_ASCII).startsWith("RFB ")) {
+            throw new java.io.IOException("a porta nao e um servidor VNC");
+        }
+        send("RFB 003.008\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        int n = in.readUnsignedByte();
+        if (n == 0) {
+            byte[] r = new byte[in.readInt()];
+            in.readFully(r);
+            throw new java.io.IOException("o servidor recusou: " + new String(r, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        boolean none = false, vncAuth = false;
+        for (int i = 0; i < n; i++) {
+            int t = in.readUnsignedByte();
+            none |= t == 1;
+            vncAuth |= t == 2;
+        }
+        if (none) {
+            send(new byte[] { 1 });
+        } else if (vncAuth) {
+            send(new byte[] { 2 });
+            byte[] challenge = new byte[16];
+            in.readFully(challenge);
+            send(vncResponse(challenge, askPassword()));
+        } else {
+            throw new java.io.IOException("a VM exige TLS ou outro tipo de autenticacao nao suportado");
+        }
+        if (in.readInt() != 0) {
+            throw new java.io.IOException(vncAuth ? "senha incorreta" : "falha na autenticacao");
+        }
+        send(new byte[] { 1 });
+        fbW = in.readUnsignedShort();
+        fbH = in.readUnsignedShort();
+        skip(16);
+        byte[] nm = new byte[in.readInt()];
+        in.readFully(nm);
+        if (nm.length > 0) {
+            vmName = new String(nm, java.nio.charset.StandardCharsets.UTF_8);
+        }
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(20);
+        b.put((byte) 0).put(new byte[3]);
+        b.put((byte) 32).put((byte) 24).put((byte) 0).put((byte) 1);
+        b.putShort((short) 255).putShort((short) 255).putShort((short) 255);
+        b.put((byte) 16).put((byte) 8).put((byte) 0).put(new byte[3]);
+        send(b.array());
+        int[] enc = { 0, -308, -223, -258, -309, 0xC0A1E5CE };
+        b = java.nio.ByteBuffer.allocate(4 + 4 * enc.length);
+        b.put((byte) 2).put((byte) 0).putShort((short) enc.length);
+        for (int e : enc) {
+            b.putInt(e);
+        }
+        send(b.array());
+        newImage(fbW, fbH);
+    }
+    private byte[] vncResponse(byte[] challenge, String password) throws java.io.IOException {
+        byte[] key = new byte[8];
+        byte[] pw = password.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        for (int i = 0; i < 8 && i < pw.length; i++) {
+            key[i] = (byte) (Integer.reverse(pw[i] & 0xFF) >>> 24);
+        }
+        try {
+            javax.crypto.Cipher des = javax.crypto.Cipher.getInstance("DES/ECB/NoPadding");
+            des.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "DES"));
+            return des.doFinal(challenge);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new java.io.IOException("DES indisponivel neste Java: " + e.getMessage());
+        }
+    }
+    private String askPassword() throws java.io.IOException {
+        if (cliPassword != null) {
+            return cliPassword;
+        }
+        String env = System.getenv("QEMUVIEW_SENHA");
+        if (env != null) {
+            return env;
+        }
+        javax.swing.JPasswordField field = new javax.swing.JPasswordField(12);
+        int[] answer = { javax.swing.JOptionPane.CANCEL_OPTION };
+        try {
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                javax.swing.Timer focus = new javax.swing.Timer(150, e -> field.requestFocusInWindow());
+                focus.setRepeats(false);
+                focus.start();
+                answer[0] = javax.swing.JOptionPane.showConfirmDialog(null, field, "Senha da VM",
+                        javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.PLAIN_MESSAGE);
+            });
+        } catch (Exception e) {
+            throw new java.io.IOException("nao foi possivel pedir a senha");
+        }
+        if (answer[0] != javax.swing.JOptionPane.OK_OPTION) {
+            throw new java.io.IOException("conexao cancelada");
+        }
+        return new String(field.getPassword());
+    }
+    private void send(byte[] b) {
+        synchronized (out) {
+            try {
+                out.write(b);
+                out.flush();
+            } catch (java.io.IOException e) {
+            }
+        }
+    }
+    private void skip(int n) throws java.io.IOException {
+        byte[] tmp = new byte[Math.min(Math.max(n, 1), 8192)];
+        while (n > 0) {
+            int k = Math.min(n, tmp.length);
+            in.readFully(tmp, 0, k);
+            n -= k;
+        }
+    }
+    private void requestUpdate(boolean incremental) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(10);
+        b.put((byte) 3).put((byte) (incremental ? 1 : 0));
+        b.putShort((short) 0).putShort((short) 0).putShort((short) fbW).putShort((short) fbH);
+        send(b.array());
+    }
+    private void newImage(int w, int h) {
+        synchronized (fbLock) {
+            fbW = w;
+            fbH = h;
+            img = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            pix = ((java.awt.image.DataBufferInt) img.getRaster().getDataBuffer()).getData();
+        }
+        if (frame != null) {
+            javax.swing.SwingUtilities.invokeLater(this::fitWindow);
+        }
+    }
+    public void run() {
+        try {
+            requestUpdate(false);
+            while (running) {
+                int type = in.readUnsignedByte();
+                if (type == 0) {
+                    in.readUnsignedByte();
+                    int rects = in.readUnsignedShort();
+                    for (int r = 0; r < rects; r++) {
+                        int x = in.readUnsignedShort(), y = in.readUnsignedShort();
+                        int w = in.readUnsignedShort(), h = in.readUnsignedShort();
+                        int enc = in.readInt();
+                        if (enc == 0) {
+                            readRaw(x, y, w, h);
+                        } else if (enc == -223) {
+                            newImage(w, h);
+                        } else if (enc == -308) {
+                            int screens = in.readUnsignedByte();
+                            skip(3 + 16 * screens);
+                            extResize = true;
+                            if (w != fbW || h != fbH) {
+                                newImage(w, h);
+                            }
+                        } else if (enc != -258) {
+                            throw new java.io.IOException("codificacao inesperada " + enc);
+                        }
+                    }
+                    repaint();
+                    requestUpdate(true);
+                } else if (type == 1) {
+                    skip(3);
+                    skip(in.readUnsignedShort() * 6);
+                } else if (type == 2) {
+                    java.awt.Toolkit.getDefaultToolkit().beep();
+                } else if (type == 3) {
+                    skip(3);
+                    int len = in.readInt();
+                    if (len >= 0) {
+                        skip(len);
+                    } else {
+                        byte[] d = new byte[-len];
+                        in.readFully(d);
+                        onExtClipboard(d);
+                    }
+                } else if (type == 250) {
+                    skip(2);
+                    int code = in.readUnsignedByte();
+                    if (code == 1) {
+                        xvpOk = true;
+                    } else {
+                        message("A VM recusou o comando de energia.");
+                    }
+                } else {
+                    throw new java.io.IOException("mensagem desconhecida " + type);
+                }
+            }
+        } catch (Exception e) {
+            if (running) {
+                running = false;
+                System.err.println("A conexao com a VM foi encerrada (a VM foi desligada?).");
+                System.exit(0);
+            }
+        }
+    }
+    private void readRaw(int x, int y, int w, int h) throws java.io.IOException {
+        byte[] row = new byte[w * 4];
+        for (int yy = 0; yy < h; yy++) {
+            in.readFully(row);
+            synchronized (fbLock) {
+                if (y + yy >= fbH || x + w > fbW) {
+                    continue;
+                }
+                int o = (y + yy) * fbW + x;
+                for (int i = 0, k = 0; i < w; i++, k += 4) {
+                    pix[o + i] = (row[k + 2] & 255) << 16 | (row[k + 1] & 255) << 8 | (row[k] & 255);
+                }
+            }
+        }
+    }
+    private void buildUi() {
+        frame = new javax.swing.JFrame("VncClient - " + vmName);
+        frame.setDefaultCloseOperation(javax.swing.WindowConstants.EXIT_ON_CLOSE);
+        javax.swing.JToolBar bar = new javax.swing.JToolBar();
+        bar.setFloatable(false);
+        bar.add(button("Desligar", () -> power(2, "Enviar sinal de desligamento (ACPI) para a VM?")));
+        bar.add(button("Reset", () -> power(4, "Reiniciar a VM a forca (reset)? Dados nao salvos serao perdidos.")));
+        bar.add(button("Ctrl+Alt+Del", this::ctrlAltDel));
+        bar.add(button("Colar digitando", this::typeClipboard));
+        setBackground(java.awt.Color.BLACK);
+        setFocusable(true);
+        setFocusTraversalKeysEnabled(false);
+        addKeyListener(this);
+        addMouseListener(this);
+        addMouseMotionListener(this);
+        addMouseWheelListener(this);
+        addComponentListener(this);
+        frame.addWindowFocusListener(this);
+        frame.add(bar, java.awt.BorderLayout.NORTH);
+        frame.add(this, java.awt.BorderLayout.CENTER);
+        setPreferredSize(new java.awt.Dimension(fbW, fbH));
+        frame.pack();
+        frame.setLocationRelativeTo(null);
+        frame.setVisible(true);
+        requestFocusInWindow();
+    }
+    private javax.swing.JButton button(String text, Runnable action) {
+        javax.swing.JButton b = new javax.swing.JButton(text);
+        b.setFocusable(false);
+        b.addActionListener(e -> {
+            action.run();
+            requestFocusInWindow();
+        });
+        return b;
+    }
+    private void fitWindow() {
+        if (!userSized || !extResize) {
+            setPreferredSize(new java.awt.Dimension(fbW, fbH));
+            frame.pack();
+        }
+        repaint();
+    }
+    protected void paintComponent(java.awt.Graphics g) {
+        super.paintComponent(g);
+        synchronized (fbLock) {
+            scale = Math.min((double) getWidth() / fbW, (double) getHeight() / fbH);
+            int dw = (int) Math.round(fbW * scale), dh = (int) Math.round(fbH * scale);
+            offX = (getWidth() - dw) / 2;
+            offY = (getHeight() - dh) / 2;
+            ((java.awt.Graphics2D) g).setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+                    java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.drawImage(img, offX, offY, dw, dh, null);
+        }
+    }
+    private void requestGuestSize() {
+        int w = getWidth() & ~7, h = getHeight();
+        if (!extResize || w < 320 || h < 200 || (w == fbW && h == fbH)) {
+            return;
+        }
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(24);
+        b.put((byte) 251).put((byte) 0).putShort((short) w).putShort((short) h);
+        b.put((byte) 1).put((byte) 0);
+        b.putInt(0).putShort((short) 0).putShort((short) 0).putShort((short) w).putShort((short) h).putInt(0);
+        send(b.array());
+    }
+    private void message(String text) {
+        System.err.println(text.replace("\n", " "));
+    }
+    private void power(int action, String question) {
+        if (!xvpOk) {
+            message("Comando de energia indisponivel.\nInicie a VM com -vnc 127.0.0.1:N,power-control=on");
+            return;
+        }
+        if (javax.swing.JOptionPane.showConfirmDialog(frame, question, "VncClient",
+                javax.swing.JOptionPane.YES_NO_OPTION) == javax.swing.JOptionPane.YES_OPTION) {
+            send(new byte[] { (byte) 250, 0, 1, (byte) action });
+        }
+    }
+    private void onExtClipboard(byte[] d) {
+        int flags = (d[0] & 255) << 24 | (d[1] & 255) << 16 | (d[2] & 255) << 8 | (d[3] & 255);
+        boolean text = (flags & 1) != 0;
+        if ((flags & (1 << 24)) != 0) {
+            extClip = true;
+            javax.swing.SwingUtilities.invokeLater(this::announceHostClipboard);
+            return;
+        }
+        if ((flags & (1 << 27)) != 0 && text) {
+            sendClip((1 << 25) | 1, null);
+        }
+        if ((flags & (1 << 28)) != 0 && text) {
+            try {
+                java.util.zip.Inflater inf = new java.util.zip.Inflater();
+                inf.setInput(d, 4, d.length - 4);
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                while (!inf.finished()) {
+                    int k = inf.inflate(buf);
+                    if (k == 0 && (inf.needsInput() || inf.needsDictionary())) {
+                        break;
+                    }
+                    bo.write(buf, 0, k);
+                }
+                inf.end();
+                byte[] p = bo.toByteArray();
+                int size = (p[0] & 255) << 24 | (p[1] & 255) << 16 | (p[2] & 255) << 8 | (p[3] & 255);
+                String s = new String(p, 4, Math.min(size, p.length - 4), java.nio.charset.StandardCharsets.UTF_8);
+                int end = s.length();
+                while (end > 0 && s.charAt(end - 1) == 0) {
+                    end--;
+                }
+                String t = s.substring(0, end);
+                lastClip = t;
+                javax.swing.SwingUtilities.invokeLater(() -> java.awt.Toolkit.getDefaultToolkit()
+                        .getSystemClipboard().setContents(new java.awt.datatransfer.StringSelection(t), null));
+            } catch (Exception e) {
+            }
+        }
+        if ((flags & (1 << 25)) != 0 && text && lastClip != null) {
+            sendClip((1 << 28) | 1, lastClip);
+        }
+    }
+    private void sendClip(int flags, String text) {
+        byte[] data = new byte[0];
+        if (text != null) {
+            byte[] t = (text + "\0").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.nio.ByteBuffer p = java.nio.ByteBuffer.allocate(4 + t.length);
+            p.putInt(t.length).put(t);
+            java.util.zip.Deflater df = new java.util.zip.Deflater();
+            df.setInput(p.array());
+            df.finish();
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            while (!df.finished()) {
+                bo.write(buf, 0, df.deflate(buf));
+            }
+            df.end();
+            data = bo.toByteArray();
+        }
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(12 + data.length);
+        b.put((byte) 6).put(new byte[3]).putInt(-(4 + data.length)).putInt(flags).put(data);
+        send(b.array());
+    }
+    private String hostClipboard() {
+        try {
+            return (String) java.awt.Toolkit.getDefaultToolkit().getSystemClipboard()
+                    .getData(java.awt.datatransfer.DataFlavor.stringFlavor);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+    private void announceHostClipboard() {
+        String t = hostClipboard();
+        if (extClip && t != null && !t.equals(lastClip)) {
+            lastClip = t;
+            sendClip((1 << 27) | 1, null);
+        }
+    }
+    private void typeClipboard() {
+        String t = hostClipboard();
+        if (t == null || t.isEmpty()) {
+            return;
+        }
+        releaseAll();
+        new Thread(() -> {
+            for (char c : t.toCharArray()) {
+                for (int k : abntSequence(c)) {
+                    boolean shift = (k & 0x100) != 0;
+                    if (shift) {
+                        sendXt(0x2A, true);
+                    }
+                    sendXt(k & 0xFF, true);
+                    sendXt(k & 0xFF, false);
+                    if (shift) {
+                        sendXt(0x2A, false);
+                    }
+                    try {
+                        Thread.sleep(8);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        }, "digitar").start();
+    }
+    private int[] abntSequence(char c) {
+        int k = abntKey(c);
+        if (k > 0) {
+            return new int[] { k };
+        }
+        switch (c) {
+            case '\u00B4': return new int[] { 0x1A, 0x39 };
+            case '`': return new int[] { 0x1A | 0x100, 0x39 };
+            case '~': return new int[] { 0x28, 0x39 };
+            case '^': return new int[] { 0x28 | 0x100, 0x39 };
+            case '\u00A8': return new int[] { 0x07 | 0x100, 0x39 };
+            default: break;
+        }
+        String nfd = java.text.Normalizer.normalize(String.valueOf(c), java.text.Normalizer.Form.NFD);
+        if (nfd.length() == 2) {
+            int base = abntKey(nfd.charAt(0));
+            int dead;
+            switch (nfd.charAt(1)) {
+                case '\u0301': dead = 0x1A; break;
+                case '\u0300': dead = 0x1A | 0x100; break;
+                case '\u0302': dead = 0x28 | 0x100; break;
+                case '\u0303': dead = 0x28; break;
+                case '\u0308': dead = 0x07 | 0x100; break;
+                default: dead = 0;
+            }
+            if (base > 0 && dead > 0) {
+                return new int[] { dead, base };
+            }
+        }
+        return new int[0];
+    }
+    private int abntKey(char c) {
+        String row1 = "qwertyuiop", row2 = "asdfghjkl", row3 = "zxcvbnm";
+        char lc = Character.toLowerCase(c);
+        int shift = Character.isUpperCase(c) ? 0x100 : 0;
+        if (row1.indexOf(lc) >= 0) return (0x10 + row1.indexOf(lc)) | shift;
+        if (row2.indexOf(lc) >= 0) return (0x1E + row2.indexOf(lc)) | shift;
+        if (row3.indexOf(lc) >= 0) return (0x2C + row3.indexOf(lc)) | shift;
+        if (c >= '1' && c <= '9') return 0x02 + (c - '1');
+        String sym = "!@#$%\u0000&*()";
+        if (c != 0 && sym.indexOf(c) >= 0) return (0x02 + sym.indexOf(c)) | 0x100;
+        switch (c) {
+            case '0': return 0x0B;
+            case ' ': return 0x39;
+            case '\n': return 0x1C;
+            case '\t': return 0x0F;
+            case '-': return 0x0C;
+            case '_': return 0x0C | 0x100;
+            case '=': return 0x0D;
+            case '+': return 0x0D | 0x100;
+            case '\'': return 0x29;
+            case '"': return 0x29 | 0x100;
+            case '[': return 0x1B;
+            case '{': return 0x1B | 0x100;
+            case ']': return 0x2B;
+            case '}': return 0x2B | 0x100;
+            case '\u00E7': return 0x27;
+            case '\u00C7': return 0x27 | 0x100;
+            case '\\': return 0x56;
+            case '|': return 0x56 | 0x100;
+            case ',': return 0x33;
+            case '<': return 0x33 | 0x100;
+            case '.': return 0x34;
+            case '>': return 0x34 | 0x100;
+            case ';': return 0x35;
+            case ':': return 0x35 | 0x100;
+            case '/': return 0x73;
+            case '?': return 0x73 | 0x100;
+            default: return 0;
+        }
+    }
+    private void sendXt(int code, boolean down) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(12);
+        b.put((byte) 255).put((byte) 0).putShort((short) (down ? 1 : 0)).putInt(0).putInt(code);
+        send(b.array());
+    }
+    private void releaseAll() {
+        for (int i = 0; i < pressed.length; i++) {
+            if (pressed[i]) {
+                pressed[i] = false;
+                sendXt(i, false);
+            }
+        }
+    }
+    private void ctrlAltDel() {
+        releaseAll();
+        sendXt(0x1D, true);
+        sendXt(0x38, true);
+        sendXt(0xD3, true);
+        sendXt(0xD3, false);
+        sendXt(0x38, false);
+        sendXt(0x1D, false);
+    }
+    public void keyPressed(java.awt.event.KeyEvent e) {
+        key(e, true);
+    }
+    public void keyReleased(java.awt.event.KeyEvent e) {
+        key(e, false);
+    }
+    public void keyTyped(java.awt.event.KeyEvent e) {
+        e.consume();
+    }
+    private void key(java.awt.event.KeyEvent e, boolean down) {
+        e.consume();
+        int vk = e.getKeyCode();
+        if (down && e.isControlDown() && e.isAltDown()) {
+            if (vk == java.awt.event.KeyEvent.VK_END) {
+                sendXt(0xD3, true);
+                sendXt(0xD3, false);
+                return;
+            }
+            if (vk == java.awt.event.KeyEvent.VK_V) {
+                typeClipboard();
+                return;
+            }
+        }
+        int xt = xtCode(e);
+        if (xt == 0 || (!down && !pressed[xt])) {
+            return;
+        }
+        pressed[xt] = down;
+        sendXt(xt, down);
+    }
+    private int xtCode(java.awt.event.KeyEvent e) {
+        int vk = e.getKeyCode(), loc = e.getKeyLocation();
+        long sc = 0;
+        String ps = e.paramString();
+        int i = ps.indexOf(",scancode=");
+        if (i >= 0) {
+            int j = i + 10, k = j;
+            while (k < ps.length() && Character.isDigit(ps.charAt(k))) {
+                k++;
+            }
+            if (k > j) {
+                sc = Long.parseLong(ps.substring(j, k));
+            }
+        }
+        if (sc > 0 && sc < 0x80) {
+            boolean ext = vk == java.awt.event.KeyEvent.VK_DIVIDE
+                    || vk == java.awt.event.KeyEvent.VK_WINDOWS
+                    || vk == java.awt.event.KeyEvent.VK_CONTEXT_MENU
+                    || vk == java.awt.event.KeyEvent.VK_PRINTSCREEN
+                    || vk == java.awt.event.KeyEvent.VK_ALT_GRAPH
+                    || (vk == java.awt.event.KeyEvent.VK_ENTER && loc == java.awt.event.KeyEvent.KEY_LOCATION_NUMPAD)
+                    || ((vk == java.awt.event.KeyEvent.VK_CONTROL || vk == java.awt.event.KeyEvent.VK_ALT)
+                        && loc == java.awt.event.KeyEvent.KEY_LOCATION_RIGHT)
+                    || (isNavKey(vk) && loc != java.awt.event.KeyEvent.KEY_LOCATION_NUMPAD);
+            return ext ? (int) sc | 0x80 : (int) sc;
+        }
+        return vkToXt(vk, loc);
+    }
+    private boolean isNavKey(int vk) {
+        return vk == java.awt.event.KeyEvent.VK_UP || vk == java.awt.event.KeyEvent.VK_DOWN
+                || vk == java.awt.event.KeyEvent.VK_LEFT || vk == java.awt.event.KeyEvent.VK_RIGHT
+                || vk == java.awt.event.KeyEvent.VK_HOME || vk == java.awt.event.KeyEvent.VK_END
+                || vk == java.awt.event.KeyEvent.VK_PAGE_UP || vk == java.awt.event.KeyEvent.VK_PAGE_DOWN
+                || vk == java.awt.event.KeyEvent.VK_INSERT || vk == java.awt.event.KeyEvent.VK_DELETE;
+    }
+    private int vkToXt(int vk, int loc) {
+        boolean right = loc == java.awt.event.KeyEvent.KEY_LOCATION_RIGHT;
+        if (vk >= java.awt.event.KeyEvent.VK_A && vk <= java.awt.event.KeyEvent.VK_Z) {
+            return abntKey((char) ('a' + vk - java.awt.event.KeyEvent.VK_A));
+        }
+        if (vk >= java.awt.event.KeyEvent.VK_1 && vk <= java.awt.event.KeyEvent.VK_9) {
+            return 0x02 + vk - java.awt.event.KeyEvent.VK_1;
+        }
+        if (vk >= java.awt.event.KeyEvent.VK_F1 && vk <= java.awt.event.KeyEvent.VK_F10) {
+            return 0x3B + vk - java.awt.event.KeyEvent.VK_F1;
+        }
+        if (vk >= java.awt.event.KeyEvent.VK_NUMPAD0 && vk <= java.awt.event.KeyEvent.VK_NUMPAD9) {
+            return new int[] { 0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49 }
+                    [vk - java.awt.event.KeyEvent.VK_NUMPAD0];
+        }
+        switch (vk) {
+            case java.awt.event.KeyEvent.VK_0: return 0x0B;
+            case java.awt.event.KeyEvent.VK_F11: return 0x57;
+            case java.awt.event.KeyEvent.VK_F12: return 0x58;
+            case java.awt.event.KeyEvent.VK_ENTER:
+                return loc == java.awt.event.KeyEvent.KEY_LOCATION_NUMPAD ? 0x9C : 0x1C;
+            case java.awt.event.KeyEvent.VK_ESCAPE: return 0x01;
+            case java.awt.event.KeyEvent.VK_BACK_SPACE: return 0x0E;
+            case java.awt.event.KeyEvent.VK_TAB: return 0x0F;
+            case java.awt.event.KeyEvent.VK_SPACE: return 0x39;
+            case java.awt.event.KeyEvent.VK_MINUS: return 0x0C;
+            case java.awt.event.KeyEvent.VK_EQUALS: return 0x0D;
+            case java.awt.event.KeyEvent.VK_OPEN_BRACKET: return 0x1A;
+            case java.awt.event.KeyEvent.VK_CLOSE_BRACKET: return 0x1B;
+            case java.awt.event.KeyEvent.VK_BACK_SLASH: return 0x2B;
+            case java.awt.event.KeyEvent.VK_SEMICOLON: return 0x27;
+            case java.awt.event.KeyEvent.VK_QUOTE: return 0x28;
+            case java.awt.event.KeyEvent.VK_BACK_QUOTE: return 0x29;
+            case java.awt.event.KeyEvent.VK_COMMA: return 0x33;
+            case java.awt.event.KeyEvent.VK_PERIOD: return 0x34;
+            case java.awt.event.KeyEvent.VK_SLASH: return 0x35;
+            case java.awt.event.KeyEvent.VK_DEAD_ACUTE: return 0x1A;
+            case java.awt.event.KeyEvent.VK_DEAD_TILDE: return 0x28;
+            case java.awt.event.KeyEvent.VK_CAPS_LOCK: return 0x3A;
+            case java.awt.event.KeyEvent.VK_NUM_LOCK: return 0x45;
+            case java.awt.event.KeyEvent.VK_SCROLL_LOCK: return 0x46;
+            case java.awt.event.KeyEvent.VK_PRINTSCREEN: return 0xB7;
+            case java.awt.event.KeyEvent.VK_MULTIPLY: return 0x37;
+            case java.awt.event.KeyEvent.VK_SUBTRACT: return 0x4A;
+            case java.awt.event.KeyEvent.VK_ADD: return 0x4E;
+            case java.awt.event.KeyEvent.VK_DECIMAL: return 0x53;
+            case java.awt.event.KeyEvent.VK_DIVIDE: return 0xB5;
+            case java.awt.event.KeyEvent.VK_UP: return 0xC8;
+            case java.awt.event.KeyEvent.VK_DOWN: return 0xD0;
+            case java.awt.event.KeyEvent.VK_LEFT: return 0xCB;
+            case java.awt.event.KeyEvent.VK_RIGHT: return 0xCD;
+            case java.awt.event.KeyEvent.VK_HOME: return 0xC7;
+            case java.awt.event.KeyEvent.VK_END: return 0xCF;
+            case java.awt.event.KeyEvent.VK_PAGE_UP: return 0xC9;
+            case java.awt.event.KeyEvent.VK_PAGE_DOWN: return 0xD1;
+            case java.awt.event.KeyEvent.VK_INSERT: return 0xD2;
+            case java.awt.event.KeyEvent.VK_DELETE: return 0xD3;
+            case java.awt.event.KeyEvent.VK_SHIFT: return right ? 0x36 : 0x2A;
+            case java.awt.event.KeyEvent.VK_CONTROL: return right ? 0x9D : 0x1D;
+            case java.awt.event.KeyEvent.VK_ALT: return right ? 0xB8 : 0x38;
+            case java.awt.event.KeyEvent.VK_ALT_GRAPH: return 0xB8;
+            case java.awt.event.KeyEvent.VK_WINDOWS: return right ? 0xDC : 0xDB;
+            case java.awt.event.KeyEvent.VK_CONTEXT_MENU: return 0xDD;
+            default: return 0;
+        }
+    }
+    private void pointer(int x, int y) {
+        lastX = Math.max(0, Math.min(fbW - 1, (int) ((x - offX) / scale)));
+        lastY = Math.max(0, Math.min(fbH - 1, (int) ((y - offY) / scale)));
+        sendPointer(buttons);
+    }
+    private void sendPointer(int mask) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(6);
+        b.put((byte) 5).put((byte) mask).putShort((short) lastX).putShort((short) lastY);
+        send(b.array());
+    }
+    private int buttonBit(java.awt.event.MouseEvent e) {
+        switch (e.getButton()) {
+            case java.awt.event.MouseEvent.BUTTON1: return 1;
+            case java.awt.event.MouseEvent.BUTTON2: return 2;
+            case java.awt.event.MouseEvent.BUTTON3: return 4;
+            default: return 0;
+        }
+    }
+    public void mousePressed(java.awt.event.MouseEvent e) {
+        requestFocusInWindow();
+        buttons |= buttonBit(e);
+        pointer(e.getX(), e.getY());
+    }
+    public void mouseReleased(java.awt.event.MouseEvent e) {
+        buttons &= ~buttonBit(e);
+        pointer(e.getX(), e.getY());
+    }
+    public void mouseMoved(java.awt.event.MouseEvent e) {
+        pointer(e.getX(), e.getY());
+    }
+    public void mouseDragged(java.awt.event.MouseEvent e) {
+        pointer(e.getX(), e.getY());
+    }
+    public void mouseWheelMoved(java.awt.event.MouseWheelEvent e) {
+        int bit = e.getWheelRotation() < 0 ? 8 : 16;
+        for (int i = 0; i < Math.max(1, Math.abs(e.getWheelRotation())); i++) {
+            sendPointer(buttons | bit);
+            sendPointer(buttons);
+        }
+    }
+    public void mouseClicked(java.awt.event.MouseEvent e) { }
+    public void mouseEntered(java.awt.event.MouseEvent e) { }
+    public void mouseExited(java.awt.event.MouseEvent e) { }
+    public void componentResized(java.awt.event.ComponentEvent e) {
+        repaint();
+        if (getWidth() == fbW && getHeight() == fbH) {
+            return;
+        }
+        userSized = true;
+        resizeTimer.restart();
+    }
+    public void componentMoved(java.awt.event.ComponentEvent e) { }
+    public void componentShown(java.awt.event.ComponentEvent e) { }
+    public void componentHidden(java.awt.event.ComponentEvent e) { }
+    public void windowGainedFocus(java.awt.event.WindowEvent e) {
+        announceHostClipboard();
+    }
+    public void windowLostFocus(java.awt.event.WindowEvent e) {
+        releaseAll();
+    }
+    public static void main(String[] args) throws Exception {
+        int first = args.length > 0 && args[0].equals("vnc") ? 1 : 0;
+        int count = args.length - first;
+        String vnc = count > 0 ? args[first] : "127.0.0.1:5900";
+        String password = count > 1 ? args[first + 1] : null;
+        String addr = vnc.split(",")[0];
+        int colon = addr.lastIndexOf(':');
+        String host = colon > 0 ? addr.substring(0, colon) : "127.0.0.1";
+        String num = colon >= 0 ? addr.substring(colon + 1) : "";
+        if (count == 0 || count > 2 || vnc.startsWith("-") || !num.matches("\\d+")) {
+            System.out.print("""
+                Uso:
+                    y vnc 127.0.0.1:5901
+                    y vnc 127.0.0.1:5901 SuaSenha
+                Iniciar a VM no QEMU:
+                    sem senha   qemu-system-x86_64 ... -display none -usb -device usb-tablet -vnc 127.0.0.1:0,power-control=on
+                    com senha   qemu-system-x86_64 ... -display none -usb -device usb-tablet -object secret,id=SuaSenhaNaoEhAqui,data=SuaSenha -vnc 127.0.0.1:0,power-control=on,password-secret=SuaSenhaNaoEhAqui
+                    com senha   qemu-system-x86_64 ... -display none -usb -device usb-tablet -object secret,id=SuaSenhaNaoEhAqui,data=SuaSenha -vnc 127.0.0.1:0,to=99,power-control=on,password-secret=SuaSenhaNaoEhAqui
+                    obs: 0 é 5900
+                	obs2: to=99 procura entre 5900 e 5999
+                Agente (programa instalado dentro da VM que sincroniza a area de transferencia com o computador; so texto, arquivos e pastas nao):
+                    QEMU        qemu-system-x86_64 ... -chardev qemu-vdagent,id=vda,clipboard=on -device virtio-serial-pci -device virtserialport,chardev=vda,name=com.redhat.spice.0
+                    VM Windows  rode dentro da VM: winget install --id RedHat.VirtIO -e   (depois reinicie a VM)
+                    VM Ubuntu   rode dentro da VM: sudo apt install -y spice-vdagent   (depois saia e entre de novo na sessao)
+                Atalhos:
+                    Ctrl+C / Ctrl+V   copia e cola texto entre o computador e a VM (precisa do agente)
+                    Ctrl+Alt+V        digita na VM o texto copiado no computador, tecla por tecla (nao precisa do agente)
+                    Ctrl+Alt+End      envia Ctrl+Alt+Del para a VM
+                """);
+            return;
+        }
+        int display = Integer.parseInt(num);
+        int port = display < 100 ? 5900 + display : display;
+        VncClient view;
+        try {
+            view = new VncClient(host, port, password);
+        } catch (Exception e) {
+            System.err.println("Nao foi possivel conectar em " + host + ":" + port + ": " + e.getMessage());
+            if (e instanceof java.net.ConnectException) {
+                System.err.println("A VM esta rodando? Porta " + port + " = -vnc " + host + ":" + (port - 5900) + " no QEMU");
+            }
+            System.exit(1);
+            return;
+        }
+        javax.swing.SwingUtilities.invokeAndWait(view::buildUi);
+        new Thread(view, "vnc").start();
+    }
+}
+//</editor-fold>
+
 //<editor-fold desc="Qemu">
 class Qemu {
     public static void main(String[] args) throws Exception {
@@ -55633,6 +56408,7 @@ usage:
   [y cotacao]
   [y pdf]
   [y winget]
+  [y vnc]
   [y services]
   [y [update|u]]
   [y help]
@@ -57052,6 +57828,24 @@ Exemplos...
             https://winaero.com/download-universal-watermark-disabler/
     ativar windows e office:
         powershell adm -> irm https://get.activated.win | iex
+[y vnc]
+    Uso:
+        y vnc 127.0.0.1:5901
+        y vnc 127.0.0.1:5901 SuaSenha
+    Iniciar a VM no QEMU:
+        sem senha   qemu-system-x86_64 ... -display none -usb -device usb-tablet -vnc 127.0.0.1:0,power-control=on
+        com senha   qemu-system-x86_64 ... -display none -usb -device usb-tablet -object secret,id=SuaSenhaNaoEhAqui,data=SuaSenha -vnc 127.0.0.1:0,power-control=on,password-secret=SuaSenhaNaoEhAqui
+        com senha   qemu-system-x86_64 ... -display none -usb -device usb-tablet -object secret,id=SuaSenhaNaoEhAqui,data=SuaSenha -vnc 127.0.0.1:0,to=99,power-control=on,password-secret=SuaSenhaNaoEhAqui
+        obs: 0 é 5900
+            obs2: to=99 procura entre 5900 e 5999
+    Agente (programa instalado dentro da VM que sincroniza a area de transferencia com o computador; so texto, arquivos e pastas nao):
+        QEMU        qemu-system-x86_64 ... -chardev qemu-vdagent,id=vda,clipboard=on -device virtio-serial-pci -device virtserialport,chardev=vda,name=com.redhat.spice.0
+        VM Windows  rode dentro da VM: winget install --id RedHat.VirtIO -e   (depois reinicie a VM)
+        VM Ubuntu   rode dentro da VM: sudo apt install -y spice-vdagent   (depois saia e entre de novo na sessao)
+    Atalhos:
+        Ctrl+C / Ctrl+V   copia e cola texto entre o computador e a VM (precisa do agente)
+        Ctrl+Alt+V        digita na VM o texto copiado no computador, tecla por tecla (nao precisa do agente)
+        Ctrl+Alt+End      envia Ctrl+Alt+Del para a VM
 [y services]
     y services install yd yd.bat # registra (auto-start, LocalSystem)
     y services start   yd # inicia
