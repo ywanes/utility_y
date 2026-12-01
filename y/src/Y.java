@@ -43147,6 +43147,8 @@ class TelaBloqueio {
         "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\System";
     private static final String POL_SYS =
         "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+    private static final String EDITION =
+        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\EditionOverrides";    
     private static final String CDM =
         "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
     private static final String CLOUD =
@@ -43335,11 +43337,29 @@ class TelaBloqueio {
         executarPowerShell("Servico sshd iniciado",
             "Start-Service -Name sshd -ErrorAction Stop");
         System.out.println();
+        System.out.println();
+        // revertendo o 16/21 - cmd admin
+        // reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI\BootAnimation" /v DisableStartupSound /t REG_DWORD /d 0 /f
+        // reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\EditionOverrides" /v UserSetting_DisableStartupSound /f
+        // reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v DisableStartupSound /f
+        // esquema de sons: Painel de Controle > Som > Sons > "Padrao do Windows"
         System.out.println("[16/21] Removendo o som de inicializacao e os sons do sistema...");
         // 1 = nao tocar o som de inicializacao (boot/logon)
         definirDword(BOOT, "DisableStartupSound", 1);
+        // 1 = valor que o Windows 10/11 realmente le (caixinha do mmsys.cpl)
+        definirDword(EDITION, "UserSetting_DisableStartupSound", 1);
+        // 1 = politica que se sobrepoe as outras duas e resiste a updates
+        definirDword(POL_SYS, "DisableStartupSound", 1);
         // esquema de sons = "Sem sons": zera o som de cada evento do sistema
         desativarSonsDoWindows();
+        // zera TODOS os eventos (inclusive ocultos, como SystemExit/WindowsLogoff)
+        // no usuario atual e no perfil .DEFAULT (tela de logon), quando existirem
+        executarPowerShell("Todos os sons zerados (usuario e .DEFAULT)",
+            "foreach($s in 'HKCU:\\AppEvents\\Schemes','Registry::HKEY_USERS\\.DEFAULT\\AppEvents\\Schemes'){ "
+            + "if(Test-Path \"$s\\Apps\"){ "
+            + "Get-ChildItem \"$s\\Apps\" -Recurse | Where-Object { $_.PSChildName -eq '.Current' } | "
+            + "ForEach-Object { Set-ItemProperty -Path $_.PSPath -Name '(default)' -Value '' }; "
+            + "Set-ItemProperty -Path $s -Name '(default)' -Value '.None' } }");
         System.out.println();
         System.out.println("[17/21] Configurando a Lixeira para guardar o maximo possivel...");
         // MaxCapacity (MB) = tamanho do disco de cada volume, para reter o maximo possivel
