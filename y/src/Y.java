@@ -43148,7 +43148,7 @@ class TelaBloqueio {
     private static final String POL_SYS =
         "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
     private static final String EDITION =
-        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\EditionOverrides";    
+        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\EditionOverrides";
     private static final String CDM =
         "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
     private static final String CLOUD =
@@ -43187,8 +43187,11 @@ class TelaBloqueio {
         "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI\\BootAnimation";
     private static final String TS =
         "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server";
-    public enum Modo { MINIMO, PADRAO }    
-    public TelaBloqueio(String[] args){        
+    // Inicializacao Rapida (HiberbootEnabled)
+    private static final String ENERGIA =
+        "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power";
+    public enum Modo { MINIMO, PADRAO }
+    public TelaBloqueio(String[] args){
         try{
             if (args[0].equals("minimo")){
                 aplicarMinimo();
@@ -43216,7 +43219,7 @@ class TelaBloqueio {
             System.exit(1);
         }
     }
-    
+
     private static void aplicarMinimo() throws java.io.IOException {
         System.out.println();
         System.out.println("[1/21] Gerando imagem preta...");
@@ -43253,7 +43256,10 @@ class TelaBloqueio {
         System.out.println("[5/21] Removendo o relogio...");
         definirDword(PERS, "NoLockScreen", 1);
         System.out.println();
-        System.out.println("[6/21] Ajustando energia (tela, suspensao, hibernacao e tampa)...");
+        // revertendo a Inicializacao Rapida do 6/21 - cmd admin
+        // powercfg /h on
+        // reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 1 /f
+        System.out.println("[6/21] Ajustando energia (tela, suspensao, hibernacao, Inicializacao Rapida e tampa)...");
         executarPowercfg("-change", "-monitor-timeout-ac", "0");
         executarPowercfg("-change", "-standby-timeout-ac", "0");
         executarPowercfg("-change", "-hibernate-timeout-ac", "0");
@@ -43263,6 +43269,10 @@ class TelaBloqueio {
         executarPowercfg("-setacvalueindex", "SCHEME_CURRENT", "SUB_VIDEO", "VIDEOCONLOCK", "86400");
         executarPowercfg("-setactive", "SCHEME_CURRENT");
         executarPowercfg("-h", "off");
+        // 0 = Inicializacao Rapida desligada: "Desligar" desliga de verdade, sem hibernar o kernel.
+        // Redundante com o -h off, mas resiste a um update que religue a hibernacao (um NTFS
+        // hibernado faz o ybootloader bloquear os .vhdx e o Windows local daquela particao)
+        definirDword(ENERGIA, "HiberbootEnabled", 0);
         mostrarEstadosEnergia();
         System.out.println();
         System.out.println("[7/21] Ajustando o Explorador de Arquivos...");
