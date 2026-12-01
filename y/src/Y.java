@@ -43266,6 +43266,14 @@ class TelaBloqueio {
         System.out.println("[7/21] Ajustando o Explorador de Arquivos...");
         // 1 = mostrar arquivos, pastas e unidades ocultas
         definirDword(ADV, "Hidden", 1);
+        // 0 = manter ocultos os arquivos protegidos do sistema operacional (marcado)
+        definirDword(ADV, "ShowSuperHidden", 0);
+        // 0 = mostrar as extensoes dos tipos de arquivo conhecidos (desmarcado)
+        definirDword(ADV, "HideFileExt", 0);
+        // 0 = mostrar conflitos de mesclagem de pasta (desmarcado)
+        definirDword(ADV, "HideMergeConflicts", 0);
+        // 0 = mostrar unidades vazias (desmarcado)
+        definirDword(ADV, "HideDrivesWithNoMedia", 0);
         // 1 = abrir o Explorador em "Este Computador"
         definirDword(ADV, "LaunchTo", 1);
         // valor padrao vazio = menu de contexto classico (Windows 11)
