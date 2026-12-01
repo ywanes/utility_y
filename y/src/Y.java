@@ -44602,7 +44602,7 @@ class Particao {
                         obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
                         obs2: para abrir com y qemu, use -windows
                         obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
-                            echo 1 > W:\\EFI\\ybootloader\\timeout
+                            mountvol W: /s && echo 1 > W:\\EFI\\ybootloader\\timeout
                     # delete particao
                         y par delete a.vhdx#6 | delete 1#3
                     # regera guid
@@ -56699,7 +56699,7 @@ Exemplos...
             obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
             obs2: para abrir com y qemu, use -windows                             
             obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
-                echo 1 > W:\\EFI\\ybootloader\\timeout
+                mountvol W: /s && echo 1 > W:\\EFI\\ybootloader\\timeout
         # delete particao
             y par delete a.vhdx#6 | delete 1#3
         # regera guid
