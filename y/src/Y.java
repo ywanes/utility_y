@@ -44630,7 +44630,7 @@ class Particao {
                         obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
                         obs2: para abrir com y qemu, use -windows
                         obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
-                            mountvol W: /s && echo 1 > W:\\EFI\\ybootloader\\timeout
+                            echo 1 > W:\\EFI\\ybootloader\\timeout
                     # delete particao
                         y par delete a.vhdx#6 | delete 1#3
                     # regera guid
@@ -44645,8 +44645,12 @@ class Particao {
                         y par reserie a.vhdx#3 XXXX-XXXX
                     # cria particao pelo template
                         y par create_by_template_1G_vazio 1G_vazio.vhdx | create_by_template_1G_refs 1G_refs.vhdx | create_by_template_1G_winre_refs 1G_winre_refs.vhdx
-                    # desataxa vhdx
+                    # desataxa
+                        y par detach 1#1
                         y par detach a.vhdx
+                    # desmonta particao (inclusive montada sem letra) para poder gravar nela
+                        y par detach 1#3
+                        obs: volta a montar com diskpart (select disk 1, select partition N, assign) ou reexaminando os discos
                     # teste automatico
                         y par -test
                     # altera tamanho particao
@@ -44677,7 +44681,7 @@ class Particao {
                         y par -modoVhdx win11_98G.vhdx -fromIso C:\\tmp\\win11.iso -refs -tamanhoGigas 98 -usuario base -senha base
                         y par -modoVhdx clone.vhdx -fromPc -ntfs -tamanhoGigas 98 -usuario base -senha base
                         y par -modoVhdx win11_refs.vhdx -fromVhdx win11_ntfs.vhdx -refs -usuario base -senha base
-                    # detalhe use sempre GPT nos discos(convert gpt)
+                    # detalhe use sempre GPT nos discos
                     # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
                     """);
             return;
@@ -46208,9 +46212,35 @@ class Particao {
         }
     }
 
-    /** detach a.vhdx: desanexa o VHDX (diskpart detach vdisk). */
+    /**
+     * detach a.vhdx: desanexa o VHDX (diskpart detach vdisk).
+     * detach 1#3: desmonta o volume da particao #3 do disco 1 (fsutil volume dismount), inclusive o montado SEM letra,
+     * para o Windows deixar gravar na particao. O volume e achado pelo OFFSET da particao (sem converter a numeracao da
+     * GPT para a do Windows). Testado em 01/12/2026 com um VHD anexado sem letra: o "remove all dismount" do diskpart
+     * nao faz nada sem letra e o "offline volume" continua negando a gravacao; so o dismount libera. O dismount vale ate
+     * alguem acessar o volume de novo (ou reiniciar): rode o comando que grava logo em seguida.
+     */
     private void desanexar(String[] args) throws Exception {
-        if (args.length != 1) throw new Exception("use: detach a.vhdx");
+        if (args.length != 1) throw new Exception("use: detach a.vhdx  |  detach <disco>#<particao>");
+        var mp = java.util.regex.Pattern.compile("(\\d+)#(\\d+)").matcher(args[0]);
+        if (mp.matches()) {
+            int disco = Integer.parseInt(mp.group(1)), num = Integer.parseInt(mp.group(2));
+            var d = dispositivo(String.valueOf(disco), false);
+            long off;
+            try {
+                if (!d.temGpt) throw new Exception(d.nome + " nao e GPT. Este programa so trabalha com discos GPT.");
+                Object[] alvo = null;
+                for (Object[] p : d.particoes()) if (pNum(p) == num) alvo = p;
+                if (alvo == null) throw new Exception(d.nome + " nao tem a particao #" + num + ". Particoes:\n" + d.descreverParticoes());
+                off = pOff(alvo);
+            } finally { d.fechar(); }
+            powershell("desmontar a particao #" + num + " do disco", "& { $v = Get-Partition -DiskNumber " + disco
+                    + " | Where-Object Offset -eq " + off + " | Get-Volume; if (-not $v) { throw 'a particao nao tem volume montado' };"
+                    + " $r = fsutil volume dismount $v.Path.TrimEnd('\\') 2>&1; if ($LASTEXITCODE) { throw ($r | Out-String) } }",
+                    String.valueOf(disco));
+            System.out.println("particao #" + num + " do disco " + disco + " desmontada; rode em seguida o comando que grava nela.");
+            return;
+        }
         if (!vdisk(args[0]) || !new java.io.File(args[0]).isFile()) throw new Exception("VHDX nao encontrado: " + args[0]);
         String caminho = new java.io.File(args[0]).getCanonicalPath();
         diskpart("desanexar o VHDX", "select vdisk file=\"" + caminho + "\"", "detach vdisk");
@@ -46508,15 +46538,14 @@ class Particao {
      * format_efi_ybootloader <disco>|a.vhdx : grava o ybootloader.efi na ESP JA EXISTENTE do disco (caso "Windows ja
      * instalado") — monta a ESP com uma letra livre pelo diskpart (driver FAT do proprio Windows, nunca escrita raw na ESP
      * do Windows), copia para \EFI\ybootloader\ybootloader.efi SEM tocar no resto (nao mexe no \EFI\Microsoft nem no
-     * \EFI\Boot\BOOTX64.EFI do Windows), e registra a entrada do firmware em primeiro na ordem (bcdedit).
+     * \EFI\Boot\BOOTX64.EFI do Windows). NAO mexe no bcdedit/BCD nem nas entradas do firmware: so grava arquivos na ESP.
      * format_efi_ybootloader <disco>#N|#TAIL|a.vhdx#N : cria a ESP de 100 MB FAT32 no ESPACO LIVRE (so livre; nada
      * existente e apagado), no MESMO padrao do format_efi mas SEM o argumento do Windows e SEM BCD (o ybootloader acha os
      * .vhd/.vhdx sozinho a cada boot); grava EFI\ybootloader\ybootloader.efi + o fallback EFI\Boot\BOOTX64.EFI. O
      * ybootloader.efi e baixado do GitHub do projeto (URL_MODELOS) para o CACHE, como o create_by_template.
      *
      * Este e o UNICO instalador do ybootloader: o loader nao se autoinstala mais (o instalar/reparar/desinstalar do menu
-     * M12 foi removido). PRELIMINAR: o ybootloader.efi ainda nao esta publicado em URL_MODELOS; a entrada do firmware
-     * (instalarNaEsp/bcdedit, com device explicito) precisa ser validada em Windows real; gravar na ESP de um .vhdx OFFLINE ainda nao e
+     * M12 foi removido). PRELIMINAR: o ybootloader.efi ainda nao esta publicado em URL_MODELOS; gravar na ESP de um .vhdx OFFLINE ainda nao e
      * suportado (so disco fisico; num .vhdx use a forma com #N para criar a ESP).
      */
     private void formatarEfiYbootloader(String[] args) throws Exception {
@@ -46606,21 +46635,18 @@ class Particao {
             }
         } finally { d.fechar(); }
 
-        if (!criar) {                                                // ESP existente (disco fisico): grava o .efi + timeout + firmware
+        if (!criar) {                                                // ESP existente (disco fisico): grava o .efi + timeout + quiet
             instalarNaEsp(Integer.parseInt(arq), espPartDp, efi, segundos);
-        } else if (disco) {                                          // ESP nova num disco fisico: .efi+timeout ja gravados, so o firmware
-            diskpart("reexaminar os discos", "rescan");             // o Windows passa a ver a particao nova
-            instalarNaEsp(Integer.parseInt(arq), novoPartDp, null, segundos);
-        } else {                                                    // vhdx: sem entrada de firmware automatica
+        } else {                                                    // ESP nova: .efi, fallback, timeout e quiet ja gravados
+            if (disco) diskpart("reexaminar os discos", "rescan");  // o Windows passa a ver a particao nova
             System.out.println("ESP com o ybootloader criada.");
         }
     }
 
-    /** Instala a entrada do firmware do ybootloader apontando para a ESP (disco, partDp): monta a ESP com uma letra livre
-     *  pelo diskpart (driver FAT do Windows, nunca escrita raw), [copia o ybootloader.efi se efiParaCopiar != null, no caso
-     *  da ESP existente], roda o bcdedit (device = ESSA ESP + path + em primeiro na ordem) e remove a letra. Disco fisico.
-     *  O `device` explicito conserta o caso "disco novo": a ESP do ybootloader fica em OUTRO disco que nao a do Windows, e
-     *  so copiar o {bootmgr} herdaria o device errado (a ESP do Windows). */
+    /** Grava o ybootloader na ESP (disco, partDp) de um disco fisico: monta a ESP com uma letra livre pelo diskpart
+     *  (driver FAT do Windows, nunca escrita raw), [copia o ybootloader.efi se efiParaCopiar != null, no caso da ESP
+     *  existente], grava timeout e quiet e remove a letra. So ARQUIVOS na ESP: nao mexe no bcdedit/BCD nem nas entradas
+     *  do firmware (decisao do Renato, 01/12/2026). */
     private void instalarNaEsp(int disco, int partDp, byte[] efiParaCopiar, int segundos) throws Exception {
         char L = letraLivre();
         String sel = "select disk " + disco + "\r\nselect partition " + partDp;
@@ -46642,25 +46668,7 @@ class Particao {
             java.nio.file.Files.write(dir.resolve("timeout"), String.valueOf(segundos).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             java.nio.file.Files.write(dir.resolve("quiet"), new byte[0]);  // boot limpo: diagnostico no console so em caso de falha
             System.out.println("timeout do menu = " + segundos + "s; boot limpo (quiet) — diagnostico no console so se houver falha.");
-            // entrada de firmware que ja aponta para o ybootloader NESTA ESP: reaproveita em vez de criar outra igual
-            String guid = null;
-            var pGuid = java.util.regex.Pattern.compile("\\{[0-9a-fA-F-]{36}\\}");
-            for (String bloco : bcdedit("/enum", "firmware", "/v").split("\\R\\s*\\R")) {
-                String b = bloco.toLowerCase();
-                if (!b.contains("\\efi\\ybootloader\\ybootloader.efi") || !b.contains("partition=" + Character.toLowerCase(L) + ":")) continue;
-                var mg = pGuid.matcher(bloco);
-                if (mg.find()) { guid = mg.group(); break; }
-            }
-            if (guid == null) {
-                String copia = bcdedit("/copy", "{bootmgr}", "/d", "ybootloader");
-                var m = pGuid.matcher(copia);
-                if (!m.find()) throw new Exception("nao consegui ler o GUID da entrada criada pelo bcdedit (saida: " + copia.strip() + ")");
-                guid = m.group();
-            }
-            bcdedit("/set", guid, "device", "partition=" + L + ":");          // device = a ESP onde o ybootloader.efi esta
-            bcdedit("/set", guid, "path", "\\EFI\\ybootloader\\ybootloader.efi");
-            bcdedit("/set", "{fwbootmgr}", "displayorder", guid, "/addfirst");
-            System.out.println("entrada de boot do ybootloader (" + guid + ") em primeiro na ordem.");
+            // NAO mexe no bcdedit/BCD nem nas entradas do firmware: a instalacao so grava arquivos na ESP
         } finally {
             try { diskpart("desmontar a ESP", sel, "remove letter=" + L); } catch (Exception ig) {}
         }
@@ -46699,22 +46707,6 @@ class Particao {
         }else
             System.out.append("ESP pego do cache!");
         return java.nio.file.Files.readAllBytes(arq.toPath());
-    }
-
-    /** Roda o bcdedit (precisa de Administrador) e devolve a saida; erro com a mensagem do bcdedit se falhar. */
-    private String bcdedit(String... args) throws Exception {
-        var cmd = new java.util.ArrayList<String>();
-        cmd.add("bcdedit");
-        cmd.addAll(java.util.Arrays.asList(args));
-        Process pr;
-        try { pr = new ProcessBuilder(cmd).redirectErrorStream(true).start(); }
-        catch (java.io.IOException e) {
-            throw new Exception(String.valueOf(e.getMessage()).contains("error=740") ? "o bcdedit precisa de Administrador: abra o prompt como Administrador."
-                    : "nao consegui rodar o bcdedit (" + e.getMessage() + ").");
-        }
-        String saida = new String(pr.getInputStream().readAllBytes(), java.nio.charset.Charset.forName(System.getProperty("native.encoding")));
-        if (pr.waitFor() != 0) throw new Exception("bcdedit falhou: " + saida.strip());
-        return saida;
     }
 
     /**
@@ -56742,7 +56734,8 @@ Exemplos...
             y par reserie a.vhdx#3 XXXX-XXXX
         # cria particao pelo template
             y par create_by_template_1G_vazio 1G_vazio.vhdx | create_by_template_1G_refs 1G_refs.vhdx | create_by_template_1G_winre_refs 1G_winre_refs.vhdx
-        # desataxa vhdx
+        # desataxa
+            y par detach 1#1
             y par detach a.vhdx
         # teste automatico
             y par -test
