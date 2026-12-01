@@ -44645,8 +44645,7 @@ class Particao {
                         y par reserie a.vhdx#3 XXXX-XXXX
                     # cria particao pelo template
                         y par create_by_template_1G_vazio 1G_vazio.vhdx | create_by_template_1G_refs 1G_refs.vhdx | create_by_template_1G_winre_refs 1G_winre_refs.vhdx
-                    # desataxa
-                        y par detach 1#1
+                    # desataxa vhdx
                         y par detach a.vhdx
                     # desmonta particao (inclusive montada sem letra) para poder gravar nela
                         y par detach 1#3
@@ -46703,9 +46702,9 @@ class Particao {
                 else System.setProperty("https.protocols", tlsAnterior);
             }
             java.nio.file.Files.move(parcial.toPath(), arq.toPath());
-            System.out.append("ESP baixado!");
+            System.out.println("ybootloader.efi baixado!");
         }else
-            System.out.append("ESP pego do cache!");
+            System.out.println("ybootloader.efi pego do cache!");
         return java.nio.file.Files.readAllBytes(arq.toPath());
     }
 
