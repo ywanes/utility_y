@@ -46541,8 +46541,9 @@ class Particao {
     /**
      * format_efi_ybootloader <disco>|a.vhdx : grava o ybootloader.efi na ESP JA EXISTENTE do disco (caso "Windows ja
      * instalado") — monta a ESP com uma letra livre pelo diskpart (driver FAT do proprio Windows, nunca escrita raw na ESP
-     * do Windows), copia para \EFI\ybootloader\ybootloader.efi SEM tocar no resto (nao mexe no \EFI\Microsoft nem no
-     * \EFI\Boot\BOOTX64.EFI do Windows). NAO mexe no bcdedit/BCD nem nas entradas do firmware: so grava arquivos na ESP.
+     * do Windows), copia para \EFI\ybootloader\ybootloader.efi SEM tocar no resto (nao mexe no \EFI\Microsoft); o
+     * fallback \EFI\Boot\BOOTX64.EFI so e atualizado se ja for um ybootloader (o da Microsoft nunca), ou criado se faltar.
+     * Grava \EFI\ybootloader\versao. NAO mexe no bcdedit/BCD nem nas entradas do firmware: so grava arquivos na ESP.
      * format_efi_ybootloader <disco>#N|#TAIL|a.vhdx#N : cria a ESP de 100 MB FAT32 no ESPACO LIVRE (so livre; nada
      * existente e apagado), no MESMO padrao do format_efi mas SEM o argumento do Windows e SEM BCD (o ybootloader acha os
      * .vhd/.vhdx sozinho a cada boot); grava EFI\ybootloader\ybootloader.efi + o fallback EFI\Boot\BOOTX64.EFI. O
@@ -46631,6 +46632,13 @@ class Particao {
                 arquivos.put("EFI/Boot/BOOTX64.EFI", efi);                  // fallback (ESP nova num disco que nao tinha nenhuma)
                 arquivos.put("EFI/ybootloader/timeout", String.valueOf(segundos).getBytes(java.nio.charset.StandardCharsets.US_ASCII)); // timeout do menu
                 arquivos.put("EFI/ybootloader/quiet", new byte[0]);          // boot limpo: diagnostico no console so em caso de falha
+                String ver = versaoDoEfi(efi);                              // \EFI\ybootloader\versao: a versao instalada
+                if (ver != null) {
+                    arquivos.put("EFI/ybootloader/versao", (ver + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    System.out.println("versao " + ver + " anotada em \\EFI\\ybootloader\\versao.");
+                } else {
+                    System.out.println("aviso: nao achei a versao dentro do ybootloader.efi; \\EFI\\ybootloader\\versao nao foi gravado.");
+                }
                 d.gerarFat32(ini, tam);
                 d.fat32Gravar(ini, arquivos);
                 d.adicionarParticao((Integer) x[3], ini / d.setor, (ini + tam) / d.setor - 1, T_EFI, 0, "EFI system partition", guidEfi);
@@ -46666,6 +46674,34 @@ class Particao {
                 if (ult != null) throw new Exception("nao consegui acessar a ESP montada em " + L + ": (" + ult.getMessage() + ")");
                 java.nio.file.Files.write(dir.resolve("ybootloader.efi"), efiParaCopiar);
                 System.out.println("ybootloader.efi gravado na ESP (" + L + ":\\EFI\\ybootloader\\).");
+                String ver = versaoDoEfi(efiParaCopiar);              // \EFI\ybootloader\versao: a versao instalada
+                if (ver != null) {
+                    java.nio.file.Files.write(dir.resolve("versao"), (ver + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    System.out.println("versao " + ver + " anotada em " + L + ":\\EFI\\ybootloader\\versao.");
+                } else {
+                    java.nio.file.Files.deleteIfExists(dir.resolve("versao"));  // nao deixa uma versao velha anotada
+                    System.out.println("aviso: nao achei a versao dentro do ybootloader.efi; \\EFI\\ybootloader\\versao nao foi gravado.");
+                }
+                // Fallback \EFI\Boot\BOOTX64.EFI: sem entrada no firmware (a instalacao nao mexe nelas), e por ele que o PC
+                // costuma iniciar o ybootloader. Atualiza SO se o que esta la ja for um ybootloader (tem a versao embutida);
+                // de outro (ex.: o bootmgfw da Microsoft) nao toca. Ausente: cria (sem ele o ybootloader nao inicia sozinho).
+                var bootDir = java.nio.file.Path.of(L + ":\\", "EFI", "Boot");
+                var fallback = bootDir.resolve("BOOTX64.EFI");
+                if (java.nio.file.Files.isRegularFile(fallback)) {
+                    String velha = versaoDoEfi(java.nio.file.Files.readAllBytes(fallback));
+                    if (velha != null) {
+                        java.nio.file.Files.write(fallback, efiParaCopiar);
+                        System.out.println("fallback " + L + ":\\EFI\\Boot\\BOOTX64.EFI atualizado (" + velha + " -> "
+                                + (ver != null ? ver : "nova") + ").");
+                    } else {
+                        System.out.println("aviso: " + L + ":\\EFI\\Boot\\BOOTX64.EFI nao e um ybootloader (ex.: Windows Boot Manager);"
+                                + " nao foi alterado. O PC so inicia o ybootloader se ele for escolhido no menu de boot do firmware.");
+                    }
+                } else {
+                    java.nio.file.Files.createDirectories(bootDir);
+                    java.nio.file.Files.write(fallback, efiParaCopiar);
+                    System.out.println("fallback " + L + ":\\EFI\\Boot\\BOOTX64.EFI criado (nao existia).");
+                }
             }
             // timeout do menu (lido pelo loader a cada boot); dir ja existe (ESP existente copiou; ESP nova veio do fat32Gravar)
             java.nio.file.Files.createDirectories(dir);
@@ -46676,6 +46712,16 @@ class Particao {
         } finally {
             try { diskpart("desmontar a ESP", sel, "remove letter=" + L); } catch (Exception ig) {}
         }
+    }
+
+    /** Versao do ybootloader embutida no .efi (o VERSAO do loader, ex.: v20261201f, texto puro dentro do binario).
+     *  null se nao achar exatamente UMA versao diferente (nunca adivinha) — e assim que se reconhece um ybootloader. */
+    private static String versaoDoEfi(byte[] efi) {
+        var m = java.util.regex.Pattern.compile("(?<![0-9A-Za-z])v20\\d{6}[a-z]?(?![0-9A-Za-z])")
+                .matcher(new String(efi, java.nio.charset.StandardCharsets.ISO_8859_1));
+        var achadas = new java.util.TreeSet<String>();
+        while (m.find()) achadas.add(m.group());
+        return achadas.size() == 1 ? achadas.first() : null;
     }
 
     /** Primeira letra de unidade livre (evita A/B/C e Y, que ja pendurou no Mount Manager). */
@@ -56721,7 +56767,7 @@ Exemplos...
             y par format_efi_ybootloader 1#TAIL | y par format_efi_ybootloader a.vhdx#1   # cria a ESP no espaco livre
             y par format_efi_ybootloader 1 -seconds 5                                     # timeout do menu (padrao 5)
             obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
-            obs2: para abrir com y qemu, use -windows                             
+            obs2: para abrir com y qemu, use -windows
             obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
                 # o comando é estranho mas é isso mesmo
                 # muda para 1 segundo timeout
@@ -56745,6 +56791,9 @@ Exemplos...
         # desataxa
             y par detach 1#1
             y par detach a.vhdx
+        # desmonta particao (inclusive montada sem letra) para poder gravar nela
+            y par detach 1#3
+            obs: volta a montar com diskpart (select disk 1, select partition N, assign) ou reexaminando os discos
         # teste automatico
             y par -test
         # altera tamanho particao
@@ -56775,7 +56824,7 @@ Exemplos...
             y par -modoVhdx win11_98G.vhdx -fromIso C:\\tmp\\win11.iso -refs -tamanhoGigas 98 -usuario base -senha base
             y par -modoVhdx clone.vhdx -fromPc -ntfs -tamanhoGigas 98 -usuario base -senha base
             y par -modoVhdx win11_refs.vhdx -fromVhdx win11_ntfs.vhdx -refs -usuario base -senha base
-        # detalhe use sempre GPT nos discos(convert gpt)
+        # detalhe use sempre GPT nos discos
         # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
 [y qemu]
     y qemu
