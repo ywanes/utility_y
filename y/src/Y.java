@@ -44630,7 +44630,11 @@ class Particao {
                         obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
                         obs2: para abrir com y qemu, use -windows
                         obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
-                            echo 1 > W:\\EFI\\ybootloader\\timeout
+                            # o comando é estranho mas é isso mesmo
+                            # muda para 1 segundo timeout
+                            (if not exist W:\\EFI mountvol W: /s) & echo 1 > W:\\EFI\\ybootloader\\timeout & mountvol W: /d
+                            # consulta versao ybootloader pelo log
+                            (if not exist W:\\EFI mountvol W: /s) & type W:\\EFI\\ybootloader\\versao & mountvol W: /d
                     # delete particao
                         y par delete a.vhdx#6 | delete 1#3
                     # regera guid
@@ -44645,7 +44649,8 @@ class Particao {
                         y par reserie a.vhdx#3 XXXX-XXXX
                     # cria particao pelo template
                         y par create_by_template_1G_vazio 1G_vazio.vhdx | create_by_template_1G_refs 1G_refs.vhdx | create_by_template_1G_winre_refs 1G_winre_refs.vhdx
-                    # desataxa vhdx
+                    # desataxa
+                        y par detach 1#1
                         y par detach a.vhdx
                     # desmonta particao (inclusive montada sem letra) para poder gravar nela
                         y par detach 1#3
@@ -56718,7 +56723,11 @@ Exemplos...
             obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
             obs2: para abrir com y qemu, use -windows                             
             obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
-                mountvol W: /s && echo 1 > W:\\EFI\\ybootloader\\timeout
+                # o comando é estranho mas é isso mesmo
+                # muda para 1 segundo timeout
+                (if not exist W:\\EFI mountvol W: /s) & echo 1 > W:\\EFI\\ybootloader\\timeout & mountvol W: /d
+                # consulta versao ybootloader pelo log
+                (if not exist W:\\EFI mountvol W: /s) & type W:\\EFI\\ybootloader\\versao & mountvol W: /d
         # delete particao
             y par delete a.vhdx#6 | delete 1#3
         # regera guid
