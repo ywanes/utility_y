@@ -44636,10 +44636,10 @@ class Particao {
                     # instala o ybootloader na ESP (1 arg so: a ESP; o loader acha os vhd/vhdx E o bootmgfw sozinho)
                         y par format_efi_ybootloader 1 | y par format_efi_ybootloader a.vhdx          # grava na ESP existente
                         y par format_efi_ybootloader 1#TAIL | y par format_efi_ybootloader a.vhdx#1   # cria a ESP no espaco livre
-                        y par format_efi_ybootloader 1 -seconds 5                                     # timeout do menu (padrao 5)
+                        y par format_efi_ybootloader 1 -seconds 2                                     # timeout do menu (padrao 2)
                         obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
                         obs2: para abrir com y qemu, use -windows
-                        obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
+                        obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 2 seconds):
                             # o comando é estranho mas é isso mesmo
                             # muda para 1 segundo timeout
                             (if not exist W:\\EFI mountvol W: /s) & echo 1 > W:\\EFI\\ybootloader\\timeout & mountvol W: /d
@@ -46567,7 +46567,7 @@ class Particao {
         String uso = "use: format_efi_ybootloader <disco>|a.vhdx [-seconds N]  (grava na ESP existente)"
                 + "  |  format_efi_ybootloader <disco>#N|#TAIL|a.vhdx#N [-seconds N]  (cria a ESP no espaco livre)";
         String alvo = null;
-        int segundos = 5;                                        // timeout do menu -> \EFI\ybootloader\timeout
+        int segundos = 2;                                        // timeout do menu -> \EFI\ybootloader\timeout
         for (int i = 0; i < args.length; i++) {
             if (args[i].equalsIgnoreCase("-seconds")) {
                 if (i + 1 >= args.length || !args[i + 1].matches("\\d+")) throw new Exception("-seconds precisa de um numero (ex.: -seconds 10)");
@@ -56775,10 +56775,10 @@ Exemplos...
         # instala o ybootloader na ESP (1 arg so: a ESP; o loader acha os vhd/vhdx E o bootmgfw sozinho)
             y par format_efi_ybootloader 1 | y par format_efi_ybootloader a.vhdx          # grava na ESP existente
             y par format_efi_ybootloader 1#TAIL | y par format_efi_ybootloader a.vhdx#1   # cria a ESP no espaco livre
-            y par format_efi_ybootloader 1 -seconds 5                                     # timeout do menu (padrao 5)
+            y par format_efi_ybootloader 1 -seconds 2                                     # timeout do menu (padrao 2)
             obs: so aceita vhdx windows e vhd-fixo linux (ubuntu, alpine) no ntfs, nas pastas vhds e vhdxs (a raiz nao e varrida); o ybootloader extrai o bootmgfw do proprio vhdx a cada boot (dinamico)
             obs2: para abrir com y qemu, use -windows
-            obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 5 seconds):
+            obs3: alterando o tempo depois(cmd admin - sem o arquivo timeout ele fica padrao 2 seconds):
                 # o comando é estranho mas é isso mesmo
                 # muda para 1 segundo timeout
                 (if not exist W:\\EFI mountvol W: /s) & echo 1 > W:\\EFI\\ybootloader\\timeout & mountvol W: /d
