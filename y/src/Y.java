@@ -37841,7 +37841,7 @@ class Util{
             boolean show=false;
             String [] commands = new String[]{
                 // BootDevice,RegisteredUser, removido!
-                "cmd /c wmic os get BuildNumber,Caption,OSArchitecture,Version && wmic ComputerSystem get UserName,TotalPhysicalMemory && wmic cpu get loadpercentage,ThreadCount,L3CacheSize,name && wmic path Win32_VideoController get Caption,adapterram && wmic logicaldisk get deviceid,size,freespace",
+                "cmd /c wmic os get BuildNumber,Caption,OSArchitecture,Version && wmic ComputerSystem get UserName,TotalPhysicalMemory && wmic useraccount where name='%username%' get sid && wmic cpu get loadpercentage,ThreadCount,L3CacheSize,name && wmic path Win32_VideoController get Caption,adapterram && wmic logicaldisk get deviceid,size,freespace",
                 "system_profiler SPSoftwareDataType",
                 "oslevel",
                 "lsb_release -a",
@@ -37968,6 +37968,12 @@ class Util{
             if ( tmp.startsWith("UserName: ") && !retorno.contains("UserName: ")){
                 String value=tmp.substring("UserName: ".length());
                 tmp="UserName: "+value;
+                retorno+=tmp+"\r\n";
+                continue;
+            }
+            if ( tmp.startsWith("SID: ") && !retorno.contains("SID: ")){
+                String value=tmp.substring("SID: ".length());
+                tmp="SID: "+value;
                 retorno+=tmp+"\r\n";
                 continue;
             }
@@ -57888,6 +57894,7 @@ Exemplos...
     principais:
         winget install --id Google.Chrome -e --accept-package-agreements                 # Google Chrome
         winget install --id Microsoft.WindowsTerminal -e --accept-package-agreements     # Terminal do Windows
+                        # Windows Terminal offlie https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.WindowsTerminal_1.25.3131.0_x64.zip
         winget install --id Notepad++.Notepad++ -e --accept-package-agreements           # Notepad++ (64-bit x64)
         winget install --id 9MZ95KL8MR0L --accept-package-agreements                     # snippingtool
         winget install --id 9WZDNCRFHVN5 --accept-package-agreements                     # calc
