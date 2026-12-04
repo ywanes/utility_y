@@ -139,7 +139,7 @@ need_pkgs="curl jq aria2 cabextract wimtools genisoimage chntpw unzip"
 echo ">> Verificando dependências de conversão no host..."
 missing=""
 # Lista de binários espelha need_pkgs (os .bat entram via ISODIR, sem xorriso).
-for c in curl jq aria2c cabextract wimlib-imagex genisoimage chntpw hivexsh unzip; do
+for c in curl jq aria2c cabextract wimlib-imagex genisoimage chntpw hivexsh hivexregedit unzip; do
   command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
 done
 if [ -n "$missing" ]; then
@@ -147,9 +147,9 @@ if [ -n "$missing" ]; then
   apt-get update -y
   # nomes de PACOTE (não de binário): wimlib-imagex vem de 'wimtools',
   # hivexsh de 'libhivex-bin' (e chntpw cobre parte do registro).
-  apt-get install -y $need_pkgs libhivex-bin || {
+  apt-get install -y $need_pkgs libhivex-bin libwin-hivex-perl || {
     echo "ERRO: não consegui instalar as dependências. Instale manualmente:"
-    echo "      $need_pkgs libhivex-bin"
+    echo "      $need_pkgs libhivex-bin libwin-hivex-perl"
     exit 1
   }
 fi
@@ -479,7 +479,6 @@ reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassSecureBootCheck" /t REG_DWORD /d
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassRAMCheck" /t REG_DWORD /d 1 /f
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassCPUCheck" /t REG_DWORD /d 1 /f
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassStorageCheck" /t REG_DWORD /d 1 /f
-reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /d "" /f
 NOTPM_EOF
   # refs_formata_automatico.bat — layout EFI + Windows (ReFS) + Recovery (NTFS 1GB).
   # A partição de recuperação é OBRIGATÓRIA na prática: o servicing stack do 24H2+
@@ -606,6 +605,19 @@ if exist "%SRC%\winget\AppInstaller.msixbundle" (
   echo [buildiso] Agendando registro do winget p/ o 1o logon (RunOnce)...>>"%LOG%"
   reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v "BuildisoWinget" /t REG_SZ /d "powershell -NoProfile -ExecutionPolicy Bypass -File \"%SystemRoot%\Setup\Scripts\register-winget.ps1\"" /f>>"%LOG%" 2>&1
 )
+rem ---- cache do menu Novo: fica em HKCU, por usuario ----
+rem  Aqui ninguem logou ainda. O momento certo e' o 1o logon de CADA usuario, antes do
+rem  Explorer montar o menu: Active Setup roda o StubPath 1x por usuario, antes do shell.
+set "AS=HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\BuildisoShellNewCache"
+reg add "%AS%" /ve /d "buildiso - limpa cache do menu Novo" /f>>"%LOG%" 2>&1
+reg add "%AS%" /v "Version" /d "1,0,0,0" /f>>"%LOG%" 2>&1
+reg add "%AS%" /v "StubPath" /d "reg.exe delete \"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Discardable\PostSetup\ShellNew\" /f" /f>>"%LOG%" 2>&1
+
+rem ---- pagefile.sys: desligado ja na imagem - offline, hive SYSTEM; aqui so reforca ----
+rem  Log do valor encontrado: se vier ?:\pagefile.sys, o Setup regravou o da imagem.
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management" /v PagingFiles>>"%LOG%" 2>&1
+if exist "%SystemDrive%\pagefile.sys" echo [buildiso] ATENCAO: pagefile.sys presente - o Setup criou um.>>"%LOG%"
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /d "" /f>>"%LOG%" 2>&1
 echo [buildiso] SetupComplete concluido %DATE% %TIME%>>"%LOG%"
 endlocal
 exit /b 0
@@ -638,8 +650,6 @@ rem ---- .rtf -> Documento RTF (WordPad saiu no 24H2; a entrada fica, abre no ap
 reg query "%CLS%\.rtf" /ve 2>nul | find /i "Document" >nul || reg add "%CLS%\.rtf" /ve /d "Wordpad.Document.1" /f
 reg add "%CLS%\.rtf\ShellNew" /v "Data" /d "{\rtf1}" /f
 
-rem ---- limpa o cache do menu Novo (recriado no 1o logon; ninguem logado ainda, sem reiniciar Explorer) ----
-reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Discardable\PostSetup\ShellNew" /f >nul 2>&1
 exit /b 0
 SHELLNEW_EOF
 
@@ -686,6 +696,15 @@ if (Test-Path $bundle) {
   catch { "  bundle ERRO: $($_.Exception.Message)" | Out-File -FilePath $log -Append }
 }
 REGWG_EOF
+
+  # pagefile desligado OFFLINE no hive SYSTEM da install.wim: o 1º boot já sobe sem
+  # pagefile.sys. Offline não há CurrentControlSet -> ControlSet001. hex(7):00,00 = MULTI_SZ vazio.
+  cat > "$EXTRAS_DIR/nopagefile-system.reg" <<'NOPF_EOF'
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Control\Session Manager\Memory Management]
+"PagingFiles"=hex(7):00,00
+NOPF_EOF
 
   # Windows espera CRLF em .bat/.cmd/.ps1 (idempotente: colapsa \r* p/ um \r só).
   sed -i 's/\r*$/\r/' "$EXTRAS_DIR"/*.bat "$EXTRAS_DIR"/*.cmd "$EXTRAS_DIR"/*.ps1
@@ -888,6 +907,23 @@ else
   echo "  [extra] (install.$type ou SetupComplete.cmd ausente — enxerto pulado)"
 fi
 
+# (2c) pagefile desligado já na IMAGEM (SYSTEM\ControlSet001): o 1º boot não cria pagefile.sys.
+if [ -f "$__wim" ]; then
+  __i=1
+  while [ "$__i" -le "${indexesExported:-1}" ]; do
+    __hd="${tempDir:-/tmp}/buildiso_syshive_$__i"; rm -rf "$__hd"; mkdir -p "$__hd"
+    if wimlib-imagex extract "$__wim" "$__i" /Windows/System32/config/SYSTEM --dest-dir="$__hd" --no-acls >/dev/null 2>&1 \
+       && hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$__hd/SYSTEM" "$__EX/nopagefile-system.reg" >/dev/null 2>&1 \
+       && wimlib-imagex update "$__wim" "$__i" --command "add \"$__hd/SYSTEM\" /Windows/System32/config/SYSTEM" >/dev/null 2>&1; then
+      echo "  [extra] pagefile desligado já na imagem (índice $__i) -> o 1º boot não cria pagefile.sys"
+    else
+      echo "  [extra] AVISO: não consegui desligar o pagefile offline no índice $__i (fica só o reforço do SetupComplete)"
+    fi
+    rm -rf "$__hd"
+    __i=$((__i + 1))
+  done
+fi
+
 # (3) install.wim > 4GiB-1 não cabe no ISO9660. O -allow-limited-size faz o
 #     genisoimage aceitar, mas grava tamanho TRUNCADO no lado ISO9660 — e se a
 #     mídia for lida por ISO9660 (Ventoy/USB, várias BIOS) o Setup não abre a WIM e
@@ -1047,7 +1083,7 @@ command -v sha256sum >/dev/null 2>&1 && sha256sum "$OUT"
 echo
 echo "ISO gerada em: $OUT"
 echo "Inclui na raiz: notpm.bat (bypass TPM/SecureBoot/RAM/CPU/Storage) + refs_formata_automatico.bat (EFI + ReFS + Recovery 1GB)"
-echo "1º boot (SetupComplete.cmd, sem rede): garante WinRE habilitado + menu Novo (txt/bmp/rtf)$([ "$CHROME" = "1" ] && echo ' + Google Chrome')$([ "$WINGET" = "1" ] && echo ' + winget/App-Installer') — log em C:\\Windows\\Setup\\Scripts\\buildiso-postinstall.log"
+echo "1º boot (SetupComplete.cmd, sem rede): garante WinRE habilitado + menu Novo (txt/bmp/rtf) + sem pagefile.sys$([ "$CHROME" = "1" ] && echo ' + Google Chrome')$([ "$WINGET" = "1" ] && echo ' + winget/App-Installer') — log em C:\\Windows\\Setup\\Scripts\\buildiso-postinstall.log"
 echo "Para um pendrive multiboot junto com a ISO do Ubuntu, use o Ventoy:"
 echo "  sudo sh Ventoy2Disk.sh -i /dev/sdX   # apaga o pendrive (confira com lsblk!)"
 echo "  cp '$OUT' ubuntu-*.iso /caminho/do/pendrive/"
