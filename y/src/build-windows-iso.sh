@@ -480,6 +480,80 @@ reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassRAMCheck" /t REG_DWORD /d 1 /f
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassCPUCheck" /t REG_DWORD /d 1 /f
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassStorageCheck" /t REG_DWORD /d 1 /f
 NOTPM_EOF
+  cat > "$EXTRAS_DIR/troca_sid.bat" <<'TROCASID_EOF'
+"%SystemRoot%\System32\Sysprep\sysprep.exe" /generalize /oobe /reboot
+TROCASID_EOF
+  # olha_sid.bat — mostra o SID da maquina. No Windows: o SID do sistema em execucao.
+  # No WinPE: procura os Windows nos discos, le o SAM offline e mostra SID + estado
+  # (GENERALIZE_RESEAL_TO_OOBE = generalizado pelo sysprep, ainda sem 1o boot).
+  cat > "$EXTRAS_DIR/olha_sid.bat" <<'OLHASID_EOF'
+@echo off
+rem olha_sid.bat - mostra o SID da maquina.
+rem  - Dentro do Windows: mostra o SID do Windows em execucao.
+rem  - No WinPE (pendrive/ISO): procura todos os Windows nos discos e mostra o SID
+rem    e o estado (GENERALIZE_RESEAL_TO_OOBE = generalizado pelo sysprep).
+setlocal EnableDelayedExpansion
+reg query HKLM\SYSTEM\CurrentControlSet\Control\MiniNT >nul 2>&1 && goto :winpe
+
+rem ---------------- Windows em execucao ----------------
+set "SID="
+for /f "usebackq delims=" %%s in (`powershell -NoProfile -Command "((Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }).SID.Value) -replace '-500$',''"`) do set "SID=%%s"
+echo.
+if defined SID (echo SID desta maquina: !SID!) else (echo Nao consegui ler o SID.)
+echo.
+pause
+exit /b
+
+rem ---------------- WinPE: le o SAM de cada Windows offline ----------------
+:winpe
+set "ACHOU=0"
+for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+  if exist "%%d:\Windows\System32\config\SAM" call :offline %%d
+)
+echo.
+if "!ACHOU!"=="0" (
+  echo Nenhum Windows encontrado.
+  echo Se ele estiver dentro de um VHDX, anexe antes pelo diskpart:
+  echo    select vdisk file=D:\win.vhdx
+  echo    attach vdisk
+)
+echo.
+pause
+exit /b
+
+:offline
+set "L=%~1"
+reg load HKLM\OLHASID "%L%:\Windows\System32\config\SAM" >nul 2>&1 || (echo %L%: nao consegui abrir o SAM& exit /b)
+set "V="
+for /f "tokens=3" %%v in ('reg query "HKLM\OLHASID\SAM\Domains\Account" /v V 2^>nul ^| find "REG_BINARY"') do set "V=%%v"
+reg unload HKLM\OLHASID >nul 2>&1
+if not defined V (echo %L%: valor V nao encontrado& exit /b)
+rem SID da maquina = ultimos 12 bytes de V (3 numeros de 4 bytes, little-endian)
+set "H=!V:~-24!"
+call :u32 !H:~6,2!!H:~4,2!!H:~2,2!!H:~0,2! A
+call :u32 !H:~14,2!!H:~12,2!!H:~10,2!!H:~8,2! B
+call :u32 !H:~22,2!!H:~20,2!!H:~18,2!!H:~16,2! C
+set "EST=(sem State.ini)"
+for /f "tokens=2 delims==" %%e in ('findstr /i "ImageState" "%L%:\Windows\Setup\State\State.ini" 2^>nul') do set "EST=%%e"
+echo.
+echo Windows em %L%:
+echo    SID da maquina: S-1-5-21-!A!-!B!-!C!
+echo    Estado:         !EST!
+set "ACHOU=1"
+exit /b
+
+rem Converte 8 digitos hex em decimal sem sinal (o set /a do cmd e 32 bits com sinal).
+rem valor = hi*65536 + lo = (hi*6)*10000 + (hi*5536 + lo)
+:u32
+set "x=%~1"
+set /a hi=0x!x:~0,4!, lo=0x!x:~4,4!
+set /a low=hi*5536+lo, high=hi*6
+set /a high+=low/10000, low=low%%10000
+set "p=0000!low!"
+set "p=!p:~-4!"
+if !high! gtr 0 (set "%~2=!high!!p!") else (set "%~2=!low!")
+exit /b
+OLHASID_EOF
   # refs_formata_automatico.bat — layout EFI + Windows (ReFS) + Recovery (NTFS 1GB).
   # A partição de recuperação é OBRIGATÓRIA na prática: o servicing stack do 24H2+
   # exige WinRE habilitado p/ fechar a transação; sem ela o Windows Update falha.
@@ -871,8 +945,8 @@ if [ -f ISODIR/sources/boot.wim ] && command -v hivexget >/dev/null 2>&1 && comm
 fi
 
 # (1) .bat na raiz da ISO (gravados no UDF pelo genisoimage logo a seguir)
-cp -f "$__EX/notpm.bat" "$__EX/refs_formata_automatico.bat" "$__EX/add_user.bat" ISODIR/ 2>/dev/null \
-  && echo "  [extra] notpm.bat + refs_formata_automatico.bat + add_user.bat -> raiz da ISO" || true
+cp -f "$__EX/notpm.bat" "$__EX/refs_formata_automatico.bat" "$__EX/add_user.bat" "$__EX/troca_sid.bat" "$__EX/olha_sid.bat" ISODIR/ 2>/dev/null \
+  && echo "  [extra] notpm.bat + refs_formata_automatico.bat + add_user.bat + troca_sid.bat + olha_sid.bat -> raiz da ISO" || true
 
 # (2) Chrome + winget DENTRO da install.$type (todos os índices) + SetupComplete.cmd.
 #     Instalam no 1º boot (SetupComplete.cmd roda como SYSTEM, sem rede).
@@ -1078,12 +1152,4 @@ DEFAULT_NAME="win11_pro_ptbr_${BUILD}_${canal}_com_script_anti_tpm_e_refs.iso"
 OUT="${OUT:-$ORIG_PWD/$DEFAULT_NAME}"
 mv -f "$ISO_FOUND" "$OUT" 2>/dev/null || OUT="$ISO_FOUND"
 
-echo ">> Pronto!"
-command -v sha256sum >/dev/null 2>&1 && sha256sum "$OUT"
-echo
 echo "ISO gerada em: $OUT"
-echo "Inclui na raiz: notpm.bat (bypass TPM/SecureBoot/RAM/CPU/Storage) + refs_formata_automatico.bat (EFI + ReFS + Recovery 1GB)"
-echo "1º boot (SetupComplete.cmd, sem rede): garante WinRE habilitado + menu Novo (txt/bmp/rtf) + sem pagefile.sys$([ "$CHROME" = "1" ] && echo ' + Google Chrome')$([ "$WINGET" = "1" ] && echo ' + winget/App-Installer') — log em C:\\Windows\\Setup\\Scripts\\buildiso-postinstall.log"
-echo "Para um pendrive multiboot junto com a ISO do Ubuntu, use o Ventoy:"
-echo "  sudo sh Ventoy2Disk.sh -i /dev/sdX   # apaga o pendrive (confira com lsblk!)"
-echo "  cp '$OUT' ubuntu-*.iso /caminho/do/pendrive/"
