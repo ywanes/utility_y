@@ -480,6 +480,9 @@ reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassRAMCheck" /t REG_DWORD /d 1 /f
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassCPUCheck" /t REG_DWORD /d 1 /f
 reg add "HKLM\SYSTEM\Setup\LabConfig" /v "BypassStorageCheck" /t REG_DWORD /d 1 /f
 NOTPM_EOF
+  # bypass problema sid clonado maquina recebendo mstsc - diz a microsoft que vai permitir isso até final de 2027
+  # o comando reg add abaixo é um paliativo para nao alterar o sid
+  # reg add "HKLM\SYSTEM\CurrentControlSet\Policies\Microsoft\FeatureManagement\Overrides" /v 1517186191 /t REG_DWORD /d 0 /f
   cat > "$EXTRAS_DIR/troca_sid.bat" <<'TROCASID_EOF'
 "%SystemRoot%\System32\Sysprep\sysprep.exe" /generalize /oobe /reboot
 TROCASID_EOF
