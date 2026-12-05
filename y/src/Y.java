@@ -58361,6 +58361,10 @@ Exemplos...
             y par -modoVhdx win11_98G.vhdx -fromIso C:\\tmp\\win11.iso -refs -tamanhoGigas 98 -usuario base -senha base
             y par -modoVhdx clone.vhdx -fromPc -ntfs -tamanhoGigas 98 -usuario base -senha base
             y par -modoVhdx win11_refs.vhdx -fromVhdx win11_ntfs.vhdx -refs -usuario base -senha base
+        # tira o SID do windows de um vhdx (cada copia gera o seu SID no primeiro boot)
+            y par tiraSid c:\\tmp\\a.vhdx
+            obs: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
+            obs2: depois disso nao de boot no modelo; de boot so nas copias
         # detalhe use sempre GPT nos discos
         # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
 [y qemu]
