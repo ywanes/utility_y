@@ -57207,8 +57207,9 @@ Exemplos...
     cat arquivo | y awk -v end BBB    
     y cls && y cotacao BTC_BRL | y awk "{} {date} MAX {max-num} {date-max-num} {text ######################### in max-num}"
     alguns comandos:
-        y cls && y cotacao BTC_BRL | y awk "{} {date} MAX {max-num} {date-max-num} {text ######################### in max-num}"
         y cls && y cotacao BTC_BRL | y awk "{} {date} MIN {min-num} {date-min-num} {text ######################### in min-num}"
+        y cls && y cotacao BTC_BRL | y awk "{} {date} MAX {max-num} {date-max-num} {text ######################### in max-num}"        
+        y cls && y cotacao BTC_BRL | y awk "{} MIN {date in min-num} {min-num}"
         y cls && y cotacao BTC_BRL | y awk "{} MAX {date in max-num} {max-num}"
         y cls && y cotacao BTC_BRL | y awk "{text MIN in min-num} {min-num in min-num} {date in min-num}"
         y cls && y cotacao BTC_BRL | y awk "{text MAX in max-num} {max-num in max-num} {date in max-num}"
