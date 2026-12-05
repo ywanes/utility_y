@@ -959,6 +959,10 @@ if [ -f "$__wim" ] && [ -f "$__EX/SetupComplete.cmd" ]; then
     echo "add \"$__EX/fix-shellnew.cmd\"      /Windows/Setup/Scripts/fix-shellnew.cmd"
     echo "add \"$__EX/install-winget.ps1\"   /Windows/Setup/Scripts/install-winget.ps1"
     echo "add \"$__EX/register-winget.ps1\"  /Windows/Setup/Scripts/register-winget.ps1"
+    # troca_sid/olha_sid também DENTRO do Windows (C:\Windows está no PATH): na tela de
+    # criar usuário de um vhdx copiado, sem ISO plugada, basta Shift+F10 -> troca_sid
+    echo "add \"$__EX/troca_sid.bat\"         /Windows/troca_sid.bat"
+    echo "add \"$__EX/olha_sid.bat\"          /Windows/olha_sid.bat"
     [ -f "$__PL/chrome.msi" ] && echo "add \"$__PL/chrome.msi\" /Windows/Setup/Files/chrome.msi"
     if [ -f "$__PL/winget/AppInstaller.msixbundle" ]; then
       echo "add \"$__PL/winget/AppInstaller.msixbundle\" /Windows/Setup/Files/winget/AppInstaller.msixbundle"
