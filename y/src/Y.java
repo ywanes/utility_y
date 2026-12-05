@@ -44593,6 +44593,7 @@ class Particao {
             else if (args.length > 0 && args[0].toLowerCase().matches("format_(refs|ntfs|fat32|exfat)")) app.formatar(args[0].substring(7).toLowerCase(), java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("reguid")) app.reguid(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("reserie")) app.reserie(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].equalsIgnoreCase("tiraSid")) app.tiraSid(java.util.Arrays.copyOfRange(args, 1, args.length));
             else app.clonar(args);
         } catch (Exception e) {
             System.err.println();
@@ -44702,6 +44703,10 @@ class Particao {
                         y par -modoVhdx win11_98G.vhdx -fromIso C:\\tmp\\win11.iso -refs -tamanhoGigas 98 -usuario base -senha base
                         y par -modoVhdx clone.vhdx -fromPc -ntfs -tamanhoGigas 98 -usuario base -senha base
                         y par -modoVhdx win11_refs.vhdx -fromVhdx win11_ntfs.vhdx -refs -usuario base -senha base
+                    # tira o SID do windows de um vhdx (cada copia gera o seu SID no primeiro boot)
+                        y par tiraSid c:\\tmp\\a.vhdx
+                        obs: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
+                        obs2: depois disso nao de boot no modelo; de boot so nas copias
                     # detalhe use sempre GPT nos discos
                     # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
                     """);
@@ -51523,7 +51528,7 @@ exit 0
             numWin = new int[16];
             for (int i = 0, n = 0; i < 16 && (i + 1) * tamEnt <= ent.length; i++) { boolean vazia = true; for (int b = 0; b < 16; b++) vazia &= ent[i * tamEnt + b] == 0; numWin[i] = vazia ? 0 : ++n; }
         } finally { v.fechar(); }
-        powershell("anexar", "Mount-DiskImage -ImagePath '" + arq.replace("'", "''") + "' -StorageType VHDX -NoDriveLetter", arq);
+        powershell("anexar", "Mount-DiskImage -ImagePath '" + arq.replace("'", "''") + "' -StorageType " + (arq.toLowerCase().endsWith(".vhd") ? "VHD" : "VHDX") + " -NoDriveLetter", arq);
         try {
             vhdxAtual = arq;
             discoAtual = app.discoAnexado(tam, off, tamPart, guidDisco, guidPart);
@@ -52097,6 +52102,1520 @@ exit 0
     private String caminho(String v) {
         try { return java.nio.file.Path.of(v).toAbsolutePath().normalize().toString(); }
         catch (java.nio.file.InvalidPathException e) { return null; }
+    }
+
+    // ===================================================================== TIRASID
+
+    /**
+     * tiraSid a.vhdx: tira o SID da maquina do Windows do VHDX (como o TirarSid.java). Acha a particao
+     * do Windows (acharWindows), anexa com a T: nela (anexar), troca o SID pelo "marcador" nos hives e arquivos, instala o
+     * primeiro boot (primeiro_boot.ps1 + TrocarSidBoot.cs, embutidos na TiraSid) em ProgramData\TrocarSid e desanexa.
+     * Cada copia do VHDX gera o seu SID no primeiro boot; o modelo nao deve mais dar boot.
+     */
+    private void tiraSid(String[] args) throws Exception {
+        if (args.length != 1) throw new Exception("use: tiraSid a.vhdx");
+        String alvo = args[0];
+        if (!vdisk(alvo) || !new java.io.File(alvo).isFile()) throw new Exception("VHDX nao encontrado: " + alvo);
+        String caminho = new java.io.File(alvo).getCanonicalPath();
+        exigirDesanexado(caminho);
+        Object[] w = acharWindows(new java.io.File(caminho));           // {particao, ReFS?, build}
+        int part = (Integer) w[0];
+        String fs = (Boolean) w[1] ? "ReFS" : "NTFS";
+        System.out.println(caminho + ": Windows na #" + part + ", " + fs + ", build " + w[2]);
+        String raiz = anexar(caminho, part, fs);
+        try {
+            System.out.println("anexado: Windows (#" + part + ") em " + raiz);
+            new TiraSid().rodar(raiz);
+        } finally {
+            try { desanexarVhdx(caminho); System.out.println("desanexado: " + caminho); }
+            catch (Exception e) { System.out.println("AVISO: " + e.getMessage() + "\nDesanexe com: y par detach " + caminho); }
+        }
+    }
+
+    /** O TirarSid.java (tira o SID de um Windows desligado, montado numa letra), com os arquivos do primeiro boot embutidos. */
+    private static class TiraSid {
+        final String[] pastas = {"Windows/System32/config", "Windows/System32/Tasks", "Windows/ServiceProfiles", "Windows/AppCompat", "Users", "ProgramData"};
+        final String[] ignorar = {".log", ".log1", ".log2", ".blf", ".regtrans-ms", "-wal", "-shm", "-journal", ".etl"};
+        final String[] texto = {".xml", ".ini", ".json", ".txt", ".config", ".inf", ".reg", ".ps1", ".bat", ".cmd", ".vbs", ".manifest"};
+        final byte[] prefixo = {1, 4, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0};
+        byte[] binA, binN, ascA, ascN, u16A, u16N, g;
+        java.util.regex.Pattern rxNome;
+        String parteNova, txtN;
+        java.nio.file.Path raiz, cfg, dest;
+        int nHives, nArq, nRen;
+        java.util.List<String> avisos = new java.util.ArrayList<>();
+        void rodar(String r) throws Exception {
+            raiz = java.nio.file.Path.of(r);
+            cfg = raiz.resolve("Windows/System32/config");
+            dest = raiz.resolve("ProgramData/TrocarSid");
+            byte[] sam = ler(cfg.resolve("SAM")), sec = ler(cfg.resolve("SECURITY")), sys = ler(cfg.resolve("SYSTEM")), soft = ler(cfg.resolve("SOFTWARE"));
+            for (var h : new byte[][]{sam, sec, sys, soft}) if (sujo(h)) throw new IllegalStateException("hive sujo: ligue o Windows e desligue com shutdown /s /t 0");
+            long[] sid = sidDe(valor(sam, achar(sam, "SAM", "Domains", "Account"), "V"));
+            if (!java.util.Arrays.equals(sid, sidDe(valor(sec, achar(sec, "Policy", "PolAcDmS"), "")))) throw new IllegalStateException("SAM e SECURITY tem SIDs diferentes");
+            byte[] pr = valor(sec, achar(sec, "Policy", "PolPrDmS"), "");
+            if (pr != null && indice(pr, prefixo, 0) >= 0) throw new IllegalStateException("Windows em dominio do Active Directory; use o sysprep");
+            long[] marc = new long[3];
+            for (int i = 0; i < 3; i++) {
+                int d = Long.toString(sid[i]).length();
+                marc[i] = d == 1 ? 1 : (long) Math.pow(10, d - 1) + 1;
+            }
+            Long ks = achar(sys, "Setup");
+            if (ks == null) throw new IllegalStateException("chave SYSTEM\\Setup nao encontrada");
+            byte[] st = valor(sys, ks, "SetupType"), cl = valor(sys, ks, "CmdLine");
+            long tipo = st == null ? 0 : u32(java.util.Arrays.copyOf(st, 4), 0);
+            String cmd = cl == null ? "" : new String(cl, java.nio.charset.StandardCharsets.UTF_16LE).replace("\0", "");
+            if (tipo != 0 && !cmd.contains("TrocarSid")) throw new IllegalStateException("o Windows esta no meio de um setup (SetupType=" + tipo + ", CmdLine=" + cmd + ")");
+            System.out.println("SID atual: " + txt(sid) + "\nMarcador:  " + txt(marc) + "  (= sem SID)");
+            String original = txt(sid);
+            if (java.util.Arrays.equals(sid, marc)) {
+                original = null;
+                var c = dest.resolve("config.txt");
+                if (java.nio.file.Files.exists(c)) for (var l : java.nio.file.Files.readAllLines(c)) if (l.startsWith("original=")) original = l.substring(9).trim();
+                System.out.println("O modelo ja esta sem SID; vou so reinstalar o primeiro boot.");
+            } else {
+                preparar(sid, marc);
+                var arqs = listar();
+                for (var c : arqs) {
+                    byte[] cab = cabecalho(c);
+                    if (cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f' && !ignorado(c) && u32(cab, 4) != u32(cab, 8)) throw new IllegalStateException("hive sujo: " + c);
+                }
+                System.out.println("O SID sera TIRADO. Cada copia gera o seu no primeiro boot. NAO de boot no modelo depois.");
+                for (var c : arqs) {
+                    try {
+                        arquivo(c);
+                    } catch (Exception e) {
+                        avisos.add(c + ": " + e.getMessage());
+                    }
+                }
+                renomear();
+                System.out.println("Hives: " + nHives + ", arquivos: " + nArq + ", renomeados: " + nRen + "  (as permissoes sao corrigidas no primeiro boot)");
+            }
+            instalar(original, marc);
+            for (var a : avisos) System.out.println("AVISO: " + a);
+        }
+        // ---- arquivos ----
+        byte[] ler(java.nio.file.Path p) throws Exception {
+            return java.nio.file.Files.readAllBytes(p);
+        }
+        byte[] cabecalho(java.nio.file.Path p) throws Exception {
+            byte[] b = new byte[16];
+            try (var in = java.nio.file.Files.newInputStream(p)) {
+                in.readNBytes(b, 0, 16);
+            }
+            return b;
+        }
+        boolean reparse(java.nio.file.Path p) {
+            try {
+                return java.nio.file.Files.getAttribute(p, "dos:attributes", java.nio.file.LinkOption.NOFOLLOW_LINKS) instanceof Integer i && (i & 0x400) != 0;
+            } catch (Exception e) {
+                return java.nio.file.Files.isSymbolicLink(p);
+            }
+        }
+        boolean ignorado(java.nio.file.Path c) {
+            var n = c.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+            for (var s : ignorar) if (n.endsWith(s)) return true;
+            return false;
+        }
+        java.util.List<java.nio.file.Path> listar() throws Exception {
+            var lista = new java.util.LinkedHashSet<java.nio.file.Path>();
+            for (var pasta : pastas) {
+                var topo = raiz.resolve(pasta);
+                if (!java.nio.file.Files.isDirectory(topo)) continue;
+                java.nio.file.Files.walkFileTree(topo, new java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                    public java.nio.file.FileVisitResult preVisitDirectory(java.nio.file.Path d, java.nio.file.attribute.BasicFileAttributes a) {
+                        return reparse(d) || d.equals(dest) ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
+                    }
+                    public java.nio.file.FileVisitResult visitFile(java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                        if (a.isRegularFile() && !reparse(f)) lista.add(f);
+                        return java.nio.file.FileVisitResult.CONTINUE;
+                    }
+                    public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
+                        return java.nio.file.FileVisitResult.CONTINUE;
+                    }
+                });
+            }
+            return new java.util.ArrayList<>(lista);
+        }
+        void arquivo(java.nio.file.Path c) throws Exception {
+            if (ignorado(c) || java.nio.file.Files.size(c) < 16) return;
+            var n = c.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+            byte[] cab = cabecalho(c);
+            boolean hive = cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f';
+            boolean sqlite = new String(cab, java.nio.charset.StandardCharsets.ISO_8859_1).equals("SQLite format 3\0");
+            boolean ese = (cab[4] & 255) == 0xEF && (cab[5] & 255) == 0xCD && (cab[6] & 255) == 0xAB && (cab[7] & 255) == 0x89;
+            boolean txt = c.toString().replace('\\', '/').toLowerCase(java.util.Locale.ROOT).contains("/system32/tasks/");
+            for (var e : texto) if (n.endsWith(e)) txt = true;
+            if (ese || !(hive || sqlite || txt)) return;
+            if (!hive && java.nio.file.Files.size(c) > 64L * 1024 * 1024) return;
+            byte[] d = ler(c);
+            if (sqlite) {
+                var wal = c.resolveSibling(c.getFileName() + "-wal");
+                if (java.nio.file.Files.exists(wal) && java.nio.file.Files.size(wal) > 0 && contem(ler(wal))) {
+                    avisos.add(c + ": SQLite com WAL pendente; fica para o primeiro boot");
+                    return;
+                }
+            }
+            if (subst(d, hive ? 0x1000 : 0) == 0) return;
+            if (hive) {
+                corrigirListas(d, up(txtN));
+                percorrer(d);
+                nHives++;
+            } else nArq++;
+            java.nio.file.Files.write(c, d);
+        }
+        void renomear() throws Exception {
+            var nomes = new java.util.ArrayList<java.nio.file.Path>();
+            java.nio.file.Files.walkFileTree(raiz, new java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                public java.nio.file.FileVisitResult preVisitDirectory(java.nio.file.Path d, java.nio.file.attribute.BasicFileAttributes a) {
+                    if (d.getFileName() != null && rxNome.matcher(d.getFileName().toString()).find()) nomes.add(d);
+                    return !d.equals(raiz) && reparse(d) ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
+                }
+                public java.nio.file.FileVisitResult visitFile(java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                    if (rxNome.matcher(f.getFileName().toString()).find()) nomes.add(f);
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+            nomes.sort((x, y) -> y.getNameCount() - x.getNameCount());
+            for (var p : nomes) {
+                var alvo = p.resolveSibling(rxNome.matcher(p.getFileName().toString()).replaceAll(parteNova));
+                if (java.nio.file.Files.exists(alvo, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    avisos.add("ja existe " + alvo + "; nao renomeei " + p);
+                    continue;
+                }
+                java.nio.file.Files.move(p, alvo);
+                nRen++;
+                System.out.println("  " + raiz.relativize(p) + " -> " + alvo.getFileName());
+            }
+        }
+        void instalar(String original, long[] marc) throws Exception {
+            byte[] soft = ler(cfg.resolve("SOFTWARE"));
+            byte[] sr = valor(soft, achar(soft, "Microsoft", "Windows NT", "CurrentVersion"), "SystemRoot");
+            String letra = "C:";
+            if (sr != null) {
+                var s = new String(sr, java.nio.charset.StandardCharsets.UTF_16LE);
+                if (s.matches("(?s)^[A-Za-z]:.*")) letra = s.substring(0, 2).toUpperCase(java.util.Locale.ROOT);
+            }
+            String pasta = letra + "\\ProgramData\\TrocarSid";
+            String cmd = letra + "\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + pasta + "\\primeiro_boot.ps1\"";
+            System.out.println("Primeiro boot: arquivos em " + pasta + "\n  SYSTEM\\Setup: SetupType=2, CmdLine=" + cmd);
+            java.nio.file.Files.createDirectories(dest);
+            gravarEmbutido("primeiro_boot.ps1", PRIMEIRO_BOOT_PS1);
+            gravarEmbutido("TrocarSidBoot.cs", TROCAR_SID_BOOT_CS);
+            for (var n : new String[]{"estado.txt", "log.txt", "FALHOU.txt"}) java.nio.file.Files.deleteIfExists(dest.resolve(n));
+            var trab = dest.resolve("trabalho");
+            if (java.nio.file.Files.isDirectory(trab)) try (var w = java.nio.file.Files.walk(trab)) {
+                for (var p : w.sorted(java.util.Comparator.reverseOrder()).toList()) java.nio.file.Files.delete(p);
+            }
+            java.nio.file.Files.writeString(dest.resolve("config.txt"), "marcador=" + txt(marc) + "\r\n" + (original != null ? "original=" + original + "\r\n" : ""));
+            var sysp = cfg.resolve("SYSTEM");
+            byte[] h = ler(sysp);
+            long k = achar(h, "Setup");
+            h = definirValor(h, k, "CmdLine", 1, (cmd + "\0").getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+            h = definirValor(h, k, "SetupType", 4, new byte[]{2, 0, 0, 0});
+            percorrer(h);
+            if (!new String(valor(h, achar(h, "Setup"), "CmdLine"), java.nio.charset.StandardCharsets.UTF_16LE).replace("\0", "").equals(cmd)) throw new IllegalStateException("falha ao conferir CmdLine");
+            java.nio.file.Files.write(sysp, h);
+            System.out.println("Pronto. O modelo esta sem SID; cada copia gera o seu no primeiro boot.");
+        }
+        // ---- troca de bytes (sempre do mesmo tamanho) ----
+        void preparar(long[] a, long[] n) {
+            txtN = txt(n);
+            String sa = "-21-" + a[0] + "-" + a[1] + "-" + a[2], sn = "-21-" + n[0] + "-" + n[1] + "-" + n[2];
+            binA = bin(a);
+            binN = bin(n);
+            ascA = sa.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            ascN = sn.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            u16A = sa.getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+            u16N = sn.getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+            rxNome = java.util.regex.Pattern.compile("(?<=[Ss]-1-5)" + java.util.regex.Pattern.quote(sa) + "(?![0-9])");
+            parteNova = sn;
+        }
+        String txt(long[] s) {
+            return "S-1-5-21-" + s[0] + "-" + s[1] + "-" + s[2];
+        }
+        byte[] bin(long[] s) {
+            byte[] b = new byte[22];
+            b[5] = 5;
+            w32(b, 6, 21);
+            for (int i = 0; i < 3; i++) w32(b, 10 + 4 * i, s[i]);
+            return b;
+        }
+        long[] sidDe(byte[] v) {
+            if (v != null) for (int i = v.length - 24; i >= 0; i--) {
+                int j = 0;
+                while (j < prefixo.length && v[i + j] == prefixo[j]) j++;
+                if (j == prefixo.length) return new long[]{u32(v, i + 12), u32(v, i + 16), u32(v, i + 20)};
+            }
+            throw new IllegalStateException("SID da maquina nao encontrado");
+        }
+        int indice(byte[] h, byte[] n, int de) {
+            int ult = n.length - 1;
+            for (int i = de + ult; i < h.length; i++) {
+                if (h[i] != n[ult]) continue;
+                int ini = i - ult, j = 0;
+                while (j < ult && h[ini + j] == n[j]) j++;
+                if (j == ult) return ini;
+            }
+            return -1;
+        }
+        boolean digito(byte c) {
+            return c >= '0' && c <= '9';
+        }
+        boolean valido(byte[] b, int p, int len, int modo) {
+            if (modo == 0) return true;
+            if (modo == 1) return p >= 5 && (b[p - 5] == 'S' || b[p - 5] == 's') && b[p - 4] == '-' && b[p - 3] == '1' && b[p - 2] == '-' && b[p - 1] == '5' && !(p + len < b.length && digito(b[p + len]));
+            int r = p + len;
+            return p >= 10 && (b[p - 10] == 'S' || b[p - 10] == 's') && b[p - 9] == 0 && b[p - 8] == '-' && b[p - 7] == 0 && b[p - 6] == '1' && b[p - 5] == 0 && b[p - 4] == '-' && b[p - 3] == 0 && b[p - 2] == '5' && b[p - 1] == 0 && !(r + 1 < b.length && digito(b[r]) && b[r + 1] == 0);
+        }
+        int trocar(byte[] buf, int ini, byte[] a, byte[] n, int modo, boolean gravar) {
+            int c = 0, p = ini;
+            while ((p = indice(buf, a, p)) >= 0) {
+                if (valido(buf, p, a.length, modo)) {
+                    if (gravar) System.arraycopy(n, 0, buf, p, n.length);
+                    c++;
+                    p += a.length;
+                } else p++;
+            }
+            return c;
+        }
+        int subst(byte[] buf, int ini) {
+            return trocar(buf, ini, binA, binN, 0, true) + trocar(buf, ini, ascA, ascN, 1, true) + trocar(buf, ini, u16A, u16N, 2, true);
+        }
+        boolean contem(byte[] b) {
+            return trocar(b, 0, binA, binN, 0, false) + trocar(b, 0, ascA, ascN, 1, false) + trocar(b, 0, u16A, u16N, 2, false) > 0;
+        }
+        // ---- hive de registro (formato regf) ----
+        int u16(byte[] b, int p) {
+            return (b[p] & 255) | (b[p + 1] & 255) << 8;
+        }
+        long u32(byte[] b, int p) {
+            return (b[p] & 255L) | (b[p + 1] & 255L) << 8 | (b[p + 2] & 255L) << 16 | (b[p + 3] & 255L) << 24;
+        }
+        int i32(byte[] b, int p) {
+            return (int) u32(b, p);
+        }
+        void w32(byte[] b, int p, long v) {
+            for (int i = 0; i < 4; i++) b[p + i] = (byte) (v >>> 8 * i);
+        }
+        void w16(byte[] b, int p, int v) {
+            b[p] = (byte) v;
+            b[p + 1] = (byte) (v >>> 8);
+        }
+        boolean sujo(byte[] h) {
+            if (h.length < 0x1020 || h[0] != 'r' || h[1] != 'e' || h[2] != 'g' || h[3] != 'f') throw new IllegalStateException("arquivo nao e um hive");
+            return u32(h, 4) != u32(h, 8);
+        }
+        int cel(byte[] h, long off) {
+            long a = 0x1000 + off;
+            if (off < 0 || a + 4 > h.length) throw new IllegalStateException("celula fora do hive");
+            return (int) a + 4;
+        }
+        int nk(byte[] h, long off) {
+            int p = cel(h, off);
+            if (h[p] != 'n' || h[p + 1] != 'k') throw new IllegalStateException("esperado nk");
+            return p;
+        }
+        String nome(byte[] h, long off) {
+            int p = nk(h, off);
+            return new String(h, p + 0x4C, u16(h, p + 0x48), (u16(h, p + 2) & 0x20) != 0 ? java.nio.charset.StandardCharsets.ISO_8859_1 : java.nio.charset.StandardCharsets.UTF_16LE);
+        }
+        java.util.List<int[]> folhas(byte[] h, long lista, int prof) {
+            int p = cel(h, lista), n = u16(h, p + 2);
+            char a = (char) h[p], b = (char) h[p + 1];
+            var r = new java.util.ArrayList<int[]>();
+            if (a == 'l' && (b == 'f' || b == 'h' || b == 'i')) r.add(new int[]{p, b == 'i' ? 4 : 8, n, b == 'h' ? 1 : 0});
+            else if (a == 'r' && b == 'i' && prof < 4) for (int i = 0; i < n; i++) r.addAll(folhas(h, u32(h, p + 4 + 4 * i), prof + 1));
+            else throw new IllegalStateException("lista de subchaves desconhecida");
+            return r;
+        }
+        java.util.List<Long> filhos(byte[] h, long off) {
+            int p = nk(h, off), l = i32(h, p + 0x1C);
+            var r = new java.util.ArrayList<Long>();
+            if (u32(h, p + 0x14) == 0 || l == -1) return r;
+            for (int[] f : folhas(h, l, 0)) for (int i = 0; i < f[2]; i++) r.add(u32(h, f[0] + 4 + f[1] * i));
+            return r;
+        }
+        java.util.List<Long> percorrer(byte[] h) {
+            var saida = new java.util.ArrayList<Long>();
+            var vistos = new java.util.HashSet<Long>();
+            var pilha = new java.util.ArrayDeque<Long>();
+            pilha.push((long) i32(h, 0x24));
+            while (!pilha.isEmpty()) {
+                long off = pilha.pop();
+                if (!vistos.add(off)) continue;
+                saida.add(off);
+                for (long f : filhos(h, off)) pilha.push(f);
+            }
+            return saida;
+        }
+        String up(String s) {
+            var sb = new StringBuilder();
+            for (char c : s.toCharArray()) sb.append(Character.toUpperCase(c));
+            return sb.toString();
+        }
+        long hashLh(String s) {
+            long h = 0;
+            for (char c : up(s).toCharArray()) h = (h * 37 + c) & 0xFFFFFFFFL;
+            return h;
+        }
+        Long achar(byte[] h, String... caminho) {
+            long off = i32(h, 0x24);
+            for (var parte : caminho) {
+                Long f = null;
+                for (long x : filhos(h, off)) if (up(nome(h, x)).equals(up(parte))) {
+                    f = x;
+                    break;
+                }
+                if (f == null) return null;
+                off = f;
+            }
+            return off;
+        }
+        int vk(byte[] h, long off, String nome) {
+            int p = nk(h, off), l = i32(h, p + 0x28);
+            long n = u32(h, p + 0x24);
+            if (n == 0 || l == -1) return -1;
+            int lp = cel(h, l);
+            for (int i = 0; i < n; i++) {
+                int v = cel(h, u32(h, lp + 4 * i));
+                if (h[v] != 'v' || h[v + 1] != 'k') continue;
+                var vn = new String(h, v + 0x14, u16(h, v + 2), (u16(h, v + 0x10) & 1) != 0 ? java.nio.charset.StandardCharsets.ISO_8859_1 : java.nio.charset.StandardCharsets.UTF_16LE);
+                if (up(vn).equals(up(nome))) return v;
+            }
+            return -1;
+        }
+        byte[] valor(byte[] h, Long off, String nome) {
+            if (off == null) return null;
+            int v = vk(h, off, nome);
+            if (v < 0) return null;
+            long tam = u32(h, v + 4), d = u32(h, v + 8);
+            if ((tam & 0x80000000L) != 0) return java.util.Arrays.copyOfRange(h, v + 8, v + 8 + (int) Math.min(tam & 0x7FFFFFFF, 4));
+            int p = cel(h, d);
+            if (tam > 16344 && u32(h, 0x18) >= 4 && h[p] == 'd' && h[p + 1] == 'b') {
+                var out = new java.io.ByteArrayOutputStream();
+                int sp = cel(h, u32(h, p + 4));
+                for (int i = 0; i < u16(h, p + 2); i++) {
+                    int cp = cel(h, u32(h, sp + 4 * i));
+                    out.write(h, cp, Math.min(16344, h.length - cp));
+                }
+                return java.util.Arrays.copyOf(out.toByteArray(), (int) tam);
+            }
+            return java.util.Arrays.copyOfRange(h, p, p + (int) tam);
+        }
+        // recalcula hashes lh e reordena listas de subchaves que tiveram nomes trocados
+        void corrigirListas(byte[] h, String marc) {
+            for (long off : percorrer(h)) {
+                int p = nk(h, off), l = i32(h, p + 0x1C);
+                if (u32(h, p + 0x14) == 0 || l == -1) continue;
+                var fs = folhas(h, l, 0);
+                var nomes = new java.util.ArrayList<String>();
+                var ents = new java.util.ArrayList<byte[]>();
+                boolean mudou = false;
+                for (int[] f : fs) for (int i = 0; i < f[2]; i++) {
+                    int ep = f[0] + 4 + f[1] * i;
+                    String nm = nome(h, u32(h, ep)), m = up(nm);
+                    if (m.contains(marc)) {
+                        mudou = true;
+                        if (f[3] == 1) w32(h, ep + 4, hashLh(nm));
+                    }
+                    nomes.add(m);
+                    ents.add(java.util.Arrays.copyOfRange(h, ep, ep + f[1]));
+                }
+                if (!mudou) continue;
+                var ordem = new java.util.ArrayList<Integer>();
+                for (int i = 0; i < nomes.size(); i++) ordem.add(i);
+                ordem.sort((x, y) -> nomes.get(x).compareTo(nomes.get(y)));
+                boolean ordenada = true;
+                for (int i = 0; i < ordem.size(); i++) if (ordem.get(i) != i) ordenada = false;
+                if (ordenada) continue;
+                for (int[] f : fs) if (f[1] != fs.get(0)[1]) throw new IllegalStateException("lista mista fora de ordem");
+                int k = 0;
+                for (int[] f : fs) for (int i = 0; i < f[2]; i++) System.arraycopy(ents.get(ordem.get(k++)), 0, h, f[0] + 4 + f[1] * i, f[1]);
+            }
+        }
+        long alocar(int n) {
+            int prec = (n + 4 + 7) & ~7, fim = 0x1000 + (int) u32(g, 0x28), pos = 0x1000;
+            while (pos < fim) {
+                if (g[pos] != 'h' || g[pos + 1] != 'b' || g[pos + 2] != 'i' || g[pos + 3] != 'n') throw new IllegalStateException("hbin invalido");
+                int tam = (int) u32(g, pos + 8);
+                for (int c = pos + 0x20; c < pos + tam; ) {
+                    int sz = i32(g, c);
+                    if (sz == 0) throw new IllegalStateException("celula de tamanho zero");
+                    if (sz >= prec) {
+                        if (sz - prec >= 8) {
+                            w32(g, c, -prec);
+                            w32(g, c + prec, sz - prec);
+                        } else {
+                            w32(g, c, -sz);
+                            prec = sz;
+                        }
+                        java.util.Arrays.fill(g, c + 4, c + prec, (byte) 0);
+                        return c - 0x1000;
+                    }
+                    c += Math.abs(sz);
+                }
+                pos += tam;
+            }
+            int tam = (prec + 0x20 + 0xFFF) & ~0xFFF;
+            g = java.util.Arrays.copyOf(g, fim + tam);
+            java.util.Arrays.fill(g, fim, fim + tam, (byte) 0);
+            g[fim] = 'h';
+            g[fim + 1] = 'b';
+            g[fim + 2] = 'i';
+            g[fim + 3] = 'n';
+            w32(g, fim + 4, fim - 0x1000);
+            w32(g, fim + 8, tam);
+            w32(g, fim + 0x20, -prec);
+            if (tam - 0x20 - prec > 0) w32(g, fim + 0x20 + prec, tam - 0x20 - prec);
+            w32(g, 0x28, fim - 0x1000 + tam);
+            long x = 0;
+            for (int i = 0; i < 127; i++) x ^= u32(g, 4 * i);
+            w32(g, 0x1FC, x == 0 ? 1 : x == 0xFFFFFFFFL ? 0xFFFFFFFEL : x);
+            return fim - 0x1000 + 0x20;
+        }
+        byte[] definirValor(byte[] h, long off, String nome, int tipo, byte[] dados) {
+            g = h;
+            int v = vk(g, off, nome);
+            if (v < 0) {
+                byte[] nb = nome.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                long vo = alocar(0x14 + nb.length);
+                v = cel(g, vo);
+                g[v] = 'v';
+                g[v + 1] = 'k';
+                w16(g, v + 2, nb.length);
+                w32(g, v + 4, 0x80000000L);
+                w32(g, v + 8, 0);
+                w32(g, v + 12, tipo);
+                w16(g, v + 16, 1);
+                w16(g, v + 18, 0);
+                System.arraycopy(nb, 0, g, v + 0x14, nb.length);
+                int p = nk(g, off), l = i32(g, p + 0x28);
+                long n = u32(g, p + 0x24);
+                var e = new java.util.ArrayList<Long>();
+                if (n > 0 && l != -1) for (int i = 0, lp = cel(g, l); i < n; i++) e.add(u32(g, lp + 4 * i));
+                e.add(vo);
+                long no = alocar(4 * e.size());
+                int lp = cel(g, no);
+                for (int i = 0; i < e.size(); i++) w32(g, lp + 4 * i, e.get(i));
+                p = nk(g, off);
+                w32(g, p + 0x24, e.size());
+                w32(g, p + 0x28, no);
+                if (u32(g, p + 0x3C) < 2L * nb.length) w32(g, p + 0x3C, 2L * nb.length);
+            }
+            int tam = dados.length;
+            if (tam <= 4) {
+                w32(g, v + 4, tam | 0x80000000L);
+                System.arraycopy(java.util.Arrays.copyOf(dados, 4), 0, g, v + 8, 4);
+            } else {
+                long d = alocar(tam);
+                System.arraycopy(dados, 0, g, cel(g, d), tam);
+                w32(g, v + 4, tam);
+                w32(g, v + 8, d);
+            }
+            w32(g, v + 12, tipo);
+            int p = nk(g, off);
+            if (u32(g, p + 0x40) < tam) w32(g, p + 0x40, tam);
+            return g;
+        }
+        // grava um arquivo embutido em ProgramData\TrocarSid, com quebras de linha do Windows
+        void gravarEmbutido(String nome, String conteudo) throws Exception {
+            java.nio.file.Files.writeString(dest.resolve(nome), conteudo.replace("\n", "\r\n"), java.nio.charset.StandardCharsets.US_ASCII);
+        }
+        // ---- arquivos embutidos (copiados para ProgramData\TrocarSid no instalar) ----
+        static final String PRIMEIRO_BOOT_PS1 = """
+    # primeiro_boot.ps1 - instalado pelo trocar_sid.py --tirar.
+    # O Windows roda este script como SYSTEM, antes da tela de login, porque o
+    # trocar_sid.py colocou HKLM\\SYSTEM\\Setup\\SetupType=2 e CmdLine apontando
+    # para ele. Ele compila o TrocarSidBoot.cs e executa a fase atual.
+
+    $ErrorActionPreference = 'Stop'
+    $pasta = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+    try {
+        $codigo = [System.IO.File]::ReadAllText((Join-Path $pasta 'TrocarSidBoot.cs'))
+        Add-Type -TypeDefinition $codigo -Language CSharp
+        $r = [TrocarSidBoot.Programa]::Executar($pasta)
+        exit $r
+    }
+    catch {
+        Write-Host ('ERRO no PowerShell: ' + $_)
+        # Evita ficar preso no modo de setup a cada boot.
+        Set-ItemProperty -Path 'HKLM:\\SYSTEM\\Setup' -Name SetupType -Value 0 -Type DWord
+        Set-ItemProperty -Path 'HKLM:\\SYSTEM\\Setup' -Name CmdLine -Value '' -Type String
+        exit 1
+    }
+    """;
+        static final String TROCAR_SID_BOOT_CS = """
+    // TrocarSidBoot.cs
+    // Parte Windows do trocar_sid: roda no PRIMEIRO BOOT de cada copia, como
+    // SYSTEM, antes da tela de login (via HKLM\\SYSTEM\\Setup\\CmdLine).
+    //
+    // Fase A: gera um SID novo e troca o SID "marcador" (deixado pelo
+    //         trocar_sid.py --tirar) por ele no registro, nos arquivos e nas
+    //         permissoes; depois reinicia.
+    // Fase B: (boot seguinte) confere o resultado, desliga o modo de setup e
+    //         deixa o Windows seguir para a tela de login.
+    //
+    // Compilado na hora pelo primeiro_boot.ps1 (Add-Type). Mantido em C# 5 para
+    // funcionar com o compilador do .NET Framework do Windows PowerShell 5.1.
+
+    using System;
+    using System.Collections.Generic;
+    using System.IO;
+    using System.Runtime.InteropServices;
+    using System.Security.Cryptography;
+    using System.Text;
+    using System.Text.RegularExpressions;
+    using Microsoft.Win32;
+
+    namespace TrocarSidBoot
+    {
+        public static class Log
+        {
+            public static void W(string fmt, params object[] args)
+            {
+                string msg = args.Length > 0 ? string.Format(fmt, args) : fmt;
+                try { Console.WriteLine(DateTime.Now.ToString("HH:mm:ss") + "  " + msg); } catch { }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // SID S-1-5-21-a-b-c
+        // ------------------------------------------------------------------
+        public class Sid3
+        {
+            public uint[] P = new uint[3];
+
+            public static Sid3 Ler(string s)
+            {
+                Match m = Regex.Match(s.Trim(), @"^[Ss]-1-5-21-(\\d+)-(\\d+)-(\\d+)$");
+                if (!m.Success) throw new FormatException("SID invalido: " + s);
+                Sid3 r = new Sid3();
+                for (int i = 0; i < 3; i++) r.P[i] = uint.Parse(m.Groups[i + 1].Value);
+                return r;
+            }
+
+            public static Sid3 DeBytes(byte[] b, int pos)
+            {
+                Sid3 r = new Sid3();
+                for (int i = 0; i < 3; i++) r.P[i] = BitConverter.ToUInt32(b, pos + 4 * i);
+                return r;
+            }
+
+            // Gera um SID aleatorio com a mesma quantidade de digitos em cada parte.
+            public static Sid3 GerarComo(Sid3 modelo)
+            {
+                RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider();
+                byte[] b = new byte[8];
+                while (true)
+                {
+                    Sid3 r = new Sid3();
+                    for (int i = 0; i < 3; i++)
+                    {
+                        int d = modelo.P[i].ToString().Length;
+                        ulong lo = d > 1 ? (ulong)Math.Pow(10, d - 1) : 1UL;
+                        ulong hi = Math.Min((ulong)Math.Pow(10, d) - 1, 0xFFFFFFFFUL);
+                        rng.GetBytes(b);
+                        ulong x = BitConverter.ToUInt64(b, 0) % (hi - lo + 1);
+                        r.P[i] = (uint)(lo + x);
+                    }
+                    if (!r.Igual(modelo)) return r;
+                }
+            }
+
+            public bool Igual(Sid3 o)
+            {
+                return o != null && P[0] == o.P[0] && P[1] == o.P[1] && P[2] == o.P[2];
+            }
+
+            public override string ToString()
+            {
+                return string.Format("S-1-5-21-{0}-{1}-{2}", P[0], P[1], P[2]);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Troca de bytes (sempre com o mesmo tamanho)
+        // ------------------------------------------------------------------
+        public class Substituidor
+        {
+            public readonly string TxtAntigo, TxtNovo;
+            readonly byte[] binA, binN, ascA, ascN, u16A, u16N;
+            readonly Regex rxTexto;
+            readonly string parteNova;
+
+            public Substituidor(Sid3 antigo, Sid3 novo)
+            {
+                TxtAntigo = antigo.ToString();
+                TxtNovo = novo.ToString();
+                string sa = string.Format("-21-{0}-{1}-{2}", antigo.P[0], antigo.P[1], antigo.P[2]);
+                string sn = string.Format("-21-{0}-{1}-{2}", novo.P[0], novo.P[1], novo.P[2]);
+                if (sa.Length != sn.Length) throw new ArgumentException("os SIDs tem tamanhos diferentes");
+                binA = Binario(antigo); binN = Binario(novo);
+                ascA = Encoding.ASCII.GetBytes(sa); ascN = Encoding.ASCII.GetBytes(sn);
+                u16A = Encoding.Unicode.GetBytes(sa); u16N = Encoding.Unicode.GetBytes(sn);
+                rxTexto = new Regex("(?<=[Ss]-1-5)" + Regex.Escape(sa) + "(?![0-9])");
+                parteNova = sn;
+            }
+
+            // autoridade NT (6 bytes) + 21 + a + b + c = 22 bytes (sem o byte de
+            // contagem, para pegar tambem SIDs de usuario S-1-5-21-a-b-c-RID)
+            static byte[] Binario(Sid3 s)
+            {
+                byte[] b = new byte[22];
+                b[5] = 5;
+                Array.Copy(BitConverter.GetBytes(21u), 0, b, 6, 4);
+                for (int i = 0; i < 3; i++) Array.Copy(BitConverter.GetBytes(s.P[i]), 0, b, 10 + 4 * i, 4);
+                return b;
+            }
+
+            static int Achar(byte[] h, byte[] n, int de)
+            {
+                int ult = n.Length - 1;
+                byte ancora = n[ult];
+                int i = de + ult;
+                while (i < h.Length)
+                {
+                    i = Array.IndexOf(h, ancora, i);
+                    if (i < 0) return -1;
+                    int ini = i - ult;
+                    int j = 0;
+                    while (j < ult && h[ini + j] == n[j]) j++;
+                    if (j == ult) return ini;
+                    i++;
+                }
+                return -1;
+            }
+
+            static bool EhDigito(byte c) { return c >= (byte)'0' && c <= (byte)'9'; }
+
+            static bool Valido(byte[] b, int p, int len, int modo)
+            {
+                if (modo == 0) return true;
+                if (modo == 1)
+                {
+                    if (p < 5) return false;
+                    if (!((b[p - 5] == 'S' || b[p - 5] == 's') && b[p - 4] == '-' && b[p - 3] == '1'
+                          && b[p - 2] == '-' && b[p - 1] == '5')) return false;
+                    int q = p + len;
+                    return !(q < b.Length && EhDigito(b[q]));
+                }
+                if (p < 10) return false;
+                if (!((b[p - 10] == 'S' || b[p - 10] == 's') && b[p - 9] == 0 && b[p - 8] == '-' && b[p - 7] == 0
+                      && b[p - 6] == '1' && b[p - 5] == 0 && b[p - 4] == '-' && b[p - 3] == 0
+                      && b[p - 2] == '5' && b[p - 1] == 0)) return false;
+                int r = p + len;
+                return !(r + 1 < b.Length && EhDigito(b[r]) && b[r + 1] == 0);
+            }
+
+            int Trocar(byte[] buf, int inicio, byte[] a, byte[] n, int modo, bool gravar)
+            {
+                int c = 0, p = inicio;
+                while ((p = Achar(buf, a, p)) >= 0)
+                {
+                    if (Valido(buf, p, a.Length, modo))
+                    {
+                        if (gravar) Buffer.BlockCopy(n, 0, buf, p, n.Length);
+                        c++;
+                        p += a.Length;
+                    }
+                    else p++;
+                }
+                return c;
+            }
+
+            public int Substituir(byte[] buf, int inicio, bool soBinario)
+            {
+                int t = Trocar(buf, inicio, binA, binN, 0, true);
+                if (!soBinario)
+                {
+                    t += Trocar(buf, inicio, ascA, ascN, 1, true);
+                    t += Trocar(buf, inicio, u16A, u16N, 2, true);
+                }
+                return t;
+            }
+
+            public bool Contem(byte[] buf)
+            {
+                return Trocar(buf, 0, binA, binN, 0, false) > 0 || Trocar(buf, 0, ascA, ascN, 1, false) > 0
+                    || Trocar(buf, 0, u16A, u16N, 2, false) > 0;
+            }
+
+            public bool TextoContem(string s) { return rxTexto.IsMatch(s); }
+            public string TrocarTexto(string s) { return rxTexto.Replace(s, parteNova); }
+        }
+
+        // Varios substituidores (marcador e, se houver, o SID original do modelo)
+        public class Substituidores
+        {
+            readonly List<Substituidor> lista = new List<Substituidor>();
+            public void Add(Substituidor s) { lista.Add(s); }
+            public int Substituir(byte[] b, int inicio, bool soBinario)
+            {
+                int t = 0;
+                foreach (Substituidor s in lista) t += s.Substituir(b, inicio, soBinario);
+                return t;
+            }
+            public bool Contem(byte[] b)
+            {
+                foreach (Substituidor s in lista) if (s.Contem(b)) return true;
+                return false;
+            }
+            public bool TextoContem(string x)
+            {
+                foreach (Substituidor s in lista) if (s.TextoContem(x)) return true;
+                return false;
+            }
+            public string TrocarTexto(string x)
+            {
+                foreach (Substituidor s in lista) x = s.TrocarTexto(x);
+                return x;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Hive de registro em arquivo (para hives que nao estao carregados)
+        // ------------------------------------------------------------------
+        public class Hive
+        {
+            const int HBIN = 0x1000;
+            public byte[] D;
+            public int Raiz;
+            public bool Sujo;
+
+            public Hive(byte[] dados)
+            {
+                D = dados;
+                if (D.Length < HBIN + 0x20 || D[0] != 'r' || D[1] != 'e' || D[2] != 'g' || D[3] != 'f')
+                    throw new InvalidDataException("assinatura regf ausente");
+                Sujo = U32(4) != U32(8);
+                Raiz = I32(0x24);
+            }
+
+            ushort U16(int p) { return BitConverter.ToUInt16(D, p); }
+            uint U32(int p) { return BitConverter.ToUInt32(D, p); }
+            int I32(int p) { return BitConverter.ToInt32(D, p); }
+
+            int Celula(long off)
+            {
+                long a = HBIN + off;
+                if (off < 0 || a + 4 > D.Length) throw new InvalidDataException("celula fora do arquivo");
+                return (int)a + 4;
+            }
+
+            int Nk(long off)
+            {
+                int p = Celula(off);
+                if (D[p] != 'n' || D[p + 1] != 'k') throw new InvalidDataException("esperado nk");
+                return p;
+            }
+
+            public string NomeChave(long off)
+            {
+                int p = Nk(off);
+                int n = U16(p + 0x48);
+                if ((U16(p + 2) & 0x20) != 0) return Encoding.GetEncoding(28591).GetString(D, p + 0x4C, n);
+                return Encoding.Unicode.GetString(D, p + 0x4C, n);
+            }
+
+            struct Folha { public int Pos; public bool Li; public bool Lh; public int Cnt; }
+
+            List<Folha> Folhas(long lista, int prof)
+            {
+                if (prof > 4) throw new InvalidDataException("listas ri aninhadas demais");
+                int p = Celula(lista);
+                char a = (char)D[p], b = (char)D[p + 1];
+                int n = U16(p + 2);
+                List<Folha> r = new List<Folha>();
+                if ((a == 'l' && (b == 'f' || b == 'h' || b == 'i')))
+                {
+                    Folha f = new Folha(); f.Pos = p; f.Li = b == 'i'; f.Lh = b == 'h'; f.Cnt = n;
+                    r.Add(f);
+                }
+                else if (a == 'r' && b == 'i')
+                {
+                    for (int i = 0; i < n; i++) r.AddRange(Folhas(U32(p + 4 + 4 * i), prof + 1));
+                }
+                else throw new InvalidDataException("lista de subchaves desconhecida");
+                return r;
+            }
+
+            public List<long> Filhos(long off)
+            {
+                int p = Nk(off);
+                uint n = U32(p + 0x14);
+                int lista = I32(p + 0x1C);
+                List<long> r = new List<long>();
+                if (n == 0 || lista == -1) return r;
+                foreach (Folha f in Folhas(lista, 0))
+                {
+                    int passo = f.Li ? 4 : 8;
+                    for (int i = 0; i < f.Cnt; i++) r.Add(U32(f.Pos + 4 + passo * i));
+                }
+                return r;
+            }
+
+            public List<long> Percorrer()
+            {
+                List<long> saida = new List<long>();
+                HashSet<long> vistos = new HashSet<long>();
+                Stack<long> pilha = new Stack<long>();
+                pilha.Push(Raiz);
+                while (pilha.Count > 0)
+                {
+                    long off = pilha.Pop();
+                    if (!vistos.Add(off)) continue;
+                    saida.Add(off);
+                    foreach (long f in Filhos(off)) pilha.Push(f);
+                }
+                return saida;
+            }
+
+            public static string Maiusc(string s)
+            {
+                StringBuilder sb = new StringBuilder(s.Length);
+                foreach (char c in s) sb.Append(char.ToUpperInvariant(c));
+                return sb.ToString();
+            }
+
+            public static uint HashLh(string nome)
+            {
+                uint h = 0;
+                foreach (char c in Maiusc(nome)) h = unchecked(h * 37 + c);
+                return h;
+            }
+
+            // Recalcula hashes lh e reordena listas que tem chaves renomeadas.
+            public int CorrigirListas(string marcadorMaiusc)
+            {
+                int mudancas = 0;
+                foreach (long off in Percorrer())
+                {
+                    int p = Nk(off);
+                    uint n = U32(p + 0x14);
+                    int lista = I32(p + 0x1C);
+                    if (n == 0 || lista == -1) continue;
+                    List<Folha> folhas = Folhas(lista, 0);
+                    List<KeyValuePair<string, byte[]>> ent = new List<KeyValuePair<string, byte[]>>();
+                    bool mudou = false;
+                    foreach (Folha f in folhas)
+                    {
+                        int passo = f.Li ? 4 : 8;
+                        for (int i = 0; i < f.Cnt; i++)
+                        {
+                            int ep = f.Pos + 4 + passo * i;
+                            string nome = NomeChave(U32(ep));
+                            string m = Maiusc(nome);
+                            if (m.Contains(marcadorMaiusc))
+                            {
+                                mudou = true;
+                                if (f.Lh)
+                                {
+                                    uint h = HashLh(nome);
+                                    if (U32(ep + 4) != h) { Array.Copy(BitConverter.GetBytes(h), 0, D, ep + 4, 4); mudancas++; }
+                                }
+                            }
+                            byte[] e = new byte[passo];
+                            Array.Copy(D, ep, e, 0, passo);
+                            ent.Add(new KeyValuePair<string, byte[]>(m, e));
+                        }
+                    }
+                    if (!mudou) continue;
+                    bool ordenada = true;
+                    for (int i = 1; i < ent.Count; i++)
+                        if (string.CompareOrdinal(ent[i - 1].Key, ent[i].Key) > 0) { ordenada = false; break; }
+                    if (ordenada) continue;
+                    bool li0 = folhas[0].Li;
+                    foreach (Folha f in folhas)
+                        if (f.Li != li0) throw new InvalidDataException("lista mista fora de ordem");
+                    ent.Sort(delegate (KeyValuePair<string, byte[]> x, KeyValuePair<string, byte[]> y)
+                    { return string.CompareOrdinal(x.Key, y.Key); });
+                    int k = 0;
+                    foreach (Folha f in folhas)
+                    {
+                        int passo = f.Li ? 4 : 8;
+                        for (int i = 0; i < f.Cnt; i++) { Array.Copy(ent[k].Value, 0, D, f.Pos + 4 + passo * i, passo); k++; }
+                    }
+                    mudancas++;
+                }
+                return mudancas;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Chamadas do Windows
+        // ------------------------------------------------------------------
+        static class Nativo
+        {
+            public static readonly IntPtr HKLM = new IntPtr(unchecked((int)0x80000002));
+            public static readonly IntPtr HKU = new IntPtr(unchecked((int)0x80000003));
+            public const int KEY_READ = 0x20019, KEY_WRITE = 0x20006, KEY_WOW64_64KEY = 0x100;
+            public const int READ_CONTROL = 0x20000, WRITE_DAC = 0x40000, WRITE_OWNER = 0x80000, DELETE = 0x10000;
+            public const int REG_OPTION_OPEN_LINK = 8;
+            public const int OWNER_GROUP_DACL = 1 | 2 | 4;
+            public const int MOVEFILE_REPLACE_EXISTING = 1, MOVEFILE_DELAY_UNTIL_REBOOT = 4;
+
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegOpenKeyExW(IntPtr hKey, string sub, int opt, int sam, out IntPtr res);
+            [DllImport("advapi32.dll")]
+            public static extern int RegCloseKey(IntPtr hKey);
+            [DllImport("advapi32.dll")]
+            public static extern int RegFlushKey(IntPtr hKey);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegQueryInfoKeyW(IntPtr hKey, IntPtr cls, IntPtr clsLen, IntPtr res,
+                out int subKeys, out int maxSubKeyLen, IntPtr maxClassLen, out int values,
+                out int maxValueNameLen, out int maxValueLen, IntPtr sdLen, IntPtr ft);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegEnumKeyExW(IntPtr hKey, int idx, StringBuilder name, ref int nameLen,
+                IntPtr res, IntPtr cls, IntPtr clsLen, IntPtr ft);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegEnumValueW(IntPtr hKey, int idx, StringBuilder name, ref int nameLen,
+                IntPtr res, out int type, byte[] data, ref int dataLen);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegQueryValueExW(IntPtr hKey, string name, IntPtr res, out int type,
+                byte[] data, ref int dataLen);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegSetValueExW(IntPtr hKey, string name, int res, int type, byte[] data, int len);
+            [DllImport("advapi32.dll")]
+            public static extern int RegGetKeySecurity(IntPtr hKey, int si, byte[] sd, ref int len);
+            [DllImport("advapi32.dll")]
+            public static extern int RegSetKeySecurity(IntPtr hKey, int si, byte[] sd);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+            public static extern int RegRenameKey(IntPtr hKey, string sub, string novo);
+
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool GetFileSecurityW(string path, int si, byte[] sd, int len, out int needed);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool SetFileSecurityW(string path, int si, byte[] sd);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool MoveFileExW(string de, string para, int flags);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern int QueryDosDeviceW(string dev, StringBuilder alvo, int max);
+
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            public struct WIN32_FIND_DATAW
+            {
+                public uint dwFileAttributes;
+                public long ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+                public uint nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string cFileName;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string cAlternateFileName;
+            }
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr FindFirstFileW(string path, out WIN32_FIND_DATAW d);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool FindNextFileW(IntPtr h, out WIN32_FIND_DATAW d);
+            [DllImport("kernel32.dll")]
+            public static extern bool FindClose(IntPtr h);
+
+            [StructLayout(LayoutKind.Sequential)]
+            struct TOKEN_PRIVILEGES { public int Count; public long Luid; public int Attr; }
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool OpenProcessToken(IntPtr proc, int access, out IntPtr token);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            static extern bool LookupPrivilegeValueW(string sys, string name, out long luid);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES p,
+                int len, IntPtr prev, IntPtr retLen);
+            [DllImport("kernel32.dll")]
+            static extern IntPtr GetCurrentProcess();
+
+            [DllImport("ntdll.dll")]
+            public static extern int NtShutdownSystem(int acao);
+            [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool InitiateSystemShutdownExW(string maq, string msg, int tempo,
+                bool forcar, bool reiniciar, uint motivo);
+
+            public static void HabilitarPrivilegios()
+            {
+                IntPtr tok;
+                if (!OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out tok)) return;
+                foreach (string n in new string[] { "SeBackupPrivilege", "SeRestorePrivilege",
+                    "SeTakeOwnershipPrivilege", "SeSecurityPrivilege", "SeShutdownPrivilege" })
+                {
+                    long luid;
+                    if (!LookupPrivilegeValueW(null, n, out luid)) continue;
+                    TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                    tp.Count = 1; tp.Luid = luid; tp.Attr = 2;
+                    AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Programa
+        // ------------------------------------------------------------------
+        public class Programa
+        {
+            string dir, trabalho;
+            Substituidores sub;
+            string marcadorMaiusc;
+            int nValores, nSd, nChavesRen, nHives, nArquivos, nAcls, nRen, nAdiados, nErros;
+
+            static readonly string[] PastasConteudo = {
+                @"Windows\\System32\\config", @"Windows\\System32\\Tasks", @"Windows\\ServiceProfiles",
+                @"Windows\\AppCompat", @"Users", @"ProgramData" };
+            static readonly string[] ExtTexto = { ".xml", ".ini", ".json", ".txt", ".config", ".inf",
+                ".reg", ".ps1", ".bat", ".cmd", ".vbs", ".manifest" };
+            static readonly string[] SufixosIgnorar = { ".log", ".log1", ".log2", ".blf", ".regtrans-ms",
+                "-wal", "-shm", "-journal", ".etl" };
+
+            public static int Executar(string pasta)
+            {
+                Programa p = new Programa();
+                p.dir = pasta;
+                p.trabalho = Path.Combine(pasta, "trabalho");
+                try { return p.Rodar(); }
+                catch (Exception e)
+                {
+                    Log.W("ERRO FATAL: {0}", e);
+                    DesligarModoSetup();
+                    return 1;
+                }
+            }
+
+            Dictionary<string, string> LerChaves(string arq)
+            {
+                Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (!File.Exists(arq)) return d;
+                foreach (string l in File.ReadAllLines(arq))
+                {
+                    int i = l.IndexOf('=');
+                    if (i > 0) d[l.Substring(0, i).Trim()] = l.Substring(i + 1).Trim();
+                }
+                return d;
+            }
+
+            void GravarEstado(string fase, Sid3 novo)
+            {
+                File.WriteAllText(Path.Combine(dir, "estado.txt"),
+                    "fase=" + fase + "\\r\\nnovo=" + (novo == null ? "" : novo.ToString()) + "\\r\\n");
+            }
+
+            int Rodar()
+            {
+                Dictionary<string, string> cfg = LerChaves(Path.Combine(dir, "config.txt"));
+                Dictionary<string, string> est = LerChaves(Path.Combine(dir, "estado.txt"));
+                if (!cfg.ContainsKey("marcador")) throw new Exception("config.txt sem 'marcador'");
+                Sid3 marcador = Sid3.Ler(cfg["marcador"]);
+                string fase = est.ContainsKey("fase") ? est["fase"] : "A";
+                Sid3 novo = est.ContainsKey("novo") && est["novo"].Length > 0 ? Sid3.Ler(est["novo"]) : null;
+                Nativo.HabilitarPrivilegios();
+                Sid3 original = cfg.ContainsKey("original") && cfg["original"].Length > 0 ? Sid3.Ler(cfg["original"]) : null;
+                Sid3 atual = SidAtual();
+                Log.W("==== trocar_sid: primeiro boot, fase {0}; SID atual {1} ====", fase, atual);
+
+                if (fase == "B")
+                {
+                    if (novo != null && atual.Igual(novo))
+                    {
+                        Log.W("OK: a maquina agora tem o SID {0}.", novo);
+                        GravarEstado("OK", novo);
+                        try { Directory.Delete(trabalho, true); } catch { }
+                    }
+                    else
+                    {
+                        Log.W("FALHA: esperava {0}, mas o SID e {1}.", novo, atual);
+                        GravarEstado("FALHOU", novo);
+                    }
+                    DesligarModoSetup();
+                    return 0;
+                }
+                if (fase != "A")
+                {
+                    Log.W("Nada a fazer (fase {0}).", fase);
+                    DesligarModoSetup();
+                    return 0;
+                }
+
+                if (!atual.Igual(marcador) && !atual.Igual(original) && !(novo != null && atual.Igual(novo)))
+                {
+                    Log.W("O SID atual nao e o marcador ({0}); nada foi alterado.", marcador);
+                    DesligarModoSetup();
+                    return 0;
+                }
+                if (novo == null) novo = Sid3.GerarComo(marcador);
+                GravarEstado("A", novo);   // grava antes de mexer em qualquer coisa
+                Log.W("Trocando {0} -> {1}", marcador, novo);
+                sub = new Substituidores();
+                sub.Add(new Substituidor(marcador, novo));
+                if (original != null && !original.Igual(marcador))
+                {
+                    sub.Add(new Substituidor(original, novo));
+                    Log.W("Tambem trocando o SID original {0} -> {1}", original, novo);
+                }
+                marcadorMaiusc = Hive.Maiusc(novo.ToString());
+                Directory.CreateDirectory(trabalho);
+
+                string raiz = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+                HashSet<string> carregados = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                Log.W("[1/4] Registro carregado");
+                foreach (KeyValuePair<string, string> h in HivesCarregados())
+                {
+                    if (h.Value.Length > 0) carregados.Add(h.Value);
+                    ProcessarHiveVivo(h.Key);
+                }
+                Log.W("  valores: {0}, permissoes de chaves: {1}, chaves renomeadas: {2}", nValores, nSd, nChavesRen);
+
+                Log.W("[2/4] Hives em arquivo e outros arquivos");
+                foreach (string pasta in PastasConteudo)
+                {
+                    string topo = Path.Combine(raiz, pasta);
+                    if (Directory.Exists(topo)) Varrer(topo, carregados);
+                }
+                Log.W("  hives: {0}, arquivos: {1}, adiados para o boot: {2}", nHives, nArquivos, nAdiados);
+
+                Log.W("[3/4] Permissoes (ACLs) e nomes no volume {0}", raiz);
+                List<string> nomes = new List<string>();
+                Dictionary<string, byte[]> cache = new Dictionary<string, byte[]>();
+                Acls(@"\\\\?\\" + raiz.TrimEnd('\\\\'), nomes, cache, 0);
+                nomes.Sort(delegate (string x, string y) { return y.Split('\\\\').Length - x.Split('\\\\').Length; });
+                foreach (string c in nomes)
+                {
+                    string pai = c.Substring(0, c.LastIndexOf('\\\\'));
+                    string destino = pai + "\\\\" + sub.TrocarTexto(c.Substring(pai.Length + 1));
+                    if (Nativo.MoveFileExW(c, destino, 0)) nRen++;
+                    else if (Nativo.MoveFileExW(c, destino, Nativo.MOVEFILE_DELAY_UNTIL_REBOOT)) { nRen++; nAdiados++; }
+                    else { nErros++; Log.W("  nao renomeei {0} (erro {1})", c, Marshal.GetLastWin32Error()); }
+                }
+                Log.W("  ACLs: {0}, renomeados: {1}", nAcls, nRen);
+
+                Log.W("[4/4] Preparando a verificacao e reiniciando");
+                GravarEstado("B", novo);
+                DefinirModoSetup(true);
+                Log.W("Erros nao fatais: {0}. Reiniciando...", nErros);
+                Nativo.RegFlushKey(Nativo.HKLM);
+                Nativo.RegFlushKey(Nativo.HKU);
+                Reiniciar();
+                return 0;
+            }
+
+            // ---- SID atual (lido do SAM ao vivo) ----
+            static Sid3 SidAtual()
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SAM\\SAM\\Domains\\Account"))
+                {
+                    if (k == null) throw new Exception("nao consegui abrir SAM\\\\SAM\\\\Domains\\\\Account");
+                    byte[] v = (byte[])k.GetValue("V");
+                    byte[] pre = { 1, 4, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0 };
+                    for (int i = v.Length - 24; i >= 0; i--)
+                    {
+                        int j = 0;
+                        while (j < pre.Length && v[i + j] == pre[j]) j++;
+                        if (j == pre.Length) return Sid3.DeBytes(v, i + 12);
+                    }
+                }
+                throw new Exception("SID nao encontrado em SAM\\\\Domains\\\\Account\\\\V");
+            }
+
+            // ---- modo setup (HKLM\\SYSTEM\\Setup) ----
+            static void DesligarModoSetup()
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\\Setup", true))
+                    {
+                        k.SetValue("SetupType", 0, RegistryValueKind.DWord);
+                        k.SetValue("CmdLine", "", RegistryValueKind.String);
+                    }
+                    Log.W("Modo de setup desligado; o Windows segue para o login.");
+                }
+                catch (Exception e) { Log.W("ERRO ao desligar o modo de setup: {0}", e.Message); }
+            }
+
+            static void DefinirModoSetup(bool ligado)
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\\Setup", true))
+                {
+                    k.SetValue("SetupType", ligado ? 2 : 0, RegistryValueKind.DWord);
+                }
+            }
+
+            static void Reiniciar()
+            {
+                int r = Nativo.NtShutdownSystem(1);   // 1 = reiniciar
+                Log.W("NtShutdownSystem retornou {0:X}; tentando InitiateSystemShutdownEx", r);
+                Nativo.InitiateSystemShutdownExW(null, null, 0, true, true, 0x80020003);
+            }
+
+            // ---- hives carregados (HKLM\\SYSTEM\\CurrentControlSet\\Control\\hivelist) ----
+            static IEnumerable<KeyValuePair<string, string>> HivesCarregados()
+            {
+                Dictionary<string, string> dispositivos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (char l = 'A'; l <= 'Z'; l++)
+                {
+                    StringBuilder sb = new StringBuilder(1024);
+                    if (Nativo.QueryDosDeviceW(l + ":", sb, sb.Capacity) > 0) dispositivos[sb.ToString()] = l + ":";
+                }
+                List<KeyValuePair<string, string>> r = new List<KeyValuePair<string, string>>();
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\\CurrentControlSet\\Control\\hivelist"))
+                {
+                    foreach (string nome in k.GetValueNames())
+                    {
+                        string u = nome.ToUpperInvariant();
+                        if (!(u.StartsWith(@"\\REGISTRY\\MACHINE\\") || u.StartsWith(@"\\REGISTRY\\USER\\"))) continue;
+                        string curto = nome.Substring(nome.LastIndexOf('\\\\') + 1).ToUpperInvariant();
+                        if (curto == "HARDWARE" || curto.StartsWith("BCD") || curto == "ELAM") continue;
+                        string arq = (k.GetValue(nome) as string) ?? "";
+                        foreach (KeyValuePair<string, string> d in dispositivos)
+                            if (arq.StartsWith(d.Key + "\\\\", StringComparison.OrdinalIgnoreCase))
+                            { arq = d.Value + arq.Substring(d.Key.Length); break; }
+                        r.Add(new KeyValuePair<string, string>(nome, arq));
+                    }
+                }
+                return r;
+            }
+
+            // ---- registro ao vivo ----
+            void ProcessarHiveVivo(string nomeReg)
+            {
+                string u = nomeReg.ToUpperInvariant();
+                bool maquina = u.StartsWith(@"\\REGISTRY\\MACHINE\\");
+                IntPtr raiz = maquina ? Nativo.HKLM : Nativo.HKU;
+                // "\\REGISTRY\\MACHINE\\SAM" -> "SAM"; "\\REGISTRY\\USER\\.DEFAULT" -> ".DEFAULT"
+                string sub_ = nomeReg.Substring((maquina ? @"\\REGISTRY\\MACHINE\\" : @"\\REGISTRY\\USER\\").Length);
+                Log.W("  {0}", nomeReg);
+                Chave(raiz, sub_, sub_, 0, sub_.ToUpperInvariant() == "SYSTEM");
+            }
+
+            static bool EhLink(IntPtr pai, string nome)
+            {
+                IntPtr h;
+                if (Nativo.RegOpenKeyExW(pai, nome, Nativo.REG_OPTION_OPEN_LINK,
+                    Nativo.KEY_READ | Nativo.KEY_WOW64_64KEY, out h) != 0) return false;
+                try
+                {
+                    int tipo, len = 0;
+                    int r = Nativo.RegQueryValueExW(h, "SymbolicLinkValue", IntPtr.Zero, out tipo, null, ref len);
+                    return (r == 0 || r == 234) && tipo == 6;
+                }
+                finally { Nativo.RegCloseKey(h); }
+            }
+
+            void Chave(IntPtr pai, string nome, string caminho, int prof, bool raizSystem)
+            {
+                if (prof > 512) return;
+                IntPtr h;
+                int acesso = Nativo.KEY_READ | Nativo.KEY_WRITE | Nativo.WRITE_DAC | Nativo.WRITE_OWNER | Nativo.KEY_WOW64_64KEY;
+                bool gravavel = Nativo.RegOpenKeyExW(pai, nome, 0, acesso, out h) == 0;
+                if (!gravavel && Nativo.RegOpenKeyExW(pai, nome, 0, Nativo.KEY_READ | Nativo.KEY_WOW64_64KEY, out h) != 0)
+                {
+                    nErros++;
+                    Log.W("  sem acesso: {0}", caminho);
+                    return;
+                }
+                try
+                {
+                    int nSub, maxSub, nVal, maxNome, maxDado;
+                    if (Nativo.RegQueryInfoKeyW(h, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out nSub, out maxSub,
+                        IntPtr.Zero, out nVal, out maxNome, out maxDado, IntPtr.Zero, IntPtr.Zero) != 0) return;
+
+                    // valores
+                    List<KeyValuePair<string, KeyValuePair<int, byte[]>>> trocar =
+                        new List<KeyValuePair<string, KeyValuePair<int, byte[]>>>();
+                    byte[] dado = new byte[Math.Max(maxDado, 16) + 16];
+                    for (int i = 0; i < nVal; i++)
+                    {
+                        StringBuilder sb = new StringBuilder(maxNome + 2);
+                        int ln = sb.Capacity, ld = dado.Length, tipo;
+                        if (Nativo.RegEnumValueW(h, i, sb, ref ln, IntPtr.Zero, out tipo, dado, ref ld) != 0) continue;
+                        byte[] d = new byte[ld];
+                        Array.Copy(dado, d, ld);
+                        if (sub.Substituir(d, 0, false) > 0)
+                            trocar.Add(new KeyValuePair<string, KeyValuePair<int, byte[]>>(sb.ToString(),
+                                new KeyValuePair<int, byte[]>(tipo, d)));
+                    }
+                    foreach (var t in trocar)
+                    {
+                        if (gravavel && Nativo.RegSetValueExW(h, t.Key, 0, t.Value.Key, t.Value.Value, t.Value.Value.Length) == 0)
+                            nValores++;
+                        else { nErros++; Log.W("  nao gravei {0}\\\\{1}", caminho, t.Key); }
+                    }
+
+                    // permissoes da chave
+                    int lsd = 0;
+                    Nativo.RegGetKeySecurity(h, Nativo.OWNER_GROUP_DACL, null, ref lsd);
+                    if (lsd > 0)
+                    {
+                        byte[] sd = new byte[lsd];
+                        if (Nativo.RegGetKeySecurity(h, Nativo.OWNER_GROUP_DACL, sd, ref lsd) == 0
+                            && sub.Substituir(sd, 0, true) > 0)
+                        {
+                            if (gravavel && Nativo.RegSetKeySecurity(h, Nativo.OWNER_GROUP_DACL, sd) == 0) nSd++;
+                            else { nErros++; Log.W("  nao gravei a permissao de {0}", caminho); }
+                        }
+                    }
+
+                    // subchaves
+                    List<string> filhos = new List<string>();
+                    for (int i = 0; i < nSub; i++)
+                    {
+                        StringBuilder sb = new StringBuilder(maxSub + 2);
+                        int ln = sb.Capacity;
+                        if (Nativo.RegEnumKeyExW(h, i, sb, ref ln, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) == 0)
+                            filhos.Add(sb.ToString());
+                    }
+                    foreach (string f in filhos)
+                    {
+                        if (raizSystem && prof == 0 && f.Equals("CurrentControlSet", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (EhLink(h, f)) continue;
+                        Chave(h, f, caminho + "\\\\" + f, prof + 1, false);
+                        if (sub.TextoContem(f))
+                        {
+                            if (gravavel && Nativo.RegRenameKey(h, f, sub.TrocarTexto(f)) == 0) nChavesRen++;
+                            else { nErros++; Log.W("  nao renomeei a chave {0}\\\\{1}", caminho, f); }
+                        }
+                    }
+                }
+                finally { Nativo.RegCloseKey(h); }
+            }
+
+            // ---- arquivos ----
+            void Varrer(string pasta, HashSet<string> carregados)
+            {
+                if (pasta.TrimEnd('\\\\').Equals(dir.TrimEnd('\\\\'), StringComparison.OrdinalIgnoreCase)) return;
+                string[] arqs, subs;
+                try
+                {
+                    if ((File.GetAttributes(pasta) & FileAttributes.ReparsePoint) != 0) return;
+                    arqs = Directory.GetFiles(pasta);
+                    subs = Directory.GetDirectories(pasta);
+                }
+                catch { return; }
+                foreach (string a in arqs)
+                {
+                    try { Arquivo(a, carregados); }
+                    catch (Exception e) { nErros++; Log.W("  falha em {0}: {1}", a, e.Message); }
+                }
+                foreach (string s in subs) Varrer(s, carregados);
+            }
+
+            void Arquivo(string c, HashSet<string> carregados)
+            {
+                string n = Path.GetFileName(c).ToLowerInvariant();
+                foreach (string s in SufixosIgnorar) if (n.EndsWith(s)) return;
+                if (carregados.Contains(c)) return;   // ja tratado pelo registro ao vivo
+                FileInfo fi = new FileInfo(c);
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.Length < 16) return;
+                byte[] cab = new byte[16];
+                using (FileStream f = new FileStream(c, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    f.Read(cab, 0, 16);
+                bool hive = cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f';
+                bool sqlite = Encoding.ASCII.GetString(cab) == "SQLite format 3\\0";
+                bool ese = cab[4] == 0xEF && cab[5] == 0xCD && cab[6] == 0xAB && cab[7] == 0x89;
+                bool texto = Array.IndexOf(ExtTexto, Path.GetExtension(n)) >= 0
+                    || c.IndexOf(@"\\System32\\Tasks\\", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (ese || !(hive || sqlite || texto)) return;
+                if (fi.Length > 64L * 1024 * 1024 && !hive) return;
+
+                if (hive)
+                {
+                    FileStream f;
+                    try { f = new FileStream(c, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+                    catch (IOException) { Log.W("  hive em uso, ignorado: {0}", c); return; }
+                    using (f)
+                    {
+                        byte[] d = new byte[f.Length];
+                        f.Read(d, 0, d.Length);
+                        Hive hv = new Hive(d);
+                        if (hv.Sujo) { nErros++; Log.W("  hive sujo, ignorado: {0}", c); return; }
+                        if (sub.Substituir(d, 0x1000, false) == 0) return;
+                        hv.CorrigirListas(marcadorMaiusc);
+                        hv.Percorrer();
+                        f.Seek(0, SeekOrigin.Begin);
+                        f.Write(d, 0, d.Length);
+                        f.Flush(true);
+                        nHives++;
+                    }
+                    return;
+                }
+
+                if (sqlite)
+                {
+                    string wal = c + "-wal";
+                    if (File.Exists(wal) && new FileInfo(wal).Length > 0)
+                    {
+                        byte[] w = File.ReadAllBytes(wal);
+                        if (sub.Contem(w)) { nErros++; Log.W("  SQLite com WAL pendente, ignorado: {0}", c); return; }
+                    }
+                }
+                byte[] dados;
+                using (FileStream f = new FileStream(c, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    dados = new byte[f.Length];
+                    f.Read(dados, 0, dados.Length);
+                }
+                if (sub.Substituir(dados, 0, false) == 0) return;
+                try
+                {
+                    using (FileStream f = new FileStream(c, FileMode.Open, FileAccess.Write, FileShare.None))
+                    {
+                        f.Write(dados, 0, dados.Length);
+                        f.Flush(true);
+                    }
+                    nArquivos++;
+                }
+                catch (IOException)
+                {
+                    string tmp = Path.Combine(trabalho, Guid.NewGuid().ToString("N"));
+                    File.WriteAllBytes(tmp, dados);
+                    if (Nativo.MoveFileExW(tmp, c, Nativo.MOVEFILE_DELAY_UNTIL_REBOOT | Nativo.MOVEFILE_REPLACE_EXISTING))
+                    { nArquivos++; nAdiados++; }
+                    else { nErros++; Log.W("  nao consegui agendar {0}", c); }
+                }
+            }
+
+            // ---- permissoes de todo o volume ----
+            void Acls(string pasta, List<string> nomes, Dictionary<string, byte[]> cache, int prof)
+            {
+                if (prof > 256) return;
+                Nativo.WIN32_FIND_DATAW fd;
+                IntPtr h = Nativo.FindFirstFileW(pasta + "\\\\*", out fd);
+                if (h == new IntPtr(-1)) return;
+                List<string> subpastas = new List<string>();
+                try
+                {
+                    do
+                    {
+                        string n = fd.cFileName;
+                        if (n == "." || n == "..") continue;
+                        if ((fd.dwFileAttributes & 0x400) != 0) continue;   // ponto de reparse
+                        string c = pasta + "\\\\" + n;
+                        if (sub.TextoContem(n)) nomes.Add(c);
+                        Acl(c, cache);
+                        if ((fd.dwFileAttributes & 0x10) != 0) subpastas.Add(c);
+                    } while (Nativo.FindNextFileW(h, out fd));
+                }
+                finally { Nativo.FindClose(h); }
+                foreach (string s in subpastas) Acls(s, nomes, cache, prof + 1);
+            }
+
+            void Acl(string c, Dictionary<string, byte[]> cache)
+            {
+                int prec;
+                Nativo.GetFileSecurityW(c, Nativo.OWNER_GROUP_DACL, null, 0, out prec);
+                if (prec <= 0) return;
+                byte[] sd = new byte[prec];
+                if (!Nativo.GetFileSecurityW(c, Nativo.OWNER_GROUP_DACL, sd, sd.Length, out prec)) return;
+                string chave = Convert.ToBase64String(sd);
+                byte[] novo;
+                if (!cache.TryGetValue(chave, out novo))
+                {
+                    byte[] copia = (byte[])sd.Clone();
+                    novo = sub.Substituir(copia, 0, true) > 0 ? copia : null;
+                    cache[chave] = novo;
+                }
+                if (novo == null) return;
+                if (Nativo.SetFileSecurityW(c, Nativo.OWNER_GROUP_DACL, novo)) nAcls++;
+                else { nErros++; Log.W("  nao gravei a ACL de {0} (erro {1})", c, Marshal.GetLastWin32Error()); }
+            }
+        }
+    }
+    """;
     }
 }
 //</editor-fold>
@@ -57207,12 +58726,12 @@ Exemplos...
     cat arquivo | y awk -v end BBB    
     y cls && y cotacao BTC_BRL | y awk "{} {date} MAX {max-num} {date-max-num} {text ######################### in max-num}"
     alguns comandos:
-        y cls && y cotacao BTC_BRL | y awk "{} {date} MIN {min-num} {date-min-num} {text ######################### in min-num}"
-        y cls && y cotacao BTC_BRL | y awk "{} {date} MAX {max-num} {date-max-num} {text ######################### in max-num}"        
-        y cls && y cotacao BTC_BRL | y awk "{} MIN {date in min-num} {min-num}"
-        y cls && y cotacao BTC_BRL | y awk "{} MAX {date in max-num} {max-num}"
         y cls && y cotacao BTC_BRL | y awk "{text MIN in min-num} {min-num in min-num} {date in min-num}"
         y cls && y cotacao BTC_BRL | y awk "{text MAX in max-num} {max-num in max-num} {date in max-num}"
+        y cls && y cotacao BTC_BRL | y awk "{} MIN {date in min-num} {min-num}"
+        y cls && y cotacao BTC_BRL | y awk "{} MAX {date in max-num} {max-num}"
+        y cls && y cotacao BTC_BRL | y awk "{} {date} MIN {min-num} {date-min-num} {text ######################### in min-num}"
+        y cls && y cotacao BTC_BRL | y awk "{} {date} MAX {max-num} {date-max-num} {text ######################### in max-num}"        
     obs: "-v" é a negativa
     obs2: start e end pode ocorrer varias vezes no texto
     obs3: -1 significa o ultimo

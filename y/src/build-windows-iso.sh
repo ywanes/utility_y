@@ -483,9 +483,9 @@ NOTPM_EOF
   # bypass problema sid clonado maquina recebendo mstsc - diz a microsoft que vai permitir isso até final de 2027
   # o comando reg add abaixo é um paliativo para nao alterar o sid
   # reg add "HKLM\SYSTEM\CurrentControlSet\Policies\Microsoft\FeatureManagement\Overrides" /v 1517186191 /t REG_DWORD /d 0 /f
-  cat > "$EXTRAS_DIR/troca_sid.bat" <<'TROCASID_EOF'
-"%SystemRoot%\System32\Sysprep\sysprep.exe" /generalize /oobe /reboot
-TROCASID_EOF
+  cat > "$EXTRAS_DIR/tira_sid.bat" <<'TIRASID_EOF'
+"%SystemRoot%\System32\Sysprep\sysprep.exe" /generalize /oobe /shutdown
+TIRASID_EOF
   # olha_sid.bat — mostra o SID da maquina. No Windows: o SID do sistema em execucao.
   # No WinPE: procura os Windows nos discos, le o SAM offline e mostra SID + estado
   # (GENERALIZE_RESEAL_TO_OOBE = generalizado pelo sysprep, ainda sem 1o boot).
@@ -948,8 +948,8 @@ if [ -f ISODIR/sources/boot.wim ] && command -v hivexget >/dev/null 2>&1 && comm
 fi
 
 # (1) .bat na raiz da ISO (gravados no UDF pelo genisoimage logo a seguir)
-cp -f "$__EX/notpm.bat" "$__EX/refs_formata_automatico.bat" "$__EX/add_user.bat" "$__EX/troca_sid.bat" "$__EX/olha_sid.bat" ISODIR/ 2>/dev/null \
-  && echo "  [extra] notpm.bat + refs_formata_automatico.bat + add_user.bat + troca_sid.bat + olha_sid.bat -> raiz da ISO" || true
+cp -f "$__EX/notpm.bat" "$__EX/refs_formata_automatico.bat" "$__EX/add_user.bat" "$__EX/tira_sid.bat" "$__EX/olha_sid.bat" ISODIR/ 2>/dev/null \
+  && echo "  [extra] notpm.bat + refs_formata_automatico.bat + add_user.bat + tira_sid.bat + olha_sid.bat -> raiz da ISO" || true
 
 # (2) Chrome + winget DENTRO da install.$type (todos os índices) + SetupComplete.cmd.
 #     Instalam no 1º boot (SetupComplete.cmd roda como SYSTEM, sem rede).
@@ -964,7 +964,7 @@ if [ -f "$__wim" ] && [ -f "$__EX/SetupComplete.cmd" ]; then
     echo "add \"$__EX/register-winget.ps1\"  /Windows/Setup/Scripts/register-winget.ps1"
     # troca_sid/olha_sid também DENTRO do Windows (C:\Windows está no PATH): na tela de
     # criar usuário de um vhdx copiado, sem ISO plugada, basta Shift+F10 -> troca_sid
-    echo "add \"$__EX/troca_sid.bat\"         /Windows/troca_sid.bat"
+    echo "add \"$__EX/tira_sid.bat\"         /Windows/tira_sid.bat"
     echo "add \"$__EX/olha_sid.bat\"          /Windows/olha_sid.bat"
     [ -f "$__PL/chrome.msi" ] && echo "add \"$__PL/chrome.msi\" /Windows/Setup/Files/chrome.msi"
     if [ -f "$__PL/winget/AppInstaller.msixbundle" ]; then
