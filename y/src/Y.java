@@ -51528,7 +51528,7 @@ exit 0
             numWin = new int[16];
             for (int i = 0, n = 0; i < 16 && (i + 1) * tamEnt <= ent.length; i++) { boolean vazia = true; for (int b = 0; b < 16; b++) vazia &= ent[i * tamEnt + b] == 0; numWin[i] = vazia ? 0 : ++n; }
         } finally { v.fechar(); }
-        powershell("anexar", "Mount-DiskImage -ImagePath '" + arq.replace("'", "''") + "' -StorageType " + (arq.toLowerCase().endsWith(".vhd") ? "VHD" : "VHDX") + " -NoDriveLetter", arq);
+        powershell("anexar", "Mount-DiskImage -ImagePath '" + arq.replace("'", "''") + "' -StorageType VHDX -NoDriveLetter", arq);
         try {
             vhdxAtual = arq;
             discoAtual = app.discoAnexado(tam, off, tamPart, guidDisco, guidPart);
@@ -52108,8 +52108,9 @@ exit 0
 
     /**
      * tiraSid a.vhdx: tira o SID da maquina do Windows do VHDX (como o TirarSid.java). Acha a particao
-     * do Windows (acharWindows), anexa com a T: nela (anexar), troca o SID pelo "marcador" nos hives e arquivos, instala o
-     * primeiro boot (primeiro_boot.ps1 + TrocarSidBoot.cs, embutidos na TiraSid) em ProgramData\TrocarSid e desanexa.
+     * do Windows (acharWindows), anexa pelo diskpart (attach vdisk, sem PowerShell) com a T: nela, troca o SID pelo
+     * "marcador" nos hives e arquivos, instala o primeiro boot (primeiro_boot.ps1 + TrocarSidBoot.cs, embutidos na
+     * TiraSid) em ProgramData\TrocarSid e desanexa (detach vdisk).
      * Cada copia do VHDX gera o seu SID no primeiro boot; o modelo nao deve mais dar boot.
      */
     private void tiraSid(String[] args) throws Exception {
@@ -52122,12 +52123,43 @@ exit 0
         int part = (Integer) w[0];
         String fs = (Boolean) w[1] ? "ReFS" : "NTFS";
         System.out.println(caminho + ": Windows na #" + part + ", " + fs + ", build " + w[2]);
-        String raiz = anexar(caminho, part, fs);
+        var raiz = new java.io.File("T:\\");
+        if (raiz.exists()) throw new Exception("a letra T: ja esta em uso; libere-a antes");
+        // dados para achar o disco anexado (discoAnexado) e o numero da particao para o diskpart
+        long tam, off, tamPart;
+        String guidDisco, guidPart;
+        int partWin = 1;
+        var v = dispositivo(caminho, false);
         try {
-            System.out.println("anexado: Windows (#" + part + ") em " + raiz);
-            new TiraSid().rodar(raiz);
+            Object[] p = v.particao(part);
+            tam = v.tamanho;
+            off = pOff(p);
+            tamPart = pTam(p);
+            guidDisco = guidStr(v.gptCab, 56);
+            guidPart = guidStr(v.gptEnt, (part - 1) * v.gptTamEnt + 16);
+            // o Windows numera so as entradas ocupadas da GPT (como no estender)
+            for (int i = 0; i < part - 1; i++) if (!zero(v.gptEnt, i * v.gptTamEnt, 16)) partWin++;
+        } finally { v.fechar(); }
+        String vdisk = "select vdisk file=\"" + caminho + "\"";
+        diskpart("anexar o VHDX", vdisk, "attach vdisk");
+        try {
+            int disco = discoAnexado(tam, off, tamPart, guidDisco, guidPart);
+            // o Windows pode ter dado uma letra sozinho ao anexar: tira e poe a T
+            diskpart("dar a letra T: ao Windows", "select disk " + disco, "select partition " + partWin, "remove all noerr", "assign letter=T");
+            String erro = "T: nao apareceu em 20 s";
+            boolean ok = false;
+            for (int t = 0; t < 40 && !ok; t++) {
+                try {
+                    String tipo = java.nio.file.Files.getFileStore(raiz.toPath()).type();
+                    if (!tipo.equalsIgnoreCase(fs)) throw new Exception("T: ficou com " + tipo + ", esperado " + fs);
+                    ok = true;
+                } catch (java.io.IOException ainda) { Thread.sleep(500); }   // volume ainda montando
+            }
+            if (!ok) throw new Exception(erro);
+            System.out.println("anexado: Windows (#" + part + ") em T:\\");
+            new TiraSid().rodar("T:\\");
         } finally {
-            try { desanexarVhdx(caminho); System.out.println("desanexado: " + caminho); }
+            try { diskpart("desanexar o VHDX", vdisk, "detach vdisk"); System.out.println("desanexado: " + caminho); }
             catch (Exception e) { System.out.println("AVISO: " + e.getMessage() + "\nDesanexe com: y par detach " + caminho); }
         }
     }
