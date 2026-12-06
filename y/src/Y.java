@@ -53182,7 +53182,7 @@ exit 0
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
             public static extern int QueryDosDeviceW(string dev, StringBuilder alvo, int max);
 
-            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]   // Pack 4: FILETIME do Windows e alinhado em 4 (sem isso o nome sai 2 letras adiante)
             public struct WIN32_FIND_DATAW
             {
                 public uint dwFileAttributes;
