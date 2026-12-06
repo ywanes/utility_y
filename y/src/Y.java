@@ -52174,7 +52174,7 @@ exit 0
         java.util.regex.Pattern rxNome;
         String parteNova, txtN;
         java.nio.file.Path raiz, cfg, dest;
-        int nHives, nArq, nRen;
+        int nHives, nArq, nRen, nAdiados;
         java.util.List<String> avisos = new java.util.ArrayList<>();
         void rodar(String r) throws Exception {
             raiz = java.nio.file.Path.of(r);
@@ -52203,15 +52203,24 @@ exit 0
                 original = null;
                 var c = dest.resolve("config.txt");
                 if (java.nio.file.Files.exists(c)) for (var l : java.nio.file.Files.readAllLines(c)) if (l.startsWith("original=")) original = l.substring(9).trim();
-                System.out.println("O modelo ja esta sem SID; vou so reinstalar o primeiro boot.");
-            } else {
-                preparar(sid, marc);
+                if (original == null) {
+                    original = acharOriginal(marc);
+                    if (original != null) System.out.println("SID original (pelos nomes que sobraram): " + original);
+                }
+                System.out.println(original == null ? "O modelo ja esta sem SID; vou so reinstalar o primeiro boot."
+                        : "O modelo ja esta sem SID; vou terminar a troca de " + original + " e reinstalar o primeiro boot.");
+            }
+            if (original != null) {
+                preparar(lerSid(original), marc);
+                // grava o original antes de mexer: se parar no meio, a proxima execucao e o primeiro boot sabem qual era
+                java.nio.file.Files.createDirectories(dest);
+                java.nio.file.Files.writeString(dest.resolve("config.txt"), "marcador=" + txt(marc) + "\r\noriginal=" + original + "\r\n");
                 var arqs = listar();
                 for (var c : arqs) {
                     byte[] cab = cabecalho(c);
                     if (cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f' && !ignorado(c) && u32(cab, 4) != u32(cab, 8)) throw new IllegalStateException("hive sujo: " + c);
                 }
-                System.out.println("O SID sera TIRADO. Cada copia gera o seu no primeiro boot. NAO de boot no modelo depois.");
+                if (!java.util.Arrays.equals(sid, marc)) System.out.println("O SID sera TIRADO. Cada copia gera o seu no primeiro boot. NAO de boot no modelo depois.");
                 for (var c : arqs) {
                     try {
                         arquivo(c);
@@ -52220,7 +52229,7 @@ exit 0
                     }
                 }
                 renomear();
-                System.out.println("Hives: " + nHives + ", arquivos: " + nArq + ", renomeados: " + nRen + "  (as permissoes sao corrigidas no primeiro boot)");
+                System.out.println("Hives: " + nHives + ", arquivos: " + nArq + ", renomeados: " + nRen + (nAdiados > 0 ? ", para o primeiro boot: " + nAdiados : "") + "  (as permissoes sao corrigidas no primeiro boot)");
             }
             instalar(original, marc);
             for (var a : avisos) System.out.println("AVISO: " + a);
@@ -52317,10 +52326,56 @@ exit 0
                     avisos.add("ja existe " + alvo + "; nao renomeei " + p);
                     continue;
                 }
-                java.nio.file.Files.move(p, alvo);
+                try {
+                    java.nio.file.Files.move(p, alvo);
+                } catch (Exception e) {
+                    nAdiados++;
+                    avisos.add("nao renomeei " + raiz.relativize(p) + " (" + (e instanceof java.nio.file.AccessDeniedException ? "acesso negado" : e.getClass().getSimpleName() + " " + e.getMessage()) + "); fica para o primeiro boot");
+                    continue;
+                }
                 nRen++;
                 System.out.println("  " + raiz.relativize(p) + " -> " + alvo.getFileName());
             }
+        }
+        // "S-1-5-21-a-b-c" -> {a, b, c}
+        long[] lerSid(String s) {
+            var m = java.util.regex.Pattern.compile("(?i)S-1-5-21-(\\d+)-(\\d+)-(\\d+)").matcher(s.trim());
+            if (!m.matches()) throw new IllegalStateException("SID original invalido no config.txt: " + s);
+            return new long[]{Long.parseLong(m.group(1)), Long.parseLong(m.group(2)), Long.parseLong(m.group(3))};
+        }
+        // execucao interrompida antes do config.txt: o original e o unico S-1-5-21-a-b-c (com os digitos do marcador) que
+        // ainda aparece em nomes de arquivos e pastas; null = nenhum
+        String acharOriginal(long[] marc) throws Exception {
+            var rx = java.util.regex.Pattern.compile("[Ss]-1-5-21-(\\d+)-(\\d+)-(\\d+)(?![0-9])");
+            var achados = new java.util.TreeSet<String>();
+            java.nio.file.Files.walkFileTree(raiz, new java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                void olhar(java.nio.file.Path x) {
+                    if (x.getFileName() == null) return;
+                    var m = rx.matcher(x.getFileName().toString());
+                    while (m.find()) {
+                        boolean ok = true;
+                        long[] s = new long[3];
+                        for (int i = 0; i < 3 && ok; i++) {
+                            ok = m.group(i + 1).length() == Long.toString(marc[i]).length() && m.group(i + 1).length() <= 10;
+                            if (ok) s[i] = Long.parseLong(m.group(i + 1));
+                        }
+                        if (ok && !java.util.Arrays.equals(s, marc)) achados.add(txt(s));
+                    }
+                }
+                public java.nio.file.FileVisitResult preVisitDirectory(java.nio.file.Path d, java.nio.file.attribute.BasicFileAttributes a) {
+                    olhar(d);
+                    return !d.equals(raiz) && reparse(d) ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
+                }
+                public java.nio.file.FileVisitResult visitFile(java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                    olhar(f);
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+            if (achados.size() > 1) throw new IllegalStateException("o modelo ja tem o marcador, mas sobraram nomes com mais de um SID: " + achados);
+            return achados.isEmpty() ? null : achados.first();
         }
         void instalar(String original, long[] marc) throws Exception {
             byte[] soft = ler(cfg.resolve("SOFTWARE"));
