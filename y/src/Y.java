@@ -52175,6 +52175,7 @@ exit 0
         String parteNova, txtN;
         java.nio.file.Path raiz, cfg, dest;
         int nHives, nArq, nRen, nAdiados;
+        java.util.Set<java.nio.file.Path> mudados = new java.util.LinkedHashSet<>();   // arquivos com o SID (vao para o arquivos.txt)
         java.util.List<String> avisos = new java.util.ArrayList<>();
         void rodar(String r) throws Exception {
             raiz = java.nio.file.Path.of(r);
@@ -52293,10 +52294,12 @@ exit 0
                 var wal = c.resolveSibling(c.getFileName() + "-wal");
                 if (java.nio.file.Files.exists(wal) && java.nio.file.Files.size(wal) > 0 && contem(ler(wal))) {
                     avisos.add(c + ": SQLite com WAL pendente; fica para o primeiro boot");
+                    mudados.add(c);
                     return;
                 }
             }
             if (subst(d, hive ? 0x1000 : 0) == 0) return;
+            mudados.add(c);
             if (hive) {
                 corrigirListas(d, up(txtN));
                 percorrer(d);
@@ -52377,6 +52380,25 @@ exit 0
             if (achados.size() > 1) throw new IllegalStateException("o modelo ja tem o marcador, mas sobraram nomes com mais de um SID: " + achados);
             return achados.isEmpty() ? null : achados.first();
         }
+        // arquivos.txt: os arquivos em que o SID foi achado (caminho relativo, ja com os nomes renomeados), para o primeiro
+        // boot tratar so eles em vez de reler Users e ProgramData inteiros; junta com a lista de uma execucao anterior
+        void gravarLista() throws Exception {
+            var la = dest.resolve("arquivos.txt");
+            var todos = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+            if (java.nio.file.Files.exists(la)) for (var l : java.nio.file.Files.readAllLines(la)) if (!l.isBlank()) todos.add(l.trim());
+            for (var c : mudados) {
+                var r = raiz.relativize(c);
+                java.nio.file.Path q = null;
+                for (var parte : r) {
+                    var n = rxNome == null ? parte.toString() : rxNome.matcher(parte.toString()).replaceAll(parteNova);
+                    q = q == null ? java.nio.file.Path.of(n) : q.resolve(n);
+                }
+                todos.add((java.nio.file.Files.exists(raiz.resolve(q)) ? q : r).toString().replace('/', '\\'));
+            }
+            java.nio.file.Files.createDirectories(dest);
+            java.nio.file.Files.writeString(la, String.join("\r\n", todos) + "\r\n");
+            System.out.println("Lista para o primeiro boot: " + todos.size() + " arquivos em " + la);
+        }
         void instalar(String original, long[] marc) throws Exception {
             byte[] soft = ler(cfg.resolve("SOFTWARE"));
             byte[] sr = valor(soft, achar(soft, "Microsoft", "Windows NT", "CurrentVersion"), "SystemRoot");
@@ -52397,6 +52419,7 @@ exit 0
                 for (var p : w.sorted(java.util.Comparator.reverseOrder()).toList()) java.nio.file.Files.delete(p);
             }
             java.nio.file.Files.writeString(dest.resolve("config.txt"), "marcador=" + txt(marc) + "\r\n" + (original != null ? "original=" + original + "\r\n" : ""));
+            gravarLista();
             var sysp = cfg.resolve("SYSTEM");
             byte[] h = ler(sysp);
             long k = achar(h, "Setup");
@@ -53198,7 +53221,7 @@ exit 0
             [DllImport("kernel32.dll")]
             public static extern bool FindClose(IntPtr h);
 
-            [StructLayout(LayoutKind.Sequential)]
+            [StructLayout(LayoutKind.Sequential, Pack = 4)]   // Pack 4: LUID do Windows e alinhado em 4 (sem isso o privilegio nao e ativado)
             struct TOKEN_PRIVILEGES { public int Count; public long Luid; public int Attr; }
             [DllImport("advapi32.dll", SetLastError = true)]
             static extern bool OpenProcessToken(IntPtr proc, int access, out IntPtr token);
@@ -53348,11 +53371,29 @@ exit 0
                 }
                 Log.W("  valores: {0}, permissoes de chaves: {1}, chaves renomeadas: {2}", nValores, nSd, nChavesRen);
 
-                Log.W("[2/4] Hives em arquivo e outros arquivos");
-                foreach (string pasta in PastasConteudo)
+                string lista = Path.Combine(dir, "arquivos.txt");
+                if (File.Exists(lista))
                 {
-                    string topo = Path.Combine(raiz, pasta);
-                    if (Directory.Exists(topo)) Varrer(topo, carregados);
+                    // so os arquivos em que o tiraSid achou o SID (ele ja varreu estas pastas, com os mesmos filtros)
+                    string[] linhas = File.ReadAllLines(lista);
+                    Log.W("[2/4] Hives em arquivo e outros arquivos (lista do tiraSid: {0})", linhas.Length);
+                    foreach (string l in linhas)
+                    {
+                        if (l.Trim().Length == 0) continue;
+                        string c = Path.Combine(raiz, l.Trim());
+                        if (!File.Exists(c)) { Log.W("  nao existe mais: {0}", c); continue; }
+                        try { Arquivo(c, carregados); }
+                        catch (Exception e) { nErros++; Log.W("  falha em {0}: {1}", c, e.Message); }
+                    }
+                }
+                else
+                {
+                    Log.W("[2/4] Hives em arquivo e outros arquivos");
+                    foreach (string pasta in PastasConteudo)
+                    {
+                        string topo = Path.Combine(raiz, pasta);
+                        if (Directory.Exists(topo)) Varrer(topo, carregados);
+                    }
                 }
                 Log.W("  hives: {0}, arquivos: {1}, adiados para o boot: {2}", nHives, nArquivos, nAdiados);
 
