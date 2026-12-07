@@ -44592,7 +44592,7 @@ class Particao {
             else if (args.length > 0 && args[0].equalsIgnoreCase("compare")) app.comparar(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("format_efi")) app.formatarEfi(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("format_efi_ybootloader")) app.formatarEfiYbootloader(java.util.Arrays.copyOfRange(args, 1, args.length));
-            else if (args.length > 0 && args[0].toLowerCase().matches("format_(refs|ntfs|fat32|exfat)")) app.formatar(args[0].substring(7).toLowerCase(), java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].toLowerCase().matches("format_(refs|ntfs|fat32|exfat|ext4)")) app.formatar(args[0].substring(7).toLowerCase(), java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("reguid")) app.reguid(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("reserie")) app.reserie(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("tiraSid")) app.tiraSid(java.util.Arrays.copyOfRange(args, 1, args.length));
@@ -44635,7 +44635,7 @@ class Particao {
                         y par format_refs 1#TAIL
                         y par format_refs a.vhdx#3 2000
                         y par format_refs a.vhdx#3 max
-                        opcoes: format_refs, format_ntfs, format_fat32 e format_exfat
+                        opcoes: format_refs, format_ntfs, format_fat32, format_exfat e format_ext4
                         detalhe: 1#3 significa disco 1 particao 3
                         detalhe2: olhe list para ver o que é TAIL
                     # copia particao
@@ -46608,11 +46608,12 @@ class Particao {
     // ====================================================================== FORMAT
 
     /**
-     * format_refs | format_ntfs | format_fat32 | format_exfat a.vhdx#N|1#3 [MB|max]: formata a particao N, em Java (sem o format do Windows; o que havia
+     * format_refs | format_ntfs | format_fat32 | format_exfat | format_ext4 a.vhdx#N|1#3 [MB|max]: formata a particao N, em Java (sem o format do Windows; o que havia
      * nela se perde). Particao existente: MB/max mudam antes so a entrada da GPT (max = ate o livre logo depois dela);
      * sem tamanho, fica como esta. #N livre ou #TAIL: cria a particao ali (sem tamanho ou max = todo o livre) e grava
      * a entrada da GPT so no fim. Minimo: ReFS 1088 MB (o FS ocupa a particao arredondada para baixo a 64 MB), NTFS 16 MB,
-     * FAT32 36 MB (65525 clusters), exFAT 16 MB.
+     * FAT32 36 MB (65525 clusters), exFAT 16 MB, ext4 16 MB. ext4: a entrada da GPT fica com o tipo Linux (o Windows nao
+     * oferece formatar).
      */
     private void formatar(String fs, String[] args) throws Exception {
         String uso = "use: format_" + fs + " a.vhdx#N [MB|max] | format_" + fs + " 1#3 [MB|max]";
@@ -46662,7 +46663,7 @@ class Particao {
             String onde = tail ? "#TAIL" : "#" + num;
             if (novo > Math.max(max, p == null ? 0 : pTam(p)))
                 throw new Exception("nao cabe: " + novo / MiB + " MB, mas a " + onde + " so pode ir ate " + max / MiB + " MB.");
-            String nomeFs = switch (fs) { case "refs" -> "ReFS"; case "ntfs" -> "NTFS"; case "fat32" -> "FAT32"; default -> "exFAT"; };
+            String nomeFs = switch (fs) { case "refs" -> "ReFS"; case "ntfs" -> "NTFS"; case "fat32" -> "FAT32"; case "ext4" -> "ext4"; default -> "exFAT"; };
             long minimo = switch (fs) { case "refs" -> 1088 * MiB; case "fat32" -> 36 * MiB; default -> 16 * MiB; };
             if (novo < minimo)
                 throw new Exception("o " + nomeFs + " precisa de pelo menos " + minimo / MiB + " MB; a " + onde + " ficaria com " + mb(novo) + ".");
@@ -46675,9 +46676,16 @@ class Particao {
                 case "refs" -> d.gerarRefs(ini, novo / 4096 / REFS_BANDA * REFS_BANDA);
                 case "ntfs" -> d.gerarNtfs(ini, novo);
                 case "fat32" -> d.gerarFat32(ini, novo);
+                case "ext4" -> d.gerarExt4(ini, novo);
                 default -> d.gerarExfat(ini, novo);
             }
-            if (p == null) d.adicionarParticao((Integer) x[3], ini / d.setor, (ini + novo) / d.setor - 1, T_BASICO, 0, "Basic data partition", null);
+            boolean ext4 = fs.equals("ext4");
+            if (p == null) d.adicionarParticao((Integer) x[3], ini / d.setor, (ini + novo) / d.setor - 1, ext4 ? T_LINUX : T_BASICO, 0,
+                    ext4 ? "Linux filesystem" : "Basic data partition", null);
+            else if (ext4 && !pTipo(p).equals(T_LINUX)) {     // existente: o tipo passa a Linux
+                putGuid(d.gptEnt, (pNum(p) - 1) * d.gptTamEnt, T_LINUX);
+                d.escreverGpt();
+            }
         } finally { d.fechar(); }
         if (disco) diskpart("reexaminar os discos", "rescan");   // o Windows passa a ver a particao e o FS novos
     }
@@ -48965,6 +48973,194 @@ class Particao {
         1FB3:1:9 1FCC:1:-9 1FD0:2:8 1FE0:2:8 1FE5:1:7 1FFC:1:-9 214E:1:-28 2170:10:-16 2184:1:-1 24D0:1A:-26
         2C30:2F:-48 2C61:1:-1 2C68:6:-1,0 2C76:1:-1 2C81:64:-1,0 2D00:26:-7264 FF41:1A:-32
         """;
+
+    // ---- ext4 (como o mke2fs: bloco de 4 KB, 32768 blocos por grupo, inode de 256 B, journal interno)
+
+    /**
+     * ext4 vazio em off: bloco 4 KB, 1 inode a cada 16 KB, sparse_super, extents, dir_index, journal (inode 8) e
+     * lost+found; sem 64bit (ate 16 TB) e sem metadata_csum (os descritores levam o crc16 do uninit_bg). As tabelas de
+     * inodes dos grupos 1+ nao sao zeradas aqui (INODE_UNINIT + itable_unused): o kernel zera em segundo plano na
+     * primeira montagem, como o lazy_itable_init do mke2fs.
+     */
+    private void gerarExt4(long off, long bytes) throws Exception {
+        final int B = 4096, BPG = 32768, ISZ = 256, DESC = 32, LF = 4;
+        long tot = bytes / B;
+        if (tot > 0xFFFFFFFFL) throw new Exception("ext4 (sem 64bit) vai ate 16 TB.");
+        long jb = tot < 32768 ? 1024 : tot < 262144 ? 4096 : tot < 524288 ? 8192 : tot < 4194304 ? 16384 : tot < 8388608 ? 32768 : 65536;
+        int ng = 0, gdt = 0, ipg = 0, itb = 0;
+        for (int i = 0; i < 2; i++) {                         // ultimo grupo pequeno demais para os metadados: sai (como o mke2fs)
+            ng = (int) Math.ceilDiv(tot, BPG);
+            gdt = (int) Math.ceilDiv((long) ng * DESC, B);
+            ipg = (int) Math.min(8192, Math.ceilDiv(Math.ceilDiv(tot * B / 16384, ng), 16) * 16);
+            itb = ipg * ISZ / B;
+            long ultimo = tot - (long) (ng - 1) * BPG;
+            if (ng > 1 && ultimo < (ext4Sb(ng - 1) ? 1 + gdt : 0) + 2 + itb + 50) tot = (long) (ng - 1) * BPG;
+            else break;
+        }
+        // layout de cada grupo: [superbloco + GDT] (so nos grupos com copia), bitmap de blocos, de inodes, tabela de inodes
+        long[] bb = new long[ng], fim = new long[ng], usado = new long[ng];
+        for (int g = 0; g < ng; g++) {
+            long ini = (long) g * BPG;
+            bb[g] = ini + (ext4Sb(g) ? 1 + gdt : 0);
+            usado[g] = bb[g] + 2 + itb;                        // fim do que esta ocupado (tudo contiguo desde o inicio do grupo)
+            fim[g] = Math.min(ini + BPG, tot);
+            if (usado[g] > fim[g]) throw new Exception("pequena demais para ext4.");
+        }
+        long raiz = usado[0], lf = raiz + 1;
+        usado[0] += 1 + LF;
+        if (usado[0] > fim[0]) throw new Exception("pequena demais para ext4.");
+        // journal: trechos contiguos (ate 32768 blocos cada, ate 4 no inode) a partir do primeiro livre
+        var trechos = new java.util.ArrayList<long[]>();      // {bloco logico, fisico, qtd}
+        long falta = jb, logico = 0;
+        for (int g = 0; g < ng && falta > 0; g++) {
+            while (falta > 0 && usado[g] < fim[g]) {
+                long n = Math.min(Math.min(falta, 32768), fim[g] - usado[g]);
+                long[] u = trechos.isEmpty() ? null : trechos.get(trechos.size() - 1);
+                if (u != null && u[1] + u[2] == usado[g] && u[2] + n <= 32768) u[2] += n;
+                else trechos.add(new long[]{logico, usado[g], n});
+                usado[g] += n; logico += n; falta -= n;
+            }
+        }
+        if (falta > 0 || trechos.size() > 4) throw new Exception("pequena demais para ext4 (o journal nao coube).");
+
+        int agora = (int) (System.currentTimeMillis() / 1000);
+        var rnd = new java.security.SecureRandom();
+        byte[] uuid = new byte[16], semente = new byte[16];
+        rnd.nextBytes(uuid); rnd.nextBytes(semente);
+        uuid[6] = (byte) (uuid[6] & 0x0F | 0x40); uuid[8] = (byte) (uuid[8] & 0x3F | 0x80);
+
+        // descritores dos grupos (32 B, crc16 do uninit_bg)
+        byte[] gd = new byte[gdt * B];
+        long livresB = 0;
+        for (int g = 0; g < ng; g++) {
+            int o = g * DESC;
+            long livres = fim[g] - usado[g];
+            livresB += livres;
+            put32(gd, o, (int) bb[g]); put32(gd, o + 4, (int) bb[g] + 1); put32(gd, o + 8, (int) bb[g] + 2);
+            put16(gd, o + 12, (int) livres);
+            put16(gd, o + 14, g == 0 ? ipg - 11 : ipg);
+            put16(gd, o + 16, g == 0 ? 2 : 0);                 // raiz e lost+found
+            put16(gd, o + 18, g == 0 ? 0x4 : 0x1);             // grupo 0: ITABLE_ZEROED; demais: INODE_UNINIT
+            put16(gd, o + 28, g == 0 ? ipg - 11 : ipg);        // itable_unused
+            int crc = crc16(0xFFFF, uuid, 0, 16);
+            crc = crc16(crc, new byte[]{(byte) g, (byte) (g >>> 8), (byte) (g >>> 16), (byte) (g >>> 24)}, 0, 4);
+            put16(gd, o + 30, crc16(crc, gd, o, 30));
+        }
+
+        // inodes 1..11 (primeiro bloco da tabela do grupo 0): 2 = raiz, 8 = journal, 11 = lost+found
+        byte[] it = new byte[B];
+        java.util.function.BiFunction<Integer, Integer, Integer> ino = (n, modo) -> {
+            int o = (n - 1) * ISZ;
+            put16(it, o, modo);
+            put32(it, o + 8, agora); put32(it, o + 12, agora); put32(it, o + 16, agora);
+            put32(it, o + 32, 0x80000);                        // EXTENTS_FL
+            put16(it, o + 40, 0xF30A); put16(it, o + 44, 4);   // cabecalho de extents: magic, max 4, profundidade 0
+            put16(it, o + 128, 32); put32(it, o + 144, agora); // i_extra_isize, crtime
+            return o;
+        };
+        int oR = ino.apply(2, 0x41ED);                         // drwxr-xr-x
+        put16(it, oR + 26, 3); put32(it, oR + 4, B); put32(it, oR + 28, B / 512);
+        put16(it, oR + 42, 1); put16(it, oR + 56, 1); put32(it, oR + 60, (int) raiz);   // 1 extent: bloco 0, 1 bloco
+        int oL = ino.apply(11, 0x41C0);                        // drwx------
+        put16(it, oL + 26, 2); put32(it, oL + 4, LF * B); put32(it, oL + 28, LF * B / 512);
+        put16(it, oL + 42, 1); put16(it, oL + 56, LF); put32(it, oL + 60, (int) lf);
+        int oJ = ino.apply(8, 0x8180);                         // -rw-------
+        put16(it, oJ + 26, 1); put32(it, oJ + 4, (int) (jb * B)); put32(it, oJ + 108, (int) (jb * B >>> 32));
+        put32(it, oJ + 28, (int) (jb * B / 512));
+        put16(it, oJ + 42, trechos.size());
+        for (int i = 0; i < trechos.size(); i++) {
+            long[] t = trechos.get(i);
+            int e = oJ + 52 + 12 * i;
+            put32(it, e, (int) t[0]); put16(it, e + 4, (int) t[2]); put32(it, e + 8, (int) t[1]);
+        }
+
+        // superbloco (a copia de cada grupo leva o numero dele em s_block_group_nr)
+        byte[] sb = new byte[1024];
+        put32(sb, 0, ipg * ng); put32(sb, 4, (int) tot); put32(sb, 8, (int) (tot / 20));
+        put32(sb, 12, (int) livresB); put32(sb, 16, ipg * ng - 11);
+        put32(sb, 24, 2); put32(sb, 28, 2);                    // log do bloco e do cluster: 1024 << 2
+        put32(sb, 32, BPG); put32(sb, 36, BPG); put32(sb, 40, ipg);
+        put32(sb, 48, agora); put16(sb, 54, 0xFFFF);           // wtime, max_mnt_count -1
+        put16(sb, 56, 0xEF53); put16(sb, 58, 1); put16(sb, 60, 1);   // magic, limpo, erros: continua
+        put32(sb, 64, agora); put32(sb, 76, 1);                // lastcheck, rev 1 (dinamico)
+        put32(sb, 84, 11); put16(sb, 88, ISZ);
+        put32(sb, 92, 0x4 | 0x8 | 0x20);                       // compat: has_journal, ext_attr, dir_index
+        put32(sb, 96, 0x2 | 0x40);                             // incompat: filetype, extents
+        put32(sb, 100, 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40);  // ro: sparse_super, large_file, huge_file, uninit_bg, dir_nlink, extra_isize
+        System.arraycopy(uuid, 0, sb, 104, 16);
+        put32(sb, 224, 8);                                     // inode do journal
+        System.arraycopy(semente, 0, sb, 236, 16);
+        sb[252] = 1; sb[253] = 1;                              // hash half_md4; copia dos blocos do journal no superbloco
+        put32(sb, 256, 0x0C);                                  // user_xattr, acl
+        put32(sb, 264, agora);
+        System.arraycopy(it, oJ + 40, sb, 268, 60);            // s_jnl_blocks: i_block do journal + tamanho
+        put32(sb, 268 + 60, (int) (jb * B >>> 32)); put32(sb, 268 + 64, (int) (jb * B));
+        put16(sb, 348, 32); put16(sb, 350, 32);                // min/want extra_isize
+        put32(sb, 352, 1);                                     // hash com sinal (char do x86)
+
+        // diretorios: raiz (., .., lost+found) e lost+found (., .. e 3 blocos vazios)
+        byte[] dR = new byte[B], dL = new byte[LF * B];
+        ext4Dir(dR, 0, 2, 12, "."); ext4Dir(dR, 12, 2, 12, ".."); ext4Dir(dR, 24, 11, B - 24, "lost+found");
+        ext4Dir(dL, 0, 11, 12, "."); ext4Dir(dL, 12, 2, B - 12, "..");
+        for (int k = 1; k < LF; k++) put16(dL, k * B + 4, B);
+
+        // journal: zerado e com o superbloco do jbd2 (big-endian) no primeiro bloco
+        byte[] js = new byte[B];
+        putBe32(js, 0, 0xC03B3998); putBe32(js, 4, 4);         // magic, superbloco v2
+        putBe32(js, 12, B); putBe32(js, 16, (int) jb); putBe32(js, 20, 1); putBe32(js, 24, 1);
+        System.arraycopy(uuid, 0, js, 48, 16);
+        putBe32(js, 64, 1);                                    // nr_users
+
+        // grava: zera o bloco 0 (some a assinatura antiga), superbloco + GDT nos grupos com copia, bitmaps, inodes, dados
+        byte[] z = new byte[BLOCO];
+        gravar(off, z, 0, B);
+        for (int g = 0; g < ng; g++) {
+            long ini = off + (long) g * BPG * B;
+            if (ext4Sb(g)) {
+                put16(sb, 90, g);
+                gravar(g == 0 ? ini + 1024 : ini, sb, 0, sb.length);
+                gravar(ini + B, gd, 0, gd.length);
+            }
+            byte[] bmB = new byte[B], bmI = new byte[B];
+            for (long b = 0; b < BPG; b++) if (b < usado[g] - (long) g * BPG || b >= fim[g] - (long) g * BPG) bmB[(int) (b / 8)] |= (byte) (1 << (b % 8));
+            for (int i = ipg; i < 8 * B; i++) bmI[i / 8] |= (byte) (1 << (i % 8));   // fim do bitmap de inodes: 1
+            if (g == 0) for (int i = 0; i < 11; i++) bmI[i / 8] |= (byte) (1 << (i % 8));
+            gravar(off + bb[g] * B, bmB, 0, B);
+            gravar(off + (bb[g] + 1) * B, bmI, 0, B);
+        }
+        long tab = off + (bb[0] + 2) * B;
+        for (long o = 0; o < (long) itb * B; o += z.length) gravar(tab + o, z, 0, (int) Math.min(z.length, (long) itb * B - o));
+        gravar(tab, it, 0, B);
+        gravar(off + raiz * B, dR, 0, B);
+        gravar(off + lf * B, dL, 0, dL.length);
+        for (long[] t : trechos)
+            for (long o = 0; o < t[2] * B; o += z.length) gravar(off + t[1] * B + o, z, 0, (int) Math.min(z.length, t[2] * B - o));
+        gravar(off + trechos.get(0)[1] * B, js, 0, B);
+    }
+
+    /** sparse_super: copia do superbloco e da GDT nos grupos 0, 1 e potencias de 3, 5 e 7. */
+    private boolean ext4Sb(long g) {
+        if (g <= 1) return true;
+        for (int b : new int[]{3, 5, 7}) { long x = b; while (x < g) x *= b; if (x == g) return true; }
+        return false;
+    }
+
+    /** Entrada de diretorio com filetype (tipo 2 = diretorio). */
+    private void ext4Dir(byte[] b, int o, int ino, int rec, String nome) {
+        put32(b, o, ino); put16(b, o + 4, rec); b[o + 6] = (byte) nome.length(); b[o + 7] = 2;
+        putAscii(b, o + 8, nome);
+    }
+
+    private void putBe32(byte[] b, int o, int v) { b[o] = (byte) (v >>> 24); b[o + 1] = (byte) (v >>> 16); b[o + 2] = (byte) (v >>> 8); b[o + 3] = (byte) v; }
+
+    /** crc16 do kernel (polinomio 0x8005 refletido), usado no checksum dos descritores de grupo (uninit_bg). */
+    private int crc16(int crc, byte[] b, int o, int n) {
+        for (int i = o; i < o + n; i++) {
+            crc ^= b[i] & 0xFF;
+            for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0xA001 : crc >>> 1;
+        }
+        return crc & 0xFFFF;
+    }
 
     // ======================================================================= TESTE
 
