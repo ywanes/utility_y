@@ -62270,7 +62270,7 @@ Exemplos...
     ativar windows e office:
         powershell adm -> irm https://get.activated.win | iex
     ativar sudo no windows(cmd admin - para desligar é 0)
-        reg add "HKLM\\SOFTWARE\Microsoft\\Windows\\CurrentVersion\\Sudo" /v Enabled /t REG_DWORD /d 3 /f
+        reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Sudo" /v Enabled /t REG_DWORD /d 3 /f
 [y vnc]
     Uso:
         y vnc 127.0.0.1:5901
