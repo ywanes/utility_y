@@ -45080,6 +45080,7 @@ class Particao {
                     if (java.util.Arrays.equals(e.getValue(), b)) { letra = String.format("%-7s", e.getKey() + ":"); break; }
             }
             Object[] fs = d.fsInfo(p);
+            if (fs == null) fs = d.ext4Info(p);                // so no list: o resto (clone, resize...) segue tratando o ext4 como conteudo
             // serie como o "vol" mostra (32 bits baixos); GUID = o da particao na GPT
             String serie = fs == null ? "" : String.format("%04X-%04X", ((Long) fs[3] >>> 16) & 0xFFFF, (Long) fs[3] & 0xFFFF);
             String guid = d.temGpt ? guidStr(d.gptEnt, (pNum(p) - 1) * d.gptTamEnt + 16) : "-";
@@ -45190,6 +45191,27 @@ class Particao {
     }
 
     /**
+     * {"ext4"|"ext3"|"ext2", bytes do FS, tamanho do bloco, serie} pelo superbloco (magic EF53 no byte 1024+56), ou null.
+     * ext4 = com extents; ext3 = journal sem extents; ext2 = sem journal. Serie = os 4 primeiros bytes do UUID (o blkid
+     * mostra o UUID inteiro). So o list usa.
+     */
+    private Object[] ext4Info(Object[] p) throws java.io.IOException {
+        if (pTam(p) < 2048) return null;
+        byte[] sb = new byte[1024];
+        ler(pOff(p) + 1024, sb, 0, 1024);
+        if (le16(sb, 56) != 0xEF53) return null;
+        int log = le32(sb, 24);
+        if (log < 0 || log > 6) return null;
+        int bloco = 1024 << log;
+        boolean bits64 = (le32(sb, 96) & 0x80) != 0;
+        long blocos = (le32(sb, 4) & 0xFFFFFFFFL) | (bits64 ? (long) le32(sb, 336) << 32 : 0);
+        String nome = (le32(sb, 96) & 0x40) != 0 ? "ext4" : (le32(sb, 92) & 0x4) != 0 ? "ext3" : "ext2";
+        long serie = (sb[104] & 0xFFL) << 24 | (sb[105] & 0xFFL) << 16 | (sb[106] & 0xFFL) << 8 | (sb[107] & 0xFFL);
+        long bytes = blocos * bloco;
+        return new Object[]{nome, bytes > 0 && bytes <= pTam(p) ? bytes : pTam(p), bloco, serie};
+    }
+
+    /**
      * Espaco livre DENTRO do FS (o que o Windows mostraria como livre), lido do mapa de uso: NTFS = $Bitmap
      * (registro 6 da MFT), FAT32 = entradas zeradas da FAT, exFAT = bitmap de alocacao do diretorio raiz.
      * ReFS: EXPERIMENTAL, ver livreRefs. -1 = nao da para saber (estrutura que nao confere).
@@ -45234,6 +45256,11 @@ class Particao {
                     return -1;
                 }
                 case "ReFS": return livreRefs(pOff(p), b);
+                case "ext4": case "ext3": case "ext2": {       // superbloco: blocos livres x tamanho do bloco
+                    byte[] sb = new byte[1024];
+                    ler(pOff(p) + 1024, sb, 0, 1024);
+                    return ((le32(sb, 12) & 0xFFFFFFFFL) | (long) le32(sb, 344) << 32) << (10 + le32(sb, 24));
+                }
                 default: return -1;
             }
         } catch (Exception e) { return -1; }
@@ -46589,11 +46616,18 @@ class Particao {
             // baixa num .parcial e so renomeia no fim: download interrompido nao fica no cache
             var parcial = new java.io.File(CACHE + modelo + ".rar.parcial");
             if (!new java.io.File(CACHE).isDirectory() && !new java.io.File(CACHE).mkdirs()) throw new Exception("nao consegui criar " + CACHE);
+            // mesmo caso do baixarYbootloaderEfi: o Y.java forca https.protocols=TLSv1.1 no arranque e o Java moderno
+            // desabilita o TLSv1.1 ("No appropriate protocol"). TLS 1.2/1.3 so durante o download; depois restaura.
+            String tlsAnterior = System.getProperty("https.protocols");
+            System.setProperty("https.protocols", "TLSv1.2,TLSv1.3");
             try (var in = java.net.URI.create(URL_MODELOS + modelo + ".rar").toURL().openStream()) {
                 java.nio.file.Files.copy(in, parcial.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             } catch (java.io.IOException e) {
                 parcial.delete();
                 throw new Exception("nao consegui baixar " + URL_MODELOS + modelo + ".rar (" + e.getMessage() + ")");
+            } finally {
+                if (tlsAnterior == null) System.clearProperty("https.protocols");
+                else System.setProperty("https.protocols", tlsAnterior);
             }
             java.nio.file.Files.move(parcial.toPath(), arq.toPath());
         }
@@ -61041,7 +61075,7 @@ Exemplos...
             y par format_refs 1#TAIL
             y par format_refs a.vhdx#3 2000
             y par format_refs a.vhdx#3 max
-            opcoes: format_refs, format_ntfs, format_fat32 e format_exfat
+            opcoes: format_refs, format_ntfs, format_fat32, format_exfat e format_ext4
             detalhe: 1#3 significa disco 1 particao 3
             detalhe2: olhe list para ver o que é TAIL
         # copia particao
@@ -62369,5 +62403,3 @@ ORA-01438
         return "";
     }
 }
-
-
