@@ -44561,6 +44561,8 @@ class Particao {
     private long tamanho;
     private int setor = 512;
     private long batOffset, blocoVhdx, chunkRatio, tamanhoOff, fimRegioes;
+    private long batLen;                 // tamanho da regiao da BAT (o que cabe sem mudar a BAT de lugar)
+    private boolean fixoVhdx;            // LeaveBlocksAllocated: VHDX fixo (todo bloco alocado)
     private long[] bat;
     private byte[] cab;
     private int cabSlot;
@@ -44582,7 +44584,7 @@ class Particao {
                 app.listar(args.length > i ? args[i] : null);
             }
             else if (args.length > 0 && args[0].equalsIgnoreCase("-test")) app.testar(args.length > 1 ? args[1] : null);
-            else if (args.length > 0 && args[0].equalsIgnoreCase("maximum")) app.maximo(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && (args[0].equalsIgnoreCase("resize") || args[0].equalsIgnoreCase("maximum"))) app.maximo(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("detach")) app.desanexar(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("delete")) app.apagar(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].toLowerCase().matches("create_by_template_1g_(vazio|refs|winre_refs)"))
@@ -44594,6 +44596,9 @@ class Particao {
             else if (args.length > 0 && args[0].equalsIgnoreCase("reguid")) app.reguid(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("reserie")) app.reserie(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("tiraSid")) app.tiraSid(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].equalsIgnoreCase("empacotar")) Empacotar.main(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].equalsIgnoreCase("gpt")) app.gpt(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].equalsIgnoreCase("convert")) app.converter(java.util.Arrays.copyOfRange(args, 1, args.length));
             else app.clonar(args);
         } catch (Exception e) {
             System.err.println();
@@ -44672,12 +44677,27 @@ class Particao {
                     # desmonta particao (inclusive montada sem letra) para poder gravar nela
                         y par detach 1#3
                         obs: volta a montar com diskpart (select disk 1, select partition N, assign) ou reexaminando os discos
+                    # gpt - inicializa como GPT um disco vazio (como o diskpart: sel dis 3 + convert gpt)
+                        y par gpt 3
+                        y par gpt a.vhdx
+                        y par gpt 3 -msr                      # cria tambem a MSR de 16 MB
+                        obs: so disco vazio (sem tabela ou MBR sem particoes); com particao: recusa (use delete antes)
+                        obs2: ja GPT: recusa e nao mexe; em Java, sem diskpart; disco fisico: reexamine os discos depois para o Windows ver
+                    # empacotar - disco novo com GPT + NTFS + \\vhdxs\\arquivo (ou \\vhds\\ para .vhd), para o ybootloader achar
+                        y par empacotar win11_98G.vhdx novo.vmdk 110000
+                        y par empacotar win11_98G.vhdx novo.vhdx 110000 -cheio
+                        y par empacotar alpine.vhd novo.vmdk 4000
+                        obs: tamanho em MB; destino .vmdk (dinamico: monolithicSparse; -cheio: monolithicFlat) ou .vhdx (dinamico ou fixo)
+                        obs2: comando isolado (codigo proprio), em Java, sem diskpart/qemu-img; gera direto, sem temporario
                     # teste automatico
                         y par -test
-                    # altera tamanho particao
-                        y par maximum a.vhdx#1 3000    
-                        y par maximum a.vhdx#1 max
-                        y par maximum a.vhdx 3000
+                    # resize - altera tamanho particao
+                        y par resize a.vhdx#1 3000
+                        y par resize a.vhdx#1 max
+                        y par resize a.vhdx 3000
+                        obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
+                        obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N), que usa o diskpart
+                        obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
                         # detalhe: refs nao aceita diminuicao de particao,
                         #                                      nesses casos faça a copia com wimlib(ele consegue copiar o windows corretamente)
                         #                                                wimlib-imagex capture D:\\ C:\\temp.wim --compress=none
@@ -44707,6 +44727,24 @@ class Particao {
                         y par tiraSid c:\\tmp\\a.vhdx
                         obs: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
                         obs2: depois disso nao de boot no modelo; de boot so nas copias
+                    # convert - extensoes(aceita a mesma extensao podendo enxugar)
+                        y par convert a.vhdx b.raw            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
+                        y par convert a.vhdx b.img            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
+                        y par convert a.vhdx b.qcow2          # qcow2 v3, cluster de 64 KB, so o que tem dado
+                        y par convert a.qcow2 b.vhdx          # vhdx  dinamico (bloco de 8 a 32 MB conforme o tamanho)
+                        y par convert a.qcow2 b.vhd           # vhd   dinamico (blocos de 2 MB; ate 2040 GB)
+                        y par convert a.qcow2 b.vdi           # vdi   dinamico (blocos de 1 MB)
+                        y par convert a.qcow2 b.vmdk          # vmdk  monolithicSparse (um arquivo so; ate ~2 TB)
+                        y par convert a.vhdx b.raw   -cheio   # raw   tudo gravado (pre-alocado)
+                        y par convert a.vhdx b.img   -cheio   # raw   tudo gravado (pre-alocado)
+                        y par convert a.vhdx b.qcow2 -cheio   # qcow2 todo cluster alocado (pre-alocado)
+                        y par convert a.qcow2 b.vhdx -cheio   # vhdx  fixo
+                        y par convert a.qcow2 b.vhd  -cheio   # vhd   fixo
+                        y par convert a.qcow2 b.vdi  -cheio   # vdi   estatico (fixo)
+                        y par convert a.qcow2 b.vmdk -cheio   # vmdk  monolithicFlat (gera b.vmdk + b-flat.vmdk)
+                        obs: tudo em Java, sem qemu-img; a origem nao e alterada; o destino nao pode existir (menos a propria origem)
+                        obs2: origem aceita tambem qcow2 compactado (deflate) e vmdk twoGbMaxExtentSparse/Flat
+                        obs3: recusa diferenciais (vhd, vhdx, vdi, qcow2 com backing, vmdk com pai), qcow2 criptografado/zstd e vmdk streamOptimized
                     # detalhe use sempre GPT nos discos
                     # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
                     """);
@@ -45301,7 +45339,7 @@ class Particao {
             if (d.fisico) d.abrirBruto("\\\\.\\PhysicalDrive" + spec, "Disco " + spec, w);
             else if (s.endsWith(".vhdx")) d.abrirVhdx(spec, w);
             else if (s.endsWith(".vhd")) d.abrirVhd(spec, w);
-            else if (s.endsWith(".img")) d.abrirBruto(spec, spec, w);
+            else if (s.endsWith(".img") || s.endsWith(".raw")) d.abrirBruto(spec, spec, w);
             else throw new Exception("dispositivo invalido: " + spec);
             d.lerTabela();
         } catch (java.io.FileNotFoundException e) {
@@ -45460,7 +45498,7 @@ class Particao {
             int o = 16 + i * 32;
             String g = guidStr(rt, o);
             fimRegioes = Math.max(fimRegioes, le64(rt, o + 16) + (le32(rt, o + 24) & 0xFFFFFFFFL));
-            if (g.equals(R_BAT)) batOffset = le64(rt, o + 16);
+            if (g.equals(R_BAT)) { batOffset = le64(rt, o + 16); batLen = le32(rt, o + 24) & 0xFFFFFFFFL; }
             else if (g.equals(R_META)) { metaOff = le64(rt, o + 16); metaLen = le32(rt, o + 24); }
             else if ((le32(rt, o + 28) & 1) != 0) throw new Exception(c + ": regiao obrigatoria desconhecida.");
         }
@@ -45475,6 +45513,7 @@ class Particao {
             if (g.equals(M_PARAMS)) {
                 blocoVhdx = le32(md, off) & 0xFFFFFFFFL;
                 if ((le32(md, off + 4) & 2) != 0) throw new Exception(c + " e um VHDX diferencial: nao suportado.");
+                fixoVhdx = (le32(md, off + 4) & 1) != 0;
             } else if (g.equals(M_TAMANHO)) { tamanho = le64(md, off); tamanhoOff = metaOff + off; }
             else if (g.equals(M_SETOR_LOG)) setor = le32(md, off);
             else if (!g.equals(M_ID) && !g.equals(M_SETOR_FIS) && (flags & 4) != 0)
@@ -45538,23 +45577,24 @@ class Particao {
         if (tamanho <= 0 || tamanho % 512 != 0 || tamanho + 512 != len) throw new Exception(c + ": o tamanho no rodape do VHD nao confere com o arquivo.");
     }
 
-    /** maximum a.vhd MB menor: rodape com o tamanho, a geometria (conta da especificacao do VHD) e o checksum novos logo depois do novo fim, e o arquivo encurtado ali. */
-    private void encurtarVhd(long novo) throws java.io.IOException {
+    /**
+     * maximum a.vhd MB: rodape com o tamanho, a geometria (conta da especificacao do VHD) e o checksum novos logo depois
+     * do novo fim, e o arquivo encurtado ou aumentado ali. Aumentando, o rodape antigo (agora no meio dos dados) vira zero
+     * so depois do novo estar gravado.
+     */
+    private void redimensionarVhd(long novo) throws java.io.IOException {
+        long antigo = tamanho;
         var r = java.nio.ByteBuffer.wrap(lerArq(tamanho, 512));
-        long s = Math.min(novo / 512, 65535L * 16 * 255), spt = 17, cabecas = 16, ct = s / spt;
-        if (s >= 65535L * 16 * 63) { spt = 255; ct = s / spt; }
-        else {
-            cabecas = Math.max(4, (ct + 1023) / 1024);
-            if (ct >= cabecas * 1024 || cabecas > 16) { spt = 31; cabecas = 16; ct = s / spt; }
-            if (ct >= cabecas * 1024) { spt = 63; cabecas = 16; ct = s / spt; }
-        }
-        r.putLong(48, novo).putShort(56, (short) (ct / cabecas)).put(58, (byte) cabecas).put(59, (byte) spt).putInt(64, 0);
+        int[] g = chsVhd(novo);
+        r.putLong(48, novo).putShort(56, (short) g[0]).put(58, (byte) g[1]).put(59, (byte) g[2]).putInt(64, 0);
         int soma = 0;
         for (byte x : r.array()) soma += x & 0xFF;
         r.putInt(64, ~soma);
+        if (novo > antigo) raf.setLength(novo + 512);              // o trecho novo do arquivo nasce zerado
         raf.seek(novo);
         raf.write(r.array());
-        raf.setLength(novo + 512);
+        if (novo < antigo) raf.setLength(novo + 512);
+        else if (novo > antigo) { raf.getFD().sync(); raf.seek(antigo); raf.write(new byte[512]); }
         tamanho = novo;
     }
 
@@ -45785,18 +45825,71 @@ class Particao {
         temGpt = true;
     }
 
-    // ===================================================================== MAXIMUM
-    // O unico comando que usa o diskpart. maximum a.vhdx = so o VHDX; maximum a.vhdx#N = so a particao e o FS.
+    // ========================================================================= GPT
 
     /**
-     * maximum a.vhdx MB     muda o VHDX para MB (so o VHDX; as particoes nao mudam)
-     * maximum a.vhdx#N MB   muda a particao N e o FS para MB (so a particao; NTFS aumenta e diminui, ReFS so aumenta)
+     * gpt 3 | gpt a.vhdx [-msr]: o "sel dis 3 + convert gpt" do diskpart, em Java: so em disco vazio (sem tabela ou MBR
+     * sem particoes), grava MBR protetor + GPT vazia (128 entradas, primaria e backup). Com particao: recusa (o diskpart
+     * tambem exige o disco limpo); ja GPT: recusa sem mexer. Disco do sistema sempre tem particao, entao nunca passa.
+     * -msr: cria a Microsoft Reserved de 16 MB em 1 MB (o que o Windows as vezes cria sozinho). Disco fisico: o Windows so
+     * enxerga a tabela nova depois de reexaminar os discos (sem diskpart nao ha como pedir isso daqui).
+     */
+    private void gpt(String[] args) throws Exception {
+        String uso = "gpt <disco|a.vhdx|a.vhd|a.img> [-msr]";
+        boolean msr = false;
+        var pos = new java.util.ArrayList<String>();
+        for (String a : args) {
+            String k = a.toLowerCase().replaceFirst("^--", "-");
+            if (k.equals("-msr")) msr = true;
+            else if (k.startsWith("-")) throw new Exception("opcao desconhecida: " + a + "\nuse: " + uso);
+            else pos.add(a);
+        }
+        if (pos.size() != 1) throw new Exception("use: " + uso);
+        String alvo = pos.get(0);
+        boolean fisico = alvo.matches("\\d+");
+        String s = alvo.toLowerCase();
+        if (!fisico) {
+            if (!vdisk(s) && !s.endsWith(".img")) throw new Exception("informe o numero do disco (3) ou um .vhdx/.vhd/.img: " + alvo);
+            if (!new java.io.File(alvo).isFile()) throw new Exception("arquivo nao encontrado: " + alvo);
+            exigirDesanexado(alvo);
+        }
+        var d = dispositivo(fisico ? alvo : new java.io.File(alvo).getCanonicalPath(), true);
+        String rotulo = fisico ? "disco " + alvo : alvo;
+        try {
+            if (d.temGpt) throw new Exception(rotulo + " ja e GPT (" + d.particoes().size() + " particao(oes)); nada foi alterado.");
+            int n = d.particoes().size();
+            if (n > 0) throw new Exception(rotulo + " tem " + n + " particao(oes) MBR; o convert gpt exige o disco vazio (use delete antes). Nada foi alterado.");
+            if (d.tamanho < 4 * MiB) throw new Exception(rotulo + " e pequeno demais para GPT (" + mb(d.tamanho) + ").");
+            d.criarGpt();
+            if (msr) {
+                long ini = MiB / d.setor, fim = ini + 16 * MiB / d.setor - 1;
+                if ((fim + 1) * d.setor > d.tamanho - MiB) throw new Exception(rotulo + ": sem espaco para a MSR de 16 MB (a GPT foi criada vazia).");
+                d.adicionarParticao(1, ini, fim, T_MSR, 0, "Microsoft reserved partition", null);
+            }
+        } finally { d.fechar(); }
+        System.out.println(rotulo + ": GPT criada (" + mb(d.tamanho) + ", setor " + d.setor + (msr ? ", MSR de 16 MB" : ", sem particoes") + ")");
+        if (fisico) System.out.println("obs: o Windows so mostra a GPT nova depois de reexaminar os discos (Gerenciamento de Disco: Acao > Reexaminar discos) ou de reconectar o disco");
+    }
+
+    // ===================================================================== MAXIMUM
+    // maximum a.vhdx = so o VHDX, todo em Java (aumenta e diminui); maximum a.vhdx#N = so a particao e o FS (usa o diskpart).
+
+    /**
+     * resize a.vhdx MB     muda o disco virtual para MB (so o disco; as particoes nao mudam)
+     * resize a.vhdx#N MB   muda a particao N e o FS para MB (so a particao; NTFS aumenta e diminui, ReFS so aumenta)
+     * Em Java direto: .vhdx, .vhd fixo e .raw/.img (o disco); particao direto so em .vhdx/.vhd fixo (o diskpart anexa).
+     * O resto (.qcow2 .vdi .vmdk .vhd dinamico, e particao de .raw/.img) vai e volta por um VHDX temporario (pelaVolta).
+     * "maximum" continua aceito como sinonimo de "resize".
      */
     private void maximo(String[] args) throws Exception {
-        String uso = "maximum a.vhdx MB  |  maximum a.vhdx#N MB|max  |  maximum 1#3 MB|max";
+        String uso = "resize disco MB  |  resize disco#N MB|max  |  resize 1#3 MB|max   (disco: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk)";
         var pos = new java.util.ArrayList<String>();
+        Boolean modo = null;                                         // -cheio/-dinamico: so na ida e volta; null = mantem
         for (String x : args) {
-            if (x.startsWith("--")) throw new Exception("opcao desconhecida: " + x);
+            String k = x.toLowerCase().replaceFirst("^--", "-");
+            if (k.equals("-cheio")) modo = true;
+            else if (k.equals("-dinamico")) modo = false;
+            else if (x.startsWith("--") || k.matches("-[a-z].*")) throw new Exception("opcao desconhecida: " + x);
             else pos.add(x);
         }
         if (pos.size() != 2) throw new Exception("use: " + uso);
@@ -45806,38 +45899,150 @@ class Particao {
             num = Integer.parseInt(arq.substring(h + 1));
             arq = arq.substring(0, h);
         }
-        boolean disco = arq.matches("\\d+");                        // maximum 1#3: particao de disco fisico
-        if (disco && num == 0) throw new Exception("disco fisico so por particao: maximum 1#3 MB|max");
-        if (!disco && (!vdisk(arq) || !new java.io.File(arq).isFile())) throw new Exception("VHDX nao encontrado: " + arq);
+        boolean disco = arq.matches("\\d+");                        // resize 1#3: particao de disco fisico
+        if (disco && num == 0) throw new Exception("disco fisico so por particao: resize 1#3 MB|max");
+        if (!disco && formatoDisco(arq) == null) throw new Exception("extensao nao suportada: " + arq + "\nuse: " + uso);
+        if (!disco && !new java.io.File(arq).isFile()) throw new Exception((vdisk(arq) ? "VHDX" : "disco") + " nao encontrado: " + arq);
         if (!disco) exigirDesanexado(arq);
         boolean usarMax = pos.get(1).equalsIgnoreCase("max");                  // so na particao: todo o livre logo depois dela
-        if (usarMax && num == 0) throw new Exception("max so vale para particao: maximum a.vhdx#N max");
+        if (usarMax && num == 0) throw new Exception("max so vale para particao: resize a.vhdx#N max");
         if (!usarMax && !pos.get(1).toLowerCase().matches("\\d{1,9}(mb|m)?")) throw new Exception("tamanho invalido: " + pos.get(1) + " (tamanho final em MB ou max)");
         long max = usarMax ? -1 : Long.parseLong(pos.get(1).replaceAll("[^0-9]", ""));
         String caminho = disco ? arq : new java.io.File(arq).getCanonicalPath();
+        if (!disco && !direto(caminho, num)) { pelaVolta(caminho, num, pos.get(1), modo); return; }
+        if (modo != null) throw new Exception("-cheio/-dinamico so valem para .qcow2 .vdi .vmdk e .vhd dinamico (no " + arq + " o modo nao muda)");
         if (num == 0) expandirVhdx(caminho, max, pos.get(0));
         else estender(caminho, num, max, pos.get(0));
     }
 
+    /** O resize roda direto no arquivo? .vhdx e .vhd fixo sempre; .raw/.img so o disco (o diskpart nao anexa disco cru). */
+    private boolean direto(String arq, int num) throws Exception {
+        String f = formatoDisco(arq);
+        if (f.equals("vhdx")) return true;
+        if (f.equals("vpc")) return vhdTipo(new java.io.File(arq)) == 2;
+        return f.equals("raw") && num == 0;
+    }
+
+    /** Tipo no rodape do VHD: 2 fixo, 3 dinamico, 4 diferencial; 0 se nao tiver rodape valido. */
+    private int vhdTipo(java.io.File f) throws Exception {
+        try (var r = new java.io.RandomAccessFile(f, "r")) {
+            if (r.length() < 1024) return 0;
+            byte[] b = new byte[512];
+            r.seek(r.length() - 512);
+            r.readFully(b);
+            return ascii(b, 0, 8).equals("conectix") ? java.nio.ByteBuffer.wrap(b).getInt(60) : 0;
+        }
+    }
+
     /**
-     * maximum a.vhdx MB: muda so o tamanho virtual do VHDX; as particoes nao mudam. Aumentar = diskpart expand vdisk;
-     * diminuir = em Java, no proprio arquivo (reduzirVhdx).
+     * maximum a.vhdx MB: muda so o tamanho virtual do VHDX/VHD; as particoes nao mudam. Aumentar (aumentarVhdx) e
+     * diminuir (reduzirVhdx) sao em Java, no proprio arquivo: sem diskpart e sem Administrador.
      */
     private void expandirVhdx(String caminho, long max, String rotulo) throws Exception {
         var v = dispositivo(caminho, false);
         long antes;
         try { antes = v.tamanho; } finally { v.fechar(); }
         if (max * MiB == antes) throw new Exception("o VHDX ja tem " + mb(antes) + ".");
-        if (max * MiB < antes) { reduzirVhdx(caminho, max, rotulo); return; }
+        if (max * MiB < antes) reduzirVhdx(caminho, max, rotulo);
+        else aumentarVhdx(caminho, max);
+        System.out.println(rotulo + ": " + mb(antes) + " -> " + max + " MB (particoes iguais; GPT de backup no novo fim)");
+    }
 
-        diskpart("aumentar o VHDX", "select vdisk file=\"" + caminho + "\"", "expand vdisk maximum=" + max);
-
-        // o expand vdisk so aumenta o arquivo; a GPT continua marcando o fim antigo. Leva o fim dela para o novo fim.
-        var w = dispositivo(caminho, true);
+    /**
+     * maximum a.vhdx MB maior. Ordem pensada para uma queda no meio deixar o disco no tamanho antigo (com sobra inofensiva
+     * no arquivo): (1) blocos novos e entradas novas da BAT, (2) a tabela de regioes apontando para a BAT nova (so se ela
+     * mudou de lugar), (3) o tamanho nos metadados, (4) a GPT de backup no novo fim.
+     * BAT: as entradas novas cabem na regiao atual? grava no lugar. Senao a BAT inteira vai para o fim do arquivo (alinhada
+     * em 1 MB) e a regiao antiga fica como espaco livre (a especificacao permite). VHDX fixo (LeaveBlocksAllocated): os
+     * blocos novos ja nascem alocados, zerados, no fim do arquivo; dinamico: as entradas novas ficam "nao presente".
+     * VHD fixo: o rodape vai para o novo fim (redimensionarVhd).
+     */
+    private void aumentarVhdx(String caminho, long max) throws Exception {
+        long novo = max * MiB;
+        var v = dispositivo(caminho, true);
         try {
-            if (w.tamanho != max * MiB) throw new Exception("o VHDX ficou com " + mb(w.tamanho) + ", esperado " + max + " MB.");
-            if (w.temGpt) w.moverGptParaFim(w.tamanho);
-        } finally { w.fechar(); }
+            if (v.vhd) {
+                if (max > 2040L * 1024) throw new Exception("VHD vai ate 2040 GB (2088960 MB); para mais use VHDX");
+                v.redimensionarVhd(novo);
+                if (v.temGpt) v.moverGptParaFim(novo);
+                return;
+            }
+            if (!v.vhdx) {                                           // .raw/.img: o arquivo e o disco; o trecho novo nasce zerado
+                v.raf.setLength(novo);
+                v.tamanho = novo;
+                if (v.temGpt) v.moverGptParaFim(novo);
+                return;
+            }
+            if (max > 64L * 1024 * 1024) throw new Exception("VHDX vai ate 64 TB (67108864 MB)");
+            long blocosVelhos = Math.ceilDiv(v.tamanho, v.blocoVhdx);
+            long blocos = Math.ceilDiv(novo, v.blocoVhdx), total = blocos + (blocos - 1) / v.chunkRatio;
+            int velho = v.bat.length;
+            long[] nb = java.util.Arrays.copyOf(v.bat, (int) total);   // indices antigos nao mudam; o resto nasce 0 (nao presente)
+            v.atualizarCabecalho();
+
+            // o resto do ultimo bloco antigo (depois do fim antigo) passa a fazer parte do disco: tem que ler zero
+            long resto = v.tamanho % v.blocoVhdx;
+            if (resto > 0) {
+                long ub = blocosVelhos - 1, e = v.bat[(int) (ub + ub / v.chunkRatio)];
+                if ((e & 7) == 6) {
+                    byte[] z = new byte[(int) MiB];
+                    for (long o = resto; o < v.blocoVhdx; o += z.length) {
+                        v.raf.seek((e >>> 20) * MiB + o);
+                        v.raf.write(z, 0, (int) Math.min(z.length, v.blocoVhdx - o));
+                    }
+                }
+            }
+
+            // (1) lugar da BAT, blocos do VHDX fixo e o arquivo aumentado de uma vez (o trecho novo nasce zerado)
+            long fimArq = Math.ceilDiv(v.raf.length(), MiB) * MiB;
+            boolean mover = total * 8 > v.batLen;
+            long batOff = v.batOffset, batTam = v.batLen;
+            if (mover) { batOff = fimArq; batTam = Math.ceilDiv(total * 8, MiB) * MiB; fimArq += batTam; }
+            if (v.fixoVhdx)
+                for (long b = blocosVelhos; b < blocos; b++) {
+                    int idx = (int) (b + b / v.chunkRatio);
+                    if ((nb[idx] & 7) != 6) { nb[idx] = ((fimArq / MiB) << 20) | 6; fimArq += v.blocoVhdx; }
+                }
+            if (fimArq > v.raf.length()) v.raf.setLength(fimArq);
+            int de = mover ? 0 : velho;
+            byte[] b = new byte[(int) ((total - de) * 8)];
+            for (int i = de; i < total; i++) put64(b, (i - de) * 8, nb[i]);
+            v.raf.seek(batOff + de * 8L);
+            v.raf.write(b);
+            v.raf.getFD().sync();
+
+            // (2) tabela de regioes: parte da copia valida e grava as duas iguais
+            if (mover) {
+                byte[] rt = v.lerArq(192 * 1024, 64 * 1024);
+                if (!assinado(rt, "regi")) rt = v.lerArq(256 * 1024, 64 * 1024);
+                int n = le32(rt, 8);
+                for (int i = 0; i < n; i++) {
+                    int o = 16 + i * 32;
+                    if (guidStr(rt, o).equals(R_BAT)) { put64(rt, o + 16, batOff); put32(rt, o + 24, (int) batTam); }
+                }
+                put32(rt, 4, 0);
+                put32(rt, 4, crc32c(rt));
+                for (long rtOff : new long[]{192 * 1024, 256 * 1024}) {
+                    v.raf.seek(rtOff);
+                    v.raf.write(rt);
+                    v.raf.getFD().sync();
+                }
+                v.batOffset = batOff;
+                v.batLen = batTam;
+            }
+
+            // (3) tamanho virtual novo: a partir daqui o disco tem o tamanho novo
+            byte[] b8 = new byte[8];
+            put64(b8, 0, novo);
+            v.raf.seek(v.tamanhoOff);
+            v.raf.write(b8);
+            v.raf.getFD().sync();
+            v.bat = nb;
+            v.tamanho = novo;
+
+            // (4) GPT de backup no novo fim
+            if (v.temGpt) v.moverGptParaFim(novo);
+        } finally { v.fechar(); }
     }
 
     /**
@@ -45854,9 +46059,15 @@ class Particao {
             long minimo = Math.max(1, Math.ceilDiv(fim + (v.temGpt ? v.gptEnt.length + v.setor : 0), MiB));
             if (max < minimo) throw new Exception(rotulo + " tem particoes; o minimo possivel eh " + minimo + " MB");
             long novo = max * MiB;
+            if (!v.vhdx && !v.vhd) {                             // .raw/.img: GPT de backup no novo fim e o arquivo cortado ali
+                if (v.temGpt) v.moverGptParaFim(novo);
+                v.raf.setLength(novo);
+                v.tamanho = novo;
+                return;
+            }
             if (v.vhd) {                                         // VHD fixo: GPT de backup no novo fim, rodape logo depois dela
                 if (v.temGpt) v.moverGptParaFim(novo);
-                v.encurtarVhd(novo);
+                v.redimensionarVhd(novo);
                 return;
             }
             long blocos = Math.ceilDiv(novo, v.blocoVhdx), total = blocos + (blocos - 1) / v.chunkRatio;
@@ -45944,7 +46155,7 @@ class Particao {
                 throw new Exception("ReFS nao pode ser reduzido: a particao #" + num + " tem " + mb(pTam(p)) + ".");
             if (!reduzir && livre < MiB)
                 throw new Exception("nao ha espaco livre logo depois da particao #" + num
-                        + (outraDepois ? " (ha outra particao depois dela)." : fisico ? " (fim do disco)." : "; aumente o VHDX antes (maximum a.vhdx MB)."));
+                        + (outraDepois ? " (ha outra particao depois dela)." : fisico ? " (fim do disco)." : "; aumente o VHDX antes (resize a.vhdx MB)."));
         } finally { v.fechar(); }
         String comando;
         long tamFinal;
@@ -49096,7 +49307,7 @@ class Particao {
             });
 
             // maximum: recusas antes do diskpart (sem Administrador)
-            teste("GPT levada ao novo fim do VHDX (o que o maximum faz depois do expand vdisk)", () -> {
+            teste("GPT levada ao novo fim do VHDX (o que o resize faz ao aumentar)", () -> {
                 String d = disco("e00.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
                 var x = dispositivo(d, true);
                 try {                                        // simula um VHDX que cresceu: GPT terminando em 100 MB
@@ -49118,79 +49329,267 @@ class Particao {
                 return null;
             });
             for (int[] sb : new int[][]{{512, 1}, {4096, 32}})
-                teste("maximum do VHDX menor (setor " + sb[0] + ", bloco " + sb[1] + " MB): particao igual, GPT no novo fim", () -> {
+                teste("resize do VHDX menor (setor " + sb[0] + ", bloco " + sb[1] + " MB): particao igual, GPT no novo fim", () -> {
                     String d = disco("e01-" + sb[0] + ".vhdx", 128, sb[0], sb[1], p(1, 1, 64, NTFS, 64));
                     String antes = layout(d);
                     long h = java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB))), tam = new java.io.File(d).length();
-                    roda("maximum", d, "66");
+                    roda("resize", d, "66");
                     confereVhdx(d, 66, antes);
                     cabVhdx(d);
                     checa(java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB))) == h, "os dados da particao mudaram");
                     checa(new java.io.File(d).length() <= tam, "o arquivo cresceu");
                     return null;
                 });
-            teste("maximum do VHDX abaixo do fim da ultima particao: recusa", () -> {
+            for (int[] sb : new int[][]{{512, 1}, {4096, 32}})
+                teste("resize do VHDX maior (setor " + sb[0] + ", bloco " + sb[1] + " MB, sem diskpart): particao igual, area nova zero", () -> {
+                    String d = disco("g07-" + sb[0] + ".vhdx", 128, sb[0], sb[1], p(1, 1, 64, NTFS, 64));
+                    String antes = layout(d);
+                    long h = java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB)));
+                    long tam = new java.io.File(d).length();
+                    roda("resize", d, "200");
+                    confereVhdx(d, 200, antes);
+                    cabVhdx(d);
+                    checa(java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB))) == h, "os dados da particao mudaram");
+                    checa(zero(lerVhdx(d, 128 * MiB, (int) (64 * MiB)), 0, (int) (64 * MiB)), "a area nova nao le zero");
+                    checa(new java.io.File(d).length() <= tam + sb[1] * MiB, "VHDX dinamico cresceu mais que 1 bloco (o da GPT de backup)");
+                    return null;
+                });
+            teste("resize do VHDX maior que cabe na BAT: BAT muda para o fim do arquivo, regioes iguais e validas", () -> {
+                String d = disco("g08.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));    // 1 MB de BAT = ate 128 GB com bloco de 1 MB
+                String antes = layout(d);
+                long h = java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB)));
+                roda("resize", d, "140000");
+                confereVhdx(d, 140000, antes);
+                cabVhdx(d);
+                var x = new Particao();
+                try {
+                    x.abrirVhdx(d, false);
+                    checa(x.batOffset != 3 * MiB && x.batLen >= x.bat.length * 8L, "a BAT nao mudou de lugar");
+                    checa(java.util.Arrays.equals(x.lerArq(192 * 1024, 64 * 1024), x.lerArq(256 * 1024, 64 * 1024)), "as 2 tabelas de regioes diferem");
+                    checa(x.assinado(x.lerArq(192 * 1024, 64 * 1024), "regi"), "tabela de regioes com CRC invalido");
+                } finally { x.fechar(); }
+                checa(java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB))) == h, "os dados da particao mudaram");
+                checa(new java.io.File(d).length() < 30 * MiB, "VHDX dinamico cresceu demais: " + mb(new java.io.File(d).length()));
+                return null;
+            });
+            teste("resize do VHDX fixo maior: blocos novos alocados", () -> {
+                String d = disco("g09.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
+                try (var r = new java.io.RandomAccessFile(d, "rw")) { r.seek(2 * MiB + 64 * 1024 + 4); r.write(new byte[]{1, 0, 0, 0}); }
+                String antes = layout(d);
+                roda("resize", d, "160");
+                confereVhdx(d, 160, antes);
+                var x = new Particao();
+                try {
+                    x.abrirVhdx(d, false);
+                    checa(x.fixoVhdx, "deixou de ser fixo");
+                    for (long b = 128; b < 160; b++) checa((x.bat[(int) (b + b / x.chunkRatio)] & 7) == 6, "bloco " + b + " nao alocado");
+                } finally { x.fechar(); }
+                checa(new java.io.File(d).length() >= 32 * MiB + 3 * MiB, "o arquivo nao cresceu");
+                checa(zero(lerVhdx(d, 128 * MiB, (int) (30 * MiB)), 0, (int) (30 * MiB)), "a area nova nao le zero");
+                return null;
+            });
+            teste("resize do VHDX maior com ultimo bloco parcial: lixo depois do fim antigo vira zero", () -> {
+                String d = disco("g10.vhdx", 100, 512, 32, p(1, 1, 64, NTFS, 64));    // 100 MB em blocos de 32: ultimo bloco com 4 MB
+                long fisico;
+                var x = new Particao();
+                try { x.abrirVhdx(d, false); long e = x.bat[3]; checa((e & 7) == 6, "ultimo bloco nao alocado"); fisico = (e >>> 20) * MiB; }
+                finally { x.fechar(); }
+                byte[] lixo = new byte[(int) MiB];
+                java.util.Arrays.fill(lixo, (byte) 0x5A);
+                try (var r = new java.io.RandomAccessFile(d, "rw")) { r.seek(fisico + 10 * MiB); r.write(lixo); }
+                String antes = layout(d);
+                roda("resize", d, "200");
+                confereVhdx(d, 200, antes);
+                checa(zero(lerVhdx(d, 100 * MiB, (int) (28 * MiB)), 0, (int) (28 * MiB)), "lixo do ultimo bloco apareceu no disco");
+                return null;
+            });
+            teste("resize do VHD fixo maior e menor: rodape no novo fim, particao igual", () -> {
+                String d = vhdFixo("g11.vhd", disco("g11.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64)));
+                String antes = layout(d);
+                long h = java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB)));
+                roda("resize", d, "200");
+                confereVhdx(d, 200, antes);
+                checa(new java.io.File(d).length() == 200 * MiB + 512, "VHD com tamanho de arquivo errado");
+                checa(zero(lerVhdx(d, 128 * MiB, (int) (64 * MiB)), 0, (int) (64 * MiB)), "o rodape antigo ficou no meio do disco");
+                roda("resize", d, "70");
+                confereVhdx(d, 70, antes);
+                checa(new java.io.File(d).length() == 70 * MiB + 512, "VHD com tamanho de arquivo errado");
+                checa(java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB))) == h, "os dados da particao mudaram");
+                return null;
+            });
+            for (String ext : new String[]{"raw", "img"})
+                teste("resize do ." + ext + " maior e menor: arquivo = disco, particao igual, recusa abaixo da particao", () -> {
+                    String d = cru("g13." + ext, disco("g13-" + ext + ".vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64)));
+                    String antes = layout(d);
+                    long h = java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB)));
+                    roda("resize", d, "200");
+                    confereVhdx(d, 200, antes);
+                    checa(new java.io.File(d).length() == 200 * MiB, "arquivo com tamanho errado");
+                    checa(zero(lerVhdx(d, 128 * MiB, (int) (64 * MiB)), 0, (int) (64 * MiB)), "a area nova nao le zero");
+                    roda("resize", d, "66");
+                    confereVhdx(d, 66, antes);
+                    checa(new java.io.File(d).length() == 66 * MiB, "arquivo com tamanho errado");
+                    checa(java.util.Arrays.hashCode(lerVhdx(d, MiB, (int) (64 * MiB))) == h, "os dados da particao mudaram");
+                    recusa("o minimo possivel eh 66 MB", d, "resize", d, "65");
+                    return null;
+                });
+            teste("resize de .vhd/.vmdk com -cheio no formato direto: recusa", () -> {
+                String d = disco("g14.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
+                recusa("so valem para", d, "resize", d, "200", "-cheio");
+                return null;
+            });
+            teste("resize de extensao desconhecida: recusa", () -> {
+                var f = new java.io.File(dirTeste, "g15.iso");
+                java.nio.file.Files.write(f.toPath(), new byte[4096]);
+                recusa("extensao nao suportada", f.getPath(), "resize", f.getPath(), "200");
+                return null;
+            });
+            for (String ext : new String[]{"raw", "img", "qcow2", "vhdx", "vhd", "vdi", "vmdk"})
+                for (boolean cheio : new boolean[]{false, true})
+                    teste("convert ." + ext + (cheio ? " -cheio" : "") + " e de volta para .vhdx: disco igual, modo certo", () -> {
+                        String nome = "g20" + (cheio ? "c" : "d") + ext;
+                        String d = disco(nome + ".vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64), p(2, 70, 40, REFS, 40));
+                        String m = new java.io.File(dirTeste, nome + "." + ext).getPath(), v = new java.io.File(dirTeste, nome + "-volta.vhdx").getPath();
+                        if (cheio) roda("convert", d, m, "-cheio"); else roda("convert", d, m);
+                        boolean semAtributo = formatoDisco(m).equals("raw") && !System.getProperty("os.name", "").startsWith("Windows");   // esparso so no NTFS
+                        checa(ehCheio(new java.io.File(m), formatoDisco(m)) == cheio || ext.equals("qcow2") && !cheio || semAtributo && !cheio, "modo errado no ." + ext);
+                        roda("convert", m, v);
+                        checa(layout(v).equals(layout(d)), "as particoes mudaram");
+                        checa(java.util.Arrays.equals(lerVhdx(v, 0, (int) (128 * MiB)), lerVhdx(d, 0, (int) (128 * MiB))), "o disco mudou na ida e volta");
+                        return null;
+                    });
+            for (String ext : new String[]{"qcow2", "vdi", "vmdk"})
+                teste("resize do ." + ext + " maior e menor (ida e volta em Java): particao igual, sem temporarios", () -> {
+                    String d = disco("g21" + ext + ".vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
+                    String m = new java.io.File(dirTeste, "g21." + ext).getPath(), v = new java.io.File(dirTeste, "g21" + ext + "-volta.vhdx").getPath();
+                    roda("convert", d, m);
+                    roda("resize", m, "200");
+                    roda("resize", m, "66");
+                    recusa("o minimo possivel eh 66 MB", m, "resize", m, "65");
+                    roda("convert", m, v);
+                    confereVhdx(v, 66, layout(d));
+                    checa(java.util.Arrays.equals(lerVhdx(v, MiB, (int) (64 * MiB)), lerVhdx(d, MiB, (int) (64 * MiB))), "os dados da particao mudaram");
+                    var sobras = dirTeste.list((x, n) -> n.contains("resize_tmp") || n.endsWith(".old"));
+                    checa(sobras.length == 0, "sobraram temporarios: " + String.join(", ", sobras));
+                    return null;
+                });
+            teste("convert para o proprio arquivo (enxuga) e recusas (destino existe, extensao)", () -> {
+                String d = disco("g22.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
+                String antes = layout(d);
+                byte[] dados = lerVhdx(d, 0, (int) (128 * MiB));
+                roda("convert", d, d);
+                checa(layout(d).equals(antes) && java.util.Arrays.equals(lerVhdx(d, 0, (int) (128 * MiB)), dados), "o disco mudou");
+                String q = new java.io.File(dirTeste, "g22.qcow2").getPath();
+                roda("convert", d, q);
+                recusa("o destino ja existe", q, "convert", d, q);
+                recusa("extensao de destino nao suportada", d, "convert", d, new java.io.File(dirTeste, "g22.iso").getPath());
+                return null;
+            });
+            for (int st : new int[]{512, 4096})
+                teste("gpt em VHDX vazio (setor " + st + "): MBR protetor, GPT primaria e backup validas; de novo: recusa", () -> {
+                    String d = novoVhdx("g30-" + st + ".vhdx", 128, st, 1);
+                    roda("gpt", d);
+                    var x = dispositivo(d, false);
+                    try {
+                        checa(x.temGpt && x.setor == st && x.particoes().isEmpty(), "GPT nao foi criada");
+                        checa(x.gptAlt == x.tamanho / st - 1, "GPT backup fora do fim");
+                        byte[] mbr = new byte[st];
+                        x.ler(0, mbr, 0, st);
+                        checa((mbr[446 + 4] & 0xFF) == 0xEE && (mbr[510] & 0xFF) == 0x55 && (mbr[511] & 0xFF) == 0xAA, "MBR protetor invalido");
+                    } finally { x.fechar(); }
+                    confereVhdx(d, 128, layout(d));
+                    recusa("ja e GPT", d, "gpt", d);
+                    return null;
+                });
+            teste("gpt -msr em .img vazio: MSR de 16 MB em 1 MB; disco com particao MBR: recusa", () -> {
+                var f = new java.io.File(dirTeste, "g31.img");
+                try (var r = new java.io.RandomAccessFile(f, "rw")) { r.setLength(64 * MiB); }
+                roda("gpt", f.getPath(), "-msr");
+                var x = dispositivo(f.getPath(), false);
+                try {
+                    var ps = x.particoes();
+                    checa(ps.size() == 1 && pOff(ps.get(0)) == MiB && pTam(ps.get(0)) == 16 * MiB && ps.get(0)[3].equals(T_MSR), "MSR errada");
+                } finally { x.fechar(); }
+                var m = new java.io.File(dirTeste, "g32.img");
+                try (var r = new java.io.RandomAccessFile(m, "rw")) {
+                    r.setLength(64 * MiB);
+                    byte[] b = new byte[512];
+                    b[446 + 4] = 0x07;
+                    put32(b, 446 + 8, 2048);
+                    put32(b, 446 + 12, 4096);
+                    b[510] = 0x55; b[511] = (byte) 0xAA;
+                    r.write(b);
+                }
+                recusa("exige o disco vazio", m.getPath(), "gpt", m.getPath());
+                return null;
+            });
+            teste("resize do VHDX acima de 64 TB: recusa", () -> {
+                String d = disco("g12.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
+                recusa("VHDX vai ate 64 TB", d, "resize", d, "70000000");
+                return null;
+            });
+            teste("resize do VHDX abaixo do fim da ultima particao: recusa", () -> {
                 String d = disco("e01b.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("e01b.vhdx tem particoes; o minimo possivel eh 66 MB", d, "maximum", d, "65");
+                recusa("e01b.vhdx tem particoes; o minimo possivel eh 66 MB", d, "resize", d, "65");
                 return null;
             });
-            teste("maximum do VHDX com max: recusa (max so na particao)", () -> {
+            teste("resize do VHDX com max: recusa (max so na particao)", () -> {
                 String d = disco("e01d.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("max so vale para particao", d, "maximum", d, "max");
+                recusa("max so vale para particao", d, "resize", d, "max");
                 return null;
             });
-            teste("maximum do VHDX do mesmo tamanho: recusa", () -> {
+            teste("resize do VHDX do mesmo tamanho: recusa", () -> {
                 String d = disco("e01c.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("o VHDX ja tem", d, "maximum", d, "128");
+                recusa("o VHDX ja tem", d, "resize", d, "128");
                 return null;
             });
-            teste("maximum sem tamanho: recusa", () -> {
+            teste("resize sem tamanho: recusa", () -> {
                 String d = disco("e02.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("use:", d, "maximum", d + "#1");
+                recusa("use:", d, "resize", d + "#1");
                 return null;
             });
-            teste("maximum menor que a particao ReFS: recusa (ReFS nao reduz)", () -> {
+            teste("resize menor que a particao ReFS: recusa (ReFS nao reduz)", () -> {
                 String d = disco("e03.vhdx", 128, 512, 1, p(1, 1, 64, REFS, 64));
-                recusa("ReFS nao pode ser reduzido", d, "maximum", d + "#1", "32");
+                recusa("ReFS nao pode ser reduzido", d, "resize", d + "#1", "32");
                 return null;
             });
-            teste("maximum de particao sem espaco livre depois: recusa", () -> {
+            teste("resize de particao sem espaco livre depois: recusa", () -> {
                 String d = disco("e04.vhdx", 128, 512, 1, p(1, 1, 126, NTFS, 126));
-                recusa("aumente o VHDX antes", d, "maximum", d + "#1", "127");
+                recusa("aumente o VHDX antes", d, "resize", d + "#1", "127");
                 return null;
             });
-            teste("maximum de particao com outra logo depois: recusa", () -> {
+            teste("resize de particao com outra logo depois: recusa", () -> {
                 String d = disco("e05.vhdx", 128, 512, 1, p(1, 1, 32, NTFS, 32), p(2, 33, 32, NTFS, 32));
-                recusa("outra particao depois", d, "maximum", d + "#1", "64");
+                recusa("outra particao depois", d, "resize", d + "#1", "64");
                 return null;
             });
-            teste("maximum de particao maior que o livre: recusa", () -> {
+            teste("resize de particao maior que o livre: recusa", () -> {
                 String d = disco("e06.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("nao cabe", d, "maximum", d + "#1", "200");
+                recusa("nao cabe", d, "resize", d + "#1", "200");
                 return null;
             });
-            teste("maximum do mesmo tamanho da particao: recusa", () -> {
+            teste("resize do mesmo tamanho da particao: recusa", () -> {
                 String d = disco("e07.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("ja tem", d, "maximum", d + "#1", "64");
+                recusa("ja tem", d, "resize", d + "#1", "64");
                 return null;
             });
-            teste("maximum de particao FAT32: recusa", () -> {
+            teste("resize de particao FAT32: recusa", () -> {
                 String d = disco("e09.vhdx", 128, 512, 1, p(1, 1, 64, FAT32, 64));
-                recusa("so estende NTFS e ReFS", d, "maximum", d + "#1", "100");
+                recusa("so estende NTFS e ReFS", d, "resize", d + "#1", "100");
                 return null;
             });
-            teste("maximum de particao exFAT: recusa", () -> {
+            teste("resize de particao exFAT: recusa", () -> {
                 String d = disco("e10.vhdx", 128, 512, 1, p(1, 1, 64, EXFAT, 64));
-                recusa("so estende NTFS e ReFS", d, "maximum", d + "#1", "100");
+                recusa("so estende NTFS e ReFS", d, "resize", d + "#1", "100");
                 return null;
             });
             teste("detach de arquivo que nao e VHDX: recusa", () -> {
                 recusa("VHDX nao encontrado", s, "detach", s + ".txt");
                 return null;
             });
-            teste("maximum de particao inexistente: recusa", () -> {
+            teste("resize de particao inexistente: recusa", () -> {
                 String d = disco("e08.vhdx", 128, 512, 1, p(1, 1, 64, NTFS, 64));
-                recusa("nao tem particao 5", d, "maximum", d + "#5", "100");
+                recusa("nao tem particao 5", d, "resize", d + "#5", "100");
                 return null;
             });
 
@@ -49335,55 +49734,55 @@ class Particao {
                 return null;
             });
             if (refs)
-                teste("maximum " + nomeReal + "#" + n + " menor (ReFS): recusa", () -> {
+                teste("resize " + nomeReal + "#" + n + " menor (ReFS): recusa", () -> {
                     String c = copia(real, "r" + n + "-menor.vhdx");
-                    recusa("ReFS nao pode ser reduzido", c, "maximum", c + "#" + n, String.valueOf(mbPart - 100));
+                    recusa("ReFS nao pode ser reduzido", c, "resize", c + "#" + n, String.valueOf(mbPart - 100));
                     return null;
                 });
             if ((Boolean) x[4])
-                teste("maximum " + nomeReal + "#" + n + " (outra particao depois): recusa", () -> {
+                teste("resize " + nomeReal + "#" + n + " (outra particao depois): recusa", () -> {
                     String c = copia(real, "r" + n + "-depois.vhdx");
-                    recusa("outra particao depois", c, "maximum", c + "#" + n, String.valueOf(mbPart + 100));
+                    recusa("outra particao depois", c, "resize", c + "#" + n, String.valueOf(mbPart + 100));
                     return null;
                 });
         }
 
         // maximum do VHDX ate o minimo (em Java); o minimo sai da propria mensagem de recusa
         java.util.function.Function<String, Long> minimoVhdx = c -> {
-            try { roda("maximum", c, "1"); } catch (Exception e) {
+            try { roda("resize", c, "1"); } catch (Exception e) {
                 var m = java.util.regex.Pattern.compile("tem particoes; o minimo possivel eh (\\d+) MB").matcher(String.valueOf(e.getMessage()));
                 if (m.find()) return Long.parseLong(m.group(1));
             }
             return -1L;
         };
-        teste("maximum " + nomeReal + " ate o minimo, numa copia: particoes e FS iguais", () -> {
+        teste("resize " + nomeReal + " ate o minimo, numa copia: particoes e FS iguais", () -> {
             String c = copia(real, "x-menor.vhdx");
             String antes = layout(c);
             long min = minimoVhdx.apply(c);
             checa(min > 0 && min < mbReal, "minimo inesperado: " + min);
-            roda("maximum", c, String.valueOf(min));
+            roda("resize", c, String.valueOf(min));
             confereVhdx(c, min, antes);
             cabVhdx(c);
             for (Object[] x : reais) roda("compare", real + "#" + x[0], c + "#" + x[0]);
             return null;
         });
 
-        if (!admin()) System.out.println("  --         maximum com diskpart: pulados (rode como Administrador)");
+        if (!admin()) System.out.println("  --         resize com diskpart: pulados (rode como Administrador)");
         else {
-            teste("maximum " + nomeReal + " ate o minimo e de volta +256 MB (diskpart aceita o VHDX reduzido)", () -> {
+            teste("resize " + nomeReal + " ate o minimo e de volta +256 MB (diskpart aceita o VHDX reduzido)", () -> {
                 String c = copia(real, "x-menor-maior.vhdx");
                 String antes = layout(c);
                 long min = minimoVhdx.apply(c);
-                roda("maximum", c, String.valueOf(min));
-                roda("maximum", c, String.valueOf(min + 256));
+                roda("resize", c, String.valueOf(min));
+                roda("resize", c, String.valueOf(min + 256));
                 confereVhdx(c, min + 256, antes);
                 for (Object[] x : reais) roda("compare", real + "#" + x[0], c + "#" + x[0]);
                 return null;
             });
-            teste("maximum " + nomeReal + " +256 MB, numa copia: so o VHDX cresce", () -> {
+            teste("resize " + nomeReal + " +256 MB, numa copia: so o VHDX cresce", () -> {
                 String c = copia(real, "x-vhdx.vhdx");
                 String antes = layout(c);
-                roda("maximum", c, String.valueOf(mbReal + 256));
+                roda("resize", c, String.valueOf(mbReal + 256));
                 confereVhdx(c, mbReal + 256, antes);
                 return null;
             });
@@ -49391,7 +49790,7 @@ class Particao {
                 String c = copia(real, "x-anexado.vhdx");
                 diskpart("anexar o VHDX", "select vdisk file=\"" + c + "\"", "attach vdisk");
                 try {
-                    for (String[] cmd : new String[][]{{"maximum", c, String.valueOf(mbReal + 256)}, {"maximum", c + "#1", "100"}, {real + "#2", c + "#9"}}) {
+                    for (String[] cmd : new String[][]{{"resize", c, String.valueOf(mbReal + 256)}, {"resize", c + "#1", "100"}, {real + "#2", c + "#9"}}) {
                         try { roda(cmd); throw new Exception("deveria recusar: " + String.join(" ", cmd)); }
                         catch (Exception e) { checa(String.valueOf(e.getMessage()).startsWith("voce precisa desanexar o " + c + " primeiro"), "erro inesperado: " + e.getMessage()); }
                     }
@@ -49404,20 +49803,20 @@ class Particao {
                 recusa("diskpart falhou ao desanexar", c, "detach", c);
                 return null;
             });
-            teste("maximum do VHDX: falha (copia somente leitura)", () -> {
+            teste("resize do VHDX: falha (copia somente leitura)", () -> {
                 String c = copia(real, "x-leitura.vhdx");
                 var f = new java.io.File(c);
                 checa(f.setReadOnly(), "nao consegui marcar somente leitura");
-                try { recusa("aumentar", c, "maximum", c, String.valueOf(mbReal + 256)); } finally { f.setWritable(true); }
+                try { recusa("nao consegui abrir", c, "resize", c, String.valueOf(mbReal + 256)); } finally { f.setWritable(true); }
                 return null;
             });
             for (Object[] x : reais) {
                 int n = (Integer) x[0];
                 long mbPart = Math.ceilDiv((Long) x[1], MiB), fsAntes = (Long) x[2], mbLivre = (Long) x[5] / MiB;
                 if (!(Boolean) x[4] && mbLivre >= 2)
-                    teste("maximum " + nomeReal + "#" + n + " (" + x[3] + ") +" + Math.min(50, mbLivre - 1) + " MB, numa copia", () -> {
+                    teste("resize " + nomeReal + "#" + n + " (" + x[3] + ") +" + Math.min(50, mbLivre - 1) + " MB, numa copia", () -> {
                         String c = copia(real, "x" + n + "-particao.vhdx");
-                        roda("maximum", c + "#" + n, String.valueOf(mbPart + Math.min(50, mbLivre - 1)));
+                        roda("resize", c + "#" + n, String.valueOf(mbPart + Math.min(50, mbLivre - 1)));
                         confereParticao(c, n, mbPart + Math.min(50, mbLivre - 1), fsAntes);
                         return null;
                     });
@@ -49432,15 +49831,15 @@ class Particao {
                     String d = novoVhdx("x" + n + ".vhdx", mbPart + 8, setorReal, 32);
                     roda(real + "#" + n, d + "#TAIL");
                     String antes = layout(d);
-                    roda("maximum", d, String.valueOf(mbPart + 8 + 256));
+                    roda("resize", d, String.valueOf(mbPart + 8 + 256));
                     confereVhdx(d, mbPart + 8 + 256, antes);
-                    roda("maximum", d + "#1", String.valueOf(mbPart + 200));
+                    roda("resize", d + "#1", String.valueOf(mbPart + 200));
                     confereParticao(d, 1, mbPart + 200, fsAntes);
                     // max: ate a GPT de backup (VHDX de mbPart+264 MB, particao em 1 MB, GPT no ultimo MB)
                     long fsMeio;
                     var dd = dispositivo(d, false);
                     try { fsMeio = (Long) dd.fsInfo(dd.particao(1))[1]; } finally { dd.fechar(); }
-                    roda("maximum", d + "#1", "max");
+                    roda("resize", d + "#1", "max");
                     confereParticao(d, 1, mbPart + 262, fsMeio);
                     return null;
                 });
@@ -49448,33 +49847,33 @@ class Particao {
                     teste("clone de " + nomeReal + "#" + n + " (NTFS) -> maximum da particao -200 MB (shrink)", () -> {
                         String d = novoVhdx("x" + n + "-menor.vhdx", mbPart + 8, setorReal, 32);
                         roda(real + "#" + n, d + "#TAIL");
-                        roda("maximum", d + "#1", String.valueOf(mbPart - 200));
+                        roda("resize", d + "#1", String.valueOf(mbPart - 200));
                         var vd = dispositivo(d, false);
                         try {
                             Object[] q = vd.particao(1), fs = vd.fsInfo(q);
                             checa(pTam(q) == (mbPart - 200) * MiB, "particao com " + mb(pTam(q)) + ", esperado " + (mbPart - 200) + " MB");
                             checa(fs != null && (Long) fs[1] < fsAntes && (Long) fs[1] >= pTam(q) - MiB, "NTFS nao acompanhou a particao");
                         } finally { vd.fechar(); }
-                        roda("maximum", d + "#1", String.valueOf(mbPart));    // e volta a crescer
+                        roda("resize", d + "#1", String.valueOf(mbPart));    // e volta a crescer
                         confereParticao(d, 1, mbPart, (mbPart - 200) * MiB - MiB);
                         return null;
                     });
-                    teste("maximum da particao: reduzir alem do possivel falha e nao muda a particao", () -> {
+                    teste("resize da particao: reduzir alem do possivel falha e nao muda a particao", () -> {
                         String d = novoVhdx("x" + n + "-minimo.vhdx", mbPart + 8, setorReal, 32);
                         roda(real + "#" + n, d + "#TAIL");
-                        try { roda("maximum", d + "#1", "1"); throw new Exception("deveria falhar"); }
+                        try { roda("resize", d + "#1", "1"); throw new Exception("deveria falhar"); }
                         catch (Exception e) { checa(String.valueOf(e.getMessage()).matches(".*#1 tem dados gravados; o minimo possivel eh \\d+ MB"), "erro inesperado: " + e.getMessage()); }
                         var vd = dispositivo(d, false);
                         try { checa(pTam(vd.particao(1)) == mbPart * MiB, "a particao mudou"); } finally { vd.fechar(); }
                         return null;
                     });
                 }
-                teste("maximum da particao: falha ao anexar (somente leitura)", () -> {
+                teste("resize da particao: falha ao anexar (somente leitura)", () -> {
                     String d = novoVhdx("x" + n + "-leitura.vhdx", mbPart + 264, setorReal, 32);
                     roda(real + "#" + n, d + "#TAIL");
                     var f = new java.io.File(d);
                     checa(f.setReadOnly(), "nao consegui marcar somente leitura");
-                    try { recusa("anexar", d, "maximum", d + "#1", String.valueOf(mbPart + 100)); } finally { f.setWritable(true); }
+                    try { recusa("anexar", d, "resize", d + "#1", String.valueOf(mbPart + 100)); } finally { f.setWritable(true); }
                     return null;
                 });
             }
@@ -49506,9 +49905,11 @@ class Particao {
         var out = System.out;
         System.setOut(new java.io.PrintStream(java.io.OutputStream.nullOutputStream()));
         try {
-            if (a[0].equals("maximum")) new Particao().maximo(java.util.Arrays.copyOfRange(args, 1, args.length));
+            if (a[0].equals("resize") || a[0].equals("maximum")) new Particao().maximo(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (a[0].equals("detach")) new Particao().desanexar(java.util.Arrays.copyOfRange(a, 1, a.length));
             else if (a[0].equals("delete")) new Particao().apagar(java.util.Arrays.copyOfRange(a, 1, a.length));
+            else if (a[0].equals("gpt")) new Particao().gpt(java.util.Arrays.copyOfRange(a, 1, a.length));
+            else if (a[0].equals("convert")) new Particao().converter(java.util.Arrays.copyOfRange(a, 1, a.length));
             else if (a[0].equals("compare")) new Particao().comparar(java.util.Arrays.copyOfRange(a, 1, a.length));
             else if (a[0].startsWith("format_")) new Particao().formatar(a[0].substring(7), java.util.Arrays.copyOfRange(a, 1, a.length));
             else { var c = new Particao(); c.soJava = soJava; c.clonar(args); }
@@ -49826,6 +50227,35 @@ class Particao {
             r.seek(2 * MiB);
             r.write(md);
         }
+        return f.getPath();
+    }
+
+    /** Disco cru (.raw/.img) com o conteudo logico de um VHDX de teste. */
+    private String cru(String nomeArq, String vhdx) throws Exception {
+        var f = new java.io.File(dirTeste, nomeArq);
+        var s = dispositivo(vhdx, false);
+        try (var r = new java.io.RandomAccessFile(f, "rw")) {
+            byte[] b = new byte[(int) MiB];
+            for (long o = 0; o < s.tamanho; o += b.length) { s.ler(o, b, 0, b.length); r.write(b); }
+        } finally { s.fechar(); }
+        return f.getPath();
+    }
+
+    /** VHD fixo com o conteudo logico de um VHDX de teste: o disco cru e o rodape "conectix" (tipo 2) logo depois. */
+    private String vhdFixo(String nomeArq, String vhdx) throws Exception {
+        var f = new java.io.File(dirTeste, nomeArq);
+        var s = dispositivo(vhdx, false);
+        try (var r = new java.io.RandomAccessFile(f, "rw")) {
+            byte[] b = new byte[(int) MiB];
+            for (long o = 0; o < s.tamanho; o += b.length) { s.ler(o, b, 0, b.length); r.write(b); }
+            var ft = java.nio.ByteBuffer.allocate(512);
+            ft.put("conectix".getBytes()).putInt(8, 2).putInt(12, 0x00010000).putLong(16, -1L)
+                    .putLong(40, s.tamanho).putLong(48, s.tamanho).putInt(60, 2);
+            r.write(ft.array());
+        } finally { s.fechar(); }
+        var v = new Particao();                                  // geometria e checksum pela mesma conta do maximum
+        v.abrirVhd(f.getPath(), true);
+        try { v.redimensionarVhd(v.tamanho); } finally { v.fechar(); }
         return f.getPath();
     }
 
@@ -52002,8 +52432,1149 @@ exit 0
 
     /** FILE_ATTRIBUTE_SPARSE_FILE (0x200) pelo atributo bruto do DOS, que o Java expoe no "attributes" do dos: view */
     private boolean ehEsparso(java.io.File f) throws Exception {
-        Object a = java.nio.file.Files.getAttribute(f.toPath(), "dos:attributes");
+        Object a;
+        try { a = java.nio.file.Files.getAttribute(f.toPath(), "dos:attributes"); }
+        catch (UnsupportedOperationException | IllegalArgumentException e) { return false; }   // fora do Windows: sem o atributo
         return a instanceof Integer i && (i & 0x200) != 0;
+    }
+
+    // ===================================================================== IMAGENS
+    // Leitura e gravacao, em Java (sem qemu-img), dos formatos do convert e do resize:
+    //   .raw/.img, .vhdx, .vhd (fixo e dinamico), .vdi, .qcow2 e .vmdk (monolithicSparse, monolithicFlat e os extents
+    //   FLAT/SPARSE de um descritor, como o twoGbMaxExtent*).
+    // Imagem: o disco logico (buraco = zero); vazio() diz que um trecho nao tem nada alocado, para pular sem ler.
+    // Gravador: recebe trechos que nunca cruzam uma unidade de 64 KB, em ordem crescente, e aloca sob demanda; fechar()
+    // grava as tabelas. Todo bloco/cluster/grao dos formatos e multiplo de 64 KB, entao um trecho cai num bloco so.
+    // Cheio: o convert manda o disco inteiro (zeros inclusive), entao tudo fica alocado, em ordem, e o formato e marcado
+    // como fixo/estatico onde existe a marca (vhdx, vhd, vdi); vmdk cheio = monolithicFlat.
+
+    private final int UNID = 64 * 1024;
+
+    private abstract class Imagem {
+        long tamanho;
+        int setor = 512;
+        abstract void ler(long off, byte[] b, int pos, int n) throws java.io.IOException;
+        boolean vazio(long off, long n) throws java.io.IOException { return false; }
+        abstract void fechar();
+    }
+
+    private abstract class Gravador {
+        abstract void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException;
+        abstract void fechar() throws java.io.IOException;          // tabelas no lugar e arquivo fechado
+        abstract void abortar();                                     // so fecha (o arquivo sera apagado)
+    }
+
+    private int be16(byte[] b, int o) { return (b[o] & 0xFF) << 8 | (b[o + 1] & 0xFF); }
+    private int be32(byte[] b, int o) { return be16(b, o) << 16 | be16(b, o + 2); }
+    private long be64(byte[] b, int o) { return (long) be32(b, o) << 32 | (be32(b, o + 4) & 0xFFFFFFFFL); }
+    private void pbe16(byte[] b, int o, int v) { b[o] = (byte) (v >>> 8); b[o + 1] = (byte) v; }
+    private void pbe32(byte[] b, int o, int v) { pbe16(b, o, v >>> 16); pbe16(b, o + 2, v); }
+    private void pbe64(byte[] b, int o, long v) { pbe32(b, o, (int) (v >>> 32)); pbe32(b, o + 4, (int) v); }
+
+    private static void fecharQuieto(java.io.Closeable c) { try { if (c != null) c.close(); } catch (Exception ignorado) { } }
+
+    private byte[] lerEm(java.io.RandomAccessFile r, long off, int n) throws java.io.IOException {
+        byte[] b = new byte[n];
+        r.seek(off);
+        r.readFully(b);
+        return b;
+    }
+
+    /** Le n bytes; o que passar do fim do arquivo vale zero (extent flat mais curto que o declarado). */
+    private void lerOuZero(java.io.RandomAccessFile r, long off, byte[] b, int pos, int n) throws java.io.IOException {
+        long len = r.length();
+        int ok = (int) Math.max(0, Math.min(n, len - off));
+        if (ok > 0) { r.seek(off); r.readFully(b, pos, ok); }
+        if (ok < n) java.util.Arrays.fill(b, pos + ok, pos + n, (byte) 0);
+    }
+
+    // ------------------------------------------------------------------ abrir
+
+    /** Abre a imagem de origem pela extensao (e, no .vhd, pelo tipo do rodape). */
+    private Imagem abrirImagem(java.io.File f) throws Exception {
+        String fo = formatoDisco(f.getName());
+        Imagem im = switch (fo) {
+            case "raw" -> { var r = new java.io.RandomAccessFile(f, "r"); yield new ImgArq(r, 0, r.length()); }
+            case "vhdx" -> new ImgVhdx(f);
+            case "vpc" -> abrirVhdImg(f);
+            case "vdi" -> new ImgVdi(f);
+            case "qcow2" -> new ImgQcow2(f);
+            case "vmdk" -> new ImgVmdk(f);
+            default -> throw new Exception("formato nao suportado: " + f.getName());
+        };
+        if (!fo.equals("vhdx") && im.tamanho >= 8192) {             // setor 4096: GPT no LBA 1 de 4096 e nao no de 512
+            byte[] b = new byte[8];
+            im.ler(512, b, 0, 8);
+            boolean g512 = ascii(b, 0, 8).equals("EFI PART");
+            im.ler(4096, b, 0, 8);
+            if (!g512 && ascii(b, 0, 8).equals("EFI PART")) im.setor = 4096;
+        }
+        return im;
+    }
+
+    /** Trecho de arquivo como disco: raw/img, VHD fixo, extent FLAT do vmdk. */
+    private class ImgArq extends Imagem {
+        final java.io.RandomAccessFile raf;
+        final long base;
+        ImgArq(java.io.RandomAccessFile raf, long base, long tamanho) { this.raf = raf; this.base = base; this.tamanho = tamanho; }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException { lerOuZero(raf, base + off, b, pos, n); }
+        void fechar() { fecharQuieto(raf); }
+    }
+
+    private class ImgVhdx extends Imagem {
+        final Particao p = new Particao();
+        ImgVhdx(java.io.File f) throws Exception {
+            try { p.abrirVhdx(f.getPath(), false); } catch (Exception e) { p.fechar(); throw e; }
+            tamanho = p.tamanho;
+            setor = p.setor;
+        }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException { p.ler(off, b, pos, n); }
+        boolean vazio(long off, long n) {
+            for (long blk = off / p.blocoVhdx; blk * p.blocoVhdx < off + n; blk++) {
+                long st = p.bat[(int) (blk + blk / p.chunkRatio)] & 7;
+                if (st == 6 || st == 7) return false;
+            }
+            return true;
+        }
+        void fechar() { p.fechar(); }
+    }
+
+    /** VHD: rodape "conectix" no fim (ou a copia no inicio); tipo 2 fixo, 3 dinamico; diferencial recusado. */
+    private Imagem abrirVhdImg(java.io.File f) throws Exception {
+        var r = new java.io.RandomAccessFile(f, "r");
+        try {
+            long len = r.length();
+            if (len < 1024) throw new Exception(f.getName() + " nao e um VHD valido.");
+            byte[] ft = lerEm(r, len - 512, 512);
+            if (!ascii(ft, 0, 8).equals("conectix")) ft = lerEm(r, 0, 512);
+            if (!ascii(ft, 0, 8).equals("conectix")) throw new Exception(f.getName() + " nao e um VHD valido (sem rodape conectix).");
+            int tipo = be32(ft, 60);
+            long tam = be64(ft, 48);
+            if (tipo == 2) {
+                if (tam > len - 512) throw new Exception(f.getName() + ": o tamanho no rodape passa do arquivo.");
+                return new ImgArq(r, 0, tam);
+            }
+            if (tipo == 4) throw new Exception(f.getName() + " e um VHD diferencial: nao suportado.");
+            if (tipo != 3) throw new Exception(f.getName() + ": tipo de VHD desconhecido (" + tipo + ").");
+            return new ImgVhdDin(r, ft, f.getName());
+        } catch (Exception e) { fecharQuieto(r); throw e; }
+    }
+
+    private class ImgVhdDin extends Imagem {
+        final java.io.RandomAccessFile raf;
+        final int[] bat;
+        final long bloco;
+        final int bmLen;
+        int bmBlk = -1;
+        byte[] bm;
+        ImgVhdDin(java.io.RandomAccessFile r, byte[] ft, String nome) throws Exception {
+            raf = r;
+            tamanho = be64(ft, 48);
+            byte[] dh = lerEm(r, be64(ft, 16), 1024);
+            if (!ascii(dh, 0, 8).equals("cxsparse")) throw new Exception(nome + ": cabecalho dinamico do VHD invalido.");
+            long tab = be64(dh, 16);
+            int n = be32(dh, 28);
+            bloco = be32(dh, 32) & 0xFFFFFFFFL;
+            if (bloco < 512 || bloco % 512 != 0 || (long) n * bloco < tamanho) throw new Exception(nome + ": tabela do VHD dinamico invalida.");
+            bmLen = (int) (Math.ceilDiv(bloco / 512, 8 * 512L) * 512);
+            byte[] b = lerEm(r, tab, n * 4);
+            bat = new int[n];
+            for (int i = 0; i < n; i++) bat[i] = be32(b, i * 4);
+        }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            while (n > 0) {
+                int blk = (int) (off / bloco), dentro = (int) (off % bloco), k = (int) Math.min(n, bloco - dentro);
+                if (bat[blk] == -1) java.util.Arrays.fill(b, pos, pos + k, (byte) 0);
+                else {
+                    long ini = (bat[blk] & 0xFFFFFFFFL) * 512;
+                    if (bmBlk != blk) { bm = lerEm(raf, ini, bmLen); bmBlk = blk; }
+                    lerOuZero(raf, ini + bmLen + dentro, b, pos, k);
+                    for (int s = dentro / 512; s * 512 < dentro + k; s++)          // setor sem o bit no bitmap = zero
+                        if ((bm[s >> 3] & (0x80 >> (s & 7))) == 0) {
+                            int a = Math.max(dentro, s * 512), z = Math.min(dentro + k, s * 512 + 512);
+                            java.util.Arrays.fill(b, pos + a - dentro, pos + z - dentro, (byte) 0);
+                        }
+                }
+                off += k; pos += k; n -= k;
+            }
+        }
+        boolean vazio(long off, long n) {
+            for (long blk = off / bloco; blk * bloco < off + n; blk++) if (bat[(int) blk] != -1) return false;
+            return true;
+        }
+        void fechar() { fecharQuieto(raf); }
+    }
+
+    /** VDI (VirtualBox): cabecalho de 512 bytes, mapa de blocos (u32, >= 0xFFFFFFFE = vazio) e os blocos. */
+    private class ImgVdi extends Imagem {
+        final java.io.RandomAccessFile raf;
+        final int[] mapa;
+        final long bloco, extra, dados;
+        ImgVdi(java.io.File f) throws Exception {
+            raf = new java.io.RandomAccessFile(f, "r");
+            try {
+                byte[] h = lerEm(raf, 0, 512);
+                if (le32(h, 0x40) != 0xBEDA107F) throw new Exception(f.getName() + " nao e um VDI valido.");
+                int tipo = le32(h, 0x4C);
+                if (tipo != 1 && tipo != 2) throw new Exception(f.getName() + ": VDI diferencial/undo nao suportado (tipo " + tipo + ").");
+                tamanho = le64(h, 0x170);
+                bloco = le32(h, 0x178) & 0xFFFFFFFFL;
+                extra = le32(h, 0x17C) & 0xFFFFFFFFL;
+                int n = le32(h, 0x180);
+                dados = le32(h, 0x158) & 0xFFFFFFFFL;
+                if (bloco == 0 || (long) n * bloco < tamanho) throw new Exception(f.getName() + ": mapa de blocos do VDI invalido.");
+                byte[] m = lerEm(raf, le32(h, 0x154) & 0xFFFFFFFFL, n * 4);
+                mapa = new int[n];
+                for (int i = 0; i < n; i++) mapa[i] = le32(m, i * 4);
+            } catch (Exception e) { fecharQuieto(raf); throw e; }
+        }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            while (n > 0) {
+                int blk = (int) (off / bloco), dentro = (int) (off % bloco), k = (int) Math.min(n, bloco - dentro);
+                int e = mapa[blk];
+                if (e == -1 || e == -2) java.util.Arrays.fill(b, pos, pos + k, (byte) 0);
+                else lerOuZero(raf, dados + (e & 0xFFFFFFFFL) * (bloco + extra) + extra + dentro, b, pos, k);
+                off += k; pos += k; n -= k;
+            }
+        }
+        boolean vazio(long off, long n) {
+            for (long blk = off / bloco; blk * bloco < off + n; blk++) { int e = mapa[(int) blk]; if (e != -1 && e != -2) return false; }
+            return true;
+        }
+        void fechar() { fecharQuieto(raf); }
+    }
+
+    /** qcow2 v2/v3: tabelas L1/L2 (le o estado atual; snapshots internos sao ignorados), cluster compactado com deflate. */
+    private class ImgQcow2 extends Imagem {
+        final java.io.RandomAccessFile raf;
+        final int cbits;
+        final long cs;
+        final long[] l1;
+        final boolean v3;
+        long l2Off = -1;
+        long[] l2;
+        final long MASCARA = 0x00FFFFFFFFFFFE00L;
+        ImgQcow2(java.io.File f) throws Exception {
+            raf = new java.io.RandomAccessFile(f, "r");
+            try {
+                byte[] h = lerEm(raf, 0, 104);
+                if (be32(h, 0) != 0x514649FB) throw new Exception(f.getName() + " nao e um qcow2 valido.");
+                int ver = be32(h, 4);
+                if (ver != 2 && ver != 3) throw new Exception(f.getName() + ": qcow2 versao " + ver + " nao suportada.");
+                v3 = ver == 3;
+                if (be64(h, 8) != 0) throw new Exception(f.getName() + " tem backing file (qcow2 diferencial): nao suportado.");
+                if (be32(h, 32) != 0) throw new Exception(f.getName() + " e um qcow2 criptografado: nao suportado.");
+                if (v3) {
+                    long inc = be64(h, 72);
+                    if ((inc & 2) != 0) throw new Exception(f.getName() + " esta marcado como corrompido (qemu-img check -r all).");
+                    if ((inc & 4) != 0) throw new Exception(f.getName() + " usa arquivo de dados externo: nao suportado.");
+                    if ((inc & 8) != 0) throw new Exception(f.getName() + " usa compressao zstd: nao suportado (so deflate).");
+                    if ((inc & 16) != 0) throw new Exception(f.getName() + " usa L2 estendido (subclusters): nao suportado.");
+                    if ((inc & ~1L) != 0) throw new Exception(f.getName() + ": recurso incompativel desconhecido no qcow2 (" + inc + ").");
+                }
+                cbits = be32(h, 20);
+                if (cbits < 9 || cbits > 21) throw new Exception(f.getName() + ": cluster do qcow2 invalido.");
+                cs = 1L << cbits;
+                tamanho = be64(h, 24);
+                int n = be32(h, 36);
+                byte[] t = lerEm(raf, be64(h, 40), n * 8);
+                l1 = new long[n];
+                for (int i = 0; i < n; i++) l1[i] = be64(t, i * 8);
+            } catch (Exception e) { fecharQuieto(raf); throw e; }
+        }
+        /** Entrada da L2 do cluster (0 = nao alocado). */
+        long entrada(long cl) throws java.io.IOException {
+            long porL2 = cs / 8;
+            int i1 = (int) (cl / porL2);
+            if (i1 >= l1.length) return 0;
+            long o = l1[i1] & MASCARA;
+            if (o == 0) return 0;
+            if (o != l2Off) {
+                byte[] t = lerEm(raf, o, (int) cs);
+                l2 = new long[(int) porL2];
+                for (int i = 0; i < porL2; i++) l2[i] = be64(t, i * 8);
+                l2Off = o;
+            }
+            return l2[(int) (cl % porL2)];
+        }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            while (n > 0) {
+                long cl = off / cs;
+                int dentro = (int) (off % cs), k = (int) Math.min(n, cs - dentro);
+                long e = entrada(cl);
+                if ((e & (1L << 62)) != 0) {                                   // compactado (deflate cru)
+                    int x = 62 - (cbits - 8);
+                    long o = e & ((1L << x) - 1);
+                    int setores = (int) ((e >>> x) & ((1L << (cbits - 8)) - 1)) + 1;
+                    int tamC = (int) Math.min(setores * 512L - (o & 511), raf.length() - o);
+                    byte[] c = lerEm(raf, o, tamC), d = new byte[(int) cs];
+                    var inf = new java.util.zip.Inflater(true);
+                    try {
+                        inf.setInput(c);
+                        int got = 0;
+                        while (got < d.length && !inf.finished()) {
+                            int r = inf.inflate(d, got, d.length - got);
+                            if (r == 0 && (inf.needsInput() || inf.needsDictionary())) break;
+                            got += r;
+                        }
+                    } catch (java.util.zip.DataFormatException ex) {
+                        throw new java.io.IOException("cluster compactado invalido no offset " + o);
+                    } finally { inf.end(); }
+                    System.arraycopy(d, dentro, b, pos, k);
+                } else {
+                    long o = e & MASCARA;
+                    if (o == 0 || (v3 && (e & 1) != 0)) java.util.Arrays.fill(b, pos, pos + k, (byte) 0);
+                    else lerOuZero(raf, o + dentro, b, pos, k);
+                }
+                off += k; pos += k; n -= k;
+            }
+        }
+        boolean vazio(long off, long n) throws java.io.IOException {
+            for (long cl = off / cs; cl * cs < off + n; cl++) {
+                long e = entrada(cl);
+                if ((e & (1L << 62)) != 0 || ((e & MASCARA) != 0 && !(v3 && (e & 1) != 0))) return false;
+            }
+            return true;
+        }
+        void fechar() { fecharQuieto(raf); }
+    }
+
+    /** Extent esparso do vmdk (cabecalho KDMV): grain directory -> grain tables -> graos. */
+    private class VmdkEsparso {
+        final java.io.RandomAccessFile raf;
+        final long capacidade, grao;                     // em setores
+        final int porGt;
+        final int[] gd;
+        int gtIdx = -1;
+        int[] gt;
+        VmdkEsparso(java.io.RandomAccessFile r, String nome) throws Exception {
+            raf = r;
+            byte[] h = lerEm(r, 0, 512);
+            if (le32(h, 0) != 0x564D444B) throw new Exception(nome + ": extent sem o cabecalho KDMV.");
+            int flags = le32(h, 8);
+            if ((flags & (1 << 16)) != 0 || (flags & (1 << 17)) != 0)
+                throw new Exception(nome + " e um vmdk streamOptimized (compactado, de OVA): nao suportado.");
+            capacidade = le64(h, 12);
+            grao = le64(h, 20);
+            porGt = le32(h, 44);
+            long gdOff = le64(h, 56);
+            if (gdOff == -1) throw new Exception(nome + ": grain directory no fim do arquivo (streamOptimized): nao suportado.");
+            if (grao < 8 || porGt <= 0) throw new Exception(nome + ": cabecalho vmdk invalido.");
+            int n = (int) Math.ceilDiv(capacidade, grao * porGt);
+            byte[] b = lerEm(r, gdOff * 512, n * 4);
+            gd = new int[n];
+            for (int i = 0; i < n; i++) gd[i] = le32(b, i * 4);
+        }
+        /** Setor do grao no arquivo; 0 = vazio (0 nao alocado, 1 = grao zero do ESXi). */
+        long setorGrao(long g) throws java.io.IOException {
+            int i = (int) (g / porGt);
+            if (i >= gd.length || gd[i] == 0) return 0;
+            if (i != gtIdx) {
+                byte[] b = lerEm(raf, (gd[i] & 0xFFFFFFFFL) * 512, porGt * 4);
+                gt = new int[porGt];
+                for (int k = 0; k < porGt; k++) gt[k] = le32(b, k * 4);
+                gtIdx = i;
+            }
+            long s = gt[(int) (g % porGt)] & 0xFFFFFFFFL;
+            return s <= 1 ? 0 : s;
+        }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            long gb = grao * 512;
+            while (n > 0) {
+                long g = off / gb;
+                int dentro = (int) (off % gb), k = (int) Math.min(n, gb - dentro);
+                long s = setorGrao(g);
+                if (s == 0) java.util.Arrays.fill(b, pos, pos + k, (byte) 0);
+                else lerOuZero(raf, s * 512 + dentro, b, pos, k);
+                off += k; pos += k; n -= k;
+            }
+        }
+        boolean vazio(long off, long n) throws java.io.IOException {
+            long gb = grao * 512;
+            for (long g = off / gb; g * gb < off + n; g++) if (setorGrao(g) != 0) return false;
+            return true;
+        }
+    }
+
+    /**
+     * vmdk: arquivo com cabecalho KDMV (monolithicSparse, descritor embutido) ou descritor em texto com extents
+     * FLAT/VMFS (arquivo cru com offset), SPARSE (arquivo KDMV) e ZERO. Diferencial (parentCID) recusado.
+     */
+    private class ImgVmdk extends Imagem {
+        final java.util.List<Object[]> ext = new java.util.ArrayList<>();   // {Long ini, Long fim (bytes), Object leitor, Long base}
+        final java.util.List<java.io.RandomAccessFile> abertos = new java.util.ArrayList<>();
+        ImgVmdk(java.io.File f) throws Exception {
+            try {
+                var r = new java.io.RandomAccessFile(f, "r");
+                abertos.add(r);
+                byte[] h = lerEm(r, 0, (int) Math.min(512, r.length()));
+                if (h.length >= 4 && le32(h, 0) == 0x564D444B) {
+                    long dOff = le64(h, 28), dTam = le64(h, 36);
+                    if (dOff > 0 && dTam > 0 && dTam < 2048)
+                        exigirSemPai(new String(lerEm(r, dOff * 512, (int) (dTam * 512)), java.nio.charset.StandardCharsets.ISO_8859_1), f.getName());
+                    var sp = new VmdkEsparso(r, f.getName());
+                    ext.add(new Object[]{0L, sp.capacidade * 512, sp, 0L});
+                    tamanho = sp.capacidade * 512;
+                    return;
+                }
+                if (r.length() > 1024 * 1024) throw new Exception(f.getName() + " nao e um vmdk reconhecido.");
+                String d = new String(lerEm(r, 0, (int) r.length()), java.nio.charset.StandardCharsets.ISO_8859_1);
+                if (!d.contains("# Disk DescriptorFile") && !d.toLowerCase().contains("createtype"))
+                    throw new Exception(f.getName() + " nao e um vmdk reconhecido.");
+                exigirSemPai(d, f.getName());
+                var m = java.util.regex.Pattern.compile("(?im)^\\s*(RW|RDONLY|NOACCESS)\\s+(\\d+)\\s+(\\w+)(?:\\s+\"([^\"]*)\"(?:\\s+(\\d+))?)?").matcher(d);
+                long ini = 0;
+                while (m.find()) {
+                    long n = Long.parseLong(m.group(2)) * 512;
+                    String tipo = m.group(3).toUpperCase();
+                    Object leitor;
+                    long base = 0;
+                    if (tipo.equals("ZERO")) leitor = null;
+                    else {
+                        var arq = new java.io.File(m.group(4));
+                        if (!arq.isAbsolute()) arq = new java.io.File(f.getAbsoluteFile().getParentFile(), m.group(4));
+                        if (!arq.isFile()) throw new Exception(f.getName() + ": extent nao encontrado: " + arq);
+                        var x = new java.io.RandomAccessFile(arq, "r");
+                        abertos.add(x);
+                        if (tipo.equals("FLAT") || tipo.equals("VMFS")) {
+                            leitor = x;
+                            base = m.group(5) == null ? 0 : Long.parseLong(m.group(5)) * 512;
+                        } else if (tipo.equals("SPARSE")) leitor = new VmdkEsparso(x, arq.getName());
+                        else throw new Exception(f.getName() + ": extent " + tipo + " nao suportado (so FLAT, VMFS, SPARSE e ZERO).");
+                    }
+                    ext.add(new Object[]{ini, ini + n, leitor, base});
+                    ini += n;
+                }
+                if (ext.isEmpty()) throw new Exception(f.getName() + ": descritor vmdk sem extents.");
+                tamanho = ini;
+            } catch (Exception e) { fechar(); throw e; }
+        }
+        void exigirSemPai(String d, String nome) throws Exception {
+            var m = java.util.regex.Pattern.compile("(?im)^\\s*parentCID\\s*=\\s*([0-9a-f]+)").matcher(d);
+            if (m.find() && !m.group(1).equalsIgnoreCase("ffffffff")) throw new Exception(nome + " e um vmdk diferencial (tem pai): nao suportado.");
+            if (d.toLowerCase().contains("streamoptimized")) throw new Exception(nome + " e um vmdk streamOptimized (compactado, de OVA): nao suportado.");
+        }
+        void ler(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            for (Object[] e : ext) {
+                long ini = (Long) e[0], fim = (Long) e[1];
+                if (n == 0) return;
+                if (off >= fim || off + n <= ini) continue;
+                int k = (int) Math.min(n, fim - off);
+                if (e[2] == null) java.util.Arrays.fill(b, pos, pos + k, (byte) 0);
+                else if (e[2] instanceof VmdkEsparso sp) sp.ler(off - ini, b, pos, k);
+                else lerOuZero((java.io.RandomAccessFile) e[2], (Long) e[3] + off - ini, b, pos, k);
+                off += k; pos += k; n -= k;
+            }
+            if (n > 0) java.util.Arrays.fill(b, pos, pos + n, (byte) 0);
+        }
+        boolean vazio(long off, long n) throws java.io.IOException {
+            for (Object[] e : ext) {
+                long ini = (Long) e[0], fim = (Long) e[1];
+                if (off >= fim || off + n <= ini) continue;
+                if (e[2] == null) continue;
+                if (!(e[2] instanceof VmdkEsparso sp)) return false;
+                long a = Math.max(off, ini), z = Math.min(off + n, fim);
+                if (!sp.vazio(a - ini, z - a)) return false;
+            }
+            return true;
+        }
+        void fechar() { for (var r : abertos) fecharQuieto(r); }
+    }
+
+    // ------------------------------------------------------------------ gravar
+
+    private Gravador criarGravador(java.io.File f, String fo, long tamanho, int setor, boolean cheio) throws Exception {
+        return switch (fo) {
+            case "raw" -> new GravRaw(f, tamanho, !cheio);
+            case "vhdx" -> new GravVhdx(f, tamanho, setor, cheio);
+            case "vpc" -> new GravVhd(f, tamanho, cheio);
+            case "vdi" -> new GravVdi(f, tamanho, cheio);
+            case "qcow2" -> new GravQcow2(f, tamanho);
+            case "vmdk" -> cheio ? new GravVmdkFlat(f, tamanho) : new GravVmdkEsparso(f, tamanho);
+            default -> throw new Exception("formato nao suportado: " + f.getName());
+        };
+    }
+
+    /** Arquivo novo (falha se existir) para gravar; esparso = SPARSE do NIO (no NTFS o buraco nao ocupa disco). */
+    private java.nio.channels.FileChannel novoArquivo(java.io.File f, boolean esparso) throws java.io.IOException {
+        var op = new java.util.HashSet<java.nio.file.OpenOption>(java.util.List.of(java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.READ));
+        if (esparso) op.add(java.nio.file.StandardOpenOption.SPARSE);
+        return java.nio.channels.FileChannel.open(f.toPath(), op);
+    }
+
+    private void escrever(java.nio.channels.FileChannel c, long off, byte[] b, int pos, int n) throws java.io.IOException {
+        var bb = java.nio.ByteBuffer.wrap(b, pos, n);
+        while (bb.hasRemaining()) c.write(bb, off + bb.position() - pos);
+    }
+
+    /** Aumenta o arquivo ate len sem gravar (o trecho novo le zero; arquivo esparso continua esparso). */
+    private void estenderArquivo(java.nio.channels.FileChannel c, java.io.File f, long len) throws java.io.IOException {
+        if (c.size() >= len) return;
+        c.force(false);
+        try (var r = new java.io.RandomAccessFile(f, "rw")) { r.setLength(len); }
+    }
+
+    private class GravRaw extends Gravador {
+        final java.io.File f;
+        final java.nio.channels.FileChannel c;
+        final long tamanho;
+        GravRaw(java.io.File f, long tamanho, boolean esparso) throws java.io.IOException { this.f = f; this.tamanho = tamanho; c = novoArquivo(f, esparso); }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException { escrever(c, off, b, pos, n); }
+        void fechar() throws java.io.IOException { try { estenderArquivo(c, f, tamanho); c.force(true); } finally { c.close(); } }
+        void abortar() { fecharQuieto(c); }
+    }
+
+    /**
+     * VHDX novo: cabecalhos em 64/128 KB, regioes em 192/256 KB, log em 1 MB, metadados em 2 MB, BAT em 3 MB e os blocos
+     * depois, cada um no seu MB (o mesmo layout que o -test usa e o Windows anexa). Bloco como o qemu-img escolhe (8 MB
+     * ate 1 GB, 16 ate 100 GB, 32 ate 32 TB, 64 acima); fixo = LeaveBlocksAllocated e todo bloco alocado.
+     */
+    private class GravVhdx extends Gravador {
+        final java.io.File f;
+        final java.nio.channels.FileChannel c;
+        final long bloco, ratio, batOff = 3 * MiB, tamanho;
+        final long[] bat;
+        long fim;
+        GravVhdx(java.io.File f, long tamanho, int setorL, boolean fixo) throws Exception {
+            if (tamanho > 64L << 40) throw new Exception("VHDX vai ate 64 TB");
+            this.f = f;
+            this.tamanho = tamanho;
+            bloco = tamanho > 32L << 40 ? 64 * MiB : tamanho > 100L << 30 ? 32 * MiB : tamanho > 1L << 30 ? 16 * MiB : 8 * MiB;
+            ratio = ((1L << 23) * setorL) / bloco;
+            long blocos = Math.max(1, Math.ceilDiv(tamanho, bloco)), total = blocos + (blocos - 1) / ratio;
+            long batLen = Math.ceilDiv(total * 8, MiB) * MiB;
+            bat = new long[(int) total];
+            fim = batOff + batLen;
+            c = novoArquivo(f, false);
+            byte[] id = new byte[64 * 1024];
+            putAscii(id, 0, "vhdxfile");
+            putAscii(id, 8, "y par (Java)");
+            escrever(c, 0, id, 0, id.length);
+            byte[] h = new byte[4096];
+            putAscii(h, 0, "head");
+            putGuid(h, 16, guidAleatorio());
+            putGuid(h, 32, guidAleatorio());
+            put16(h, 66, 1);
+            put32(h, 68, (int) MiB);
+            put64(h, 72, MiB);
+            for (int i = 0; i < 2; i++) {
+                put64(h, 8, i + 1);
+                put32(h, 4, 0);
+                put32(h, 4, crc32c(h));
+                escrever(c, (i + 1) * 64 * 1024L, h, 0, h.length);
+            }
+            byte[] rt = new byte[64 * 1024];
+            putAscii(rt, 0, "regi");
+            put32(rt, 8, 2);
+            putGuid(rt, 16, R_BAT);
+            put64(rt, 32, batOff);
+            put32(rt, 40, (int) batLen);
+            put32(rt, 44, 1);
+            putGuid(rt, 48, R_META);
+            put64(rt, 64, 2 * MiB);
+            put32(rt, 72, (int) MiB);
+            put32(rt, 76, 1);
+            put32(rt, 4, crc32c(rt));
+            escrever(c, 192 * 1024, rt, 0, rt.length);
+            escrever(c, 256 * 1024, rt, 0, rt.length);
+            byte[] md = new byte[(int) MiB];
+            putAscii(md, 0, "metadata");
+            put16(md, 10, 5);
+            String[] ids = {M_PARAMS, M_TAMANHO, M_ID, M_SETOR_LOG, M_SETOR_FIS};
+            int[] lens = {8, 8, 16, 4, 4};
+            int off = 64 * 1024;
+            for (int i = 0; i < 5; i++) {
+                int o = 32 + i * 32;
+                putGuid(md, o, ids[i]);
+                put32(md, o + 16, off);
+                put32(md, o + 20, lens[i]);
+                put32(md, o + 24, i == 0 ? 4 : 6);                // IsRequired (+ IsVirtualDisk)
+                off += lens[i];
+            }
+            put32(md, 64 * 1024, (int) bloco);
+            put32(md, 64 * 1024 + 4, fixo ? 1 : 0);               // LeaveBlocksAllocated
+            put64(md, 64 * 1024 + 8, tamanho);
+            putGuid(md, 64 * 1024 + 16, guidAleatorio());
+            put32(md, 64 * 1024 + 32, setorL);
+            put32(md, 64 * 1024 + 36, Math.max(setorL, 4096));
+            escrever(c, 2 * MiB, md, 0, md.length);
+        }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            long blk = off / bloco;
+            int idx = (int) (blk + blk / ratio);
+            if (bat[idx] == 0) { bat[idx] = ((fim / MiB) << 20) | 6; fim += bloco; }
+            escrever(c, (bat[idx] >>> 20) * MiB + off % bloco, b, pos, n);
+        }
+        void fechar() throws java.io.IOException {
+            try {
+                estenderArquivo(c, f, fim);                               // ultimo bloco inteiro no arquivo
+                byte[] b = new byte[bat.length * 8];
+                for (int i = 0; i < bat.length; i++) put64(b, i * 8, bat[i]);
+                escrever(c, batOff, b, 0, b.length);
+                c.force(true);
+            } finally { c.close(); }
+        }
+        void abortar() { fecharQuieto(c); }
+    }
+
+    /** Cilindros, cabecas e setores do VHD (conta da especificacao), a partir do tamanho. */
+    private int[] chsVhd(long tamanho) {
+        long s = Math.min(tamanho / 512, 65535L * 16 * 255), spt = 17, cabecas = 16, ct = s / spt;
+        if (s >= 65535L * 16 * 63) { spt = 255; ct = s / spt; }
+        else {
+            cabecas = Math.max(4, (ct + 1023) / 1024);
+            if (ct >= cabecas * 1024 || cabecas > 16) { spt = 31; cabecas = 16; ct = s / spt; }
+            if (ct >= cabecas * 1024) { spt = 63; cabecas = 16; ct = s / spt; }
+        }
+        return new int[]{(int) (ct / cabecas), (int) cabecas, (int) spt};
+    }
+
+    /** Rodape VHD (big-endian): tipo 2 fixo (dataOffset -1) ou 3 dinamico (dataOffset 512); criador "win " como o Windows. */
+    private byte[] rodapeVhd(long tamanho, int tipo, String uuid) {
+        byte[] r = new byte[512];
+        putAscii(r, 0, "conectix");
+        pbe32(r, 8, 2);
+        pbe32(r, 12, 0x00010000);
+        pbe64(r, 16, tipo == 2 ? -1L : 512);
+        pbe32(r, 24, (int) (System.currentTimeMillis() / 1000 - 946684800L));
+        putAscii(r, 28, "win ");
+        pbe32(r, 32, 0x000A0000);
+        putAscii(r, 36, "Wi2k");
+        pbe64(r, 40, tamanho);
+        pbe64(r, 48, tamanho);
+        int[] g = chsVhd(tamanho);
+        pbe16(r, 56, g[0]);
+        r[58] = (byte) g[1];
+        r[59] = (byte) g[2];
+        pbe32(r, 60, tipo);
+        var u = java.util.UUID.fromString(uuid);
+        pbe64(r, 68, u.getMostSignificantBits());
+        pbe64(r, 76, u.getLeastSignificantBits());
+        int soma = 0;
+        for (byte x : r) soma += x & 0xFF;
+        pbe32(r, 64, ~soma);
+        return r;
+    }
+
+    /** VHD fixo (disco cru + rodape) ou dinamico (copia do rodape, cabecalho cxsparse, BAT, blocos de 2 MB com bitmap). */
+    private class GravVhd extends Gravador {
+        final java.io.File f;
+        final java.nio.channels.FileChannel c;
+        final long tamanho, bloco = 2 * MiB, batOff = 1536;
+        final boolean fixo;
+        final int[] bat;
+        final String uuid = guidAleatorio();
+        long fim;
+        GravVhd(java.io.File f, long tamanho, boolean fixo) throws Exception {
+            if (tamanho > 2040L << 30) throw new Exception("VHD vai ate 2040 GB; para mais use VHDX");
+            this.f = f;
+            this.tamanho = tamanho;
+            this.fixo = fixo;
+            int n = (int) Math.ceilDiv(tamanho, bloco);
+            bat = new int[fixo ? 0 : n];
+            java.util.Arrays.fill(bat, -1);
+            fim = Math.ceilDiv(batOff + n * 4L, 4096) * 4096;            // primeiro bloco alinhado em 4 KB
+            c = novoArquivo(f, false);
+        }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            if (fixo) { escrever(c, off, b, pos, n); return; }
+            int blk = (int) (off / bloco);
+            if (bat[blk] == -1) {
+                bat[blk] = (int) (fim / 512);
+                byte[] bm = new byte[512];
+                java.util.Arrays.fill(bm, (byte) 0xFF);
+                escrever(c, fim, bm, 0, 512);
+                fim += 512 + bloco;
+            }
+            escrever(c, (bat[blk] & 0xFFFFFFFFL) * 512 + 512 + off % bloco, b, pos, n);
+        }
+        void fechar() throws java.io.IOException {
+            try {
+                if (fixo) {
+                    estenderArquivo(c, f, tamanho);
+                    escrever(c, tamanho, rodapeVhd(tamanho, 2, uuid), 0, 512);
+                } else {
+                    byte[] ft = rodapeVhd(tamanho, 3, uuid);
+                    estenderArquivo(c, f, fim);
+                    escrever(c, fim, ft, 0, 512);
+                    escrever(c, 0, ft, 0, 512);
+                    byte[] dh = new byte[1024];
+                    putAscii(dh, 0, "cxsparse");
+                    pbe64(dh, 8, -1L);
+                    pbe64(dh, 16, batOff);
+                    pbe32(dh, 24, 0x00010000);
+                    pbe32(dh, 28, bat.length);
+                    pbe32(dh, 32, (int) bloco);
+                    int soma = 0;
+                    for (byte x : dh) soma += x & 0xFF;
+                    pbe32(dh, 36, ~soma);
+                    escrever(c, 512, dh, 0, dh.length);
+                    byte[] t = new byte[(int) (Math.ceilDiv(bat.length * 4L, 512) * 512)];
+                    java.util.Arrays.fill(t, (byte) 0xFF);
+                    for (int i = 0; i < bat.length; i++) pbe32(t, i * 4, bat[i]);
+                    escrever(c, batOff, t, 0, t.length);
+                }
+                c.force(true);
+            } finally { c.close(); }
+        }
+        void abortar() { fecharQuieto(c); }
+    }
+
+    /** VDI (VirtualBox 1.1): cabecalho, mapa em 512 e blocos de 1 MB a partir de 1 MB; fixo = tipo 2 com todo bloco alocado. */
+    private class GravVdi extends Gravador {
+        final java.io.File f;
+        final java.nio.channels.FileChannel c;
+        final long tamanho, bloco = MiB, dados;
+        final boolean fixo;
+        final int[] mapa;
+        int alocados;
+        GravVdi(java.io.File f, long tamanho, boolean fixo) throws Exception {
+            this.f = f;
+            this.tamanho = tamanho;
+            this.fixo = fixo;
+            long n = Math.ceilDiv(tamanho, bloco);
+            if (n > Integer.MAX_VALUE / 4) throw new Exception("VDI grande demais");
+            mapa = new int[(int) n];
+            java.util.Arrays.fill(mapa, -1);
+            dados = Math.ceilDiv(512 + n * 4, MiB) * MiB;
+            c = novoArquivo(f, false);
+        }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            int blk = (int) (off / bloco);
+            if (mapa[blk] == -1) mapa[blk] = alocados++;
+            escrever(c, dados + mapa[blk] * bloco + off % bloco, b, pos, n);
+        }
+        void fechar() throws java.io.IOException {
+            try {
+                estenderArquivo(c, f, dados + alocados * bloco);
+                byte[] h = new byte[512];
+                putAscii(h, 0, "<<< Oracle VM VirtualBox Disk Image >>>\n");
+                put32(h, 0x40, 0xBEDA107F);
+                put32(h, 0x44, 0x00010001);
+                put32(h, 0x48, 0x180);
+                put32(h, 0x4C, fixo ? 2 : 1);
+                put32(h, 0x154, 512);
+                put32(h, 0x158, (int) dados);
+                put32(h, 0x168, 512);
+                put64(h, 0x170, tamanho);
+                put32(h, 0x178, (int) bloco);
+                put32(h, 0x180, mapa.length);
+                put32(h, 0x184, alocados);
+                for (int o : new int[]{0x188, 0x198}) {                 // UUID da imagem e do ultimo snapshot
+                    var u = java.util.UUID.randomUUID();
+                    put64(h, o, u.getMostSignificantBits());
+                    put64(h, o + 8, u.getLeastSignificantBits());
+                }
+                escrever(c, 0, h, 0, 512);
+                byte[] m = new byte[mapa.length * 4];
+                for (int i = 0; i < mapa.length; i++) put32(m, i * 4, mapa[i]);
+                escrever(c, 512, m, 0, m.length);
+                c.force(true);
+            } finally { c.close(); }
+        }
+        void abortar() { fecharQuieto(c); }
+    }
+
+    /**
+     * qcow2 v3 (compat 1.1), cluster de 64 KB, refcount de 16 bits: cabecalho no cluster 0, L1 logo depois, L2 e dados na
+     * ordem em que aparecem, e no fim a tabela de refcount e os blocos de refcount (contam tudo, inclusive eles mesmos).
+     * Cheio = todo cluster alocado (o convert manda os zeros), como o preallocation=full.
+     */
+    private class GravQcow2 extends Gravador {
+        final java.io.File f;
+        final java.nio.channels.FileChannel c;
+        final long cs = 64 * 1024, porL2 = cs / 8, tamanho;
+        final long[] l1;
+        final long COPIADO = 1L << 63;
+        long fim, l2Off = -1;
+        int l2Idx = -1;
+        long[] l2;
+        GravQcow2(java.io.File f, long tamanho) throws Exception {
+            this.f = f;
+            this.tamanho = tamanho;
+            l1 = new long[(int) Math.max(1, Math.ceilDiv(tamanho, cs * porL2))];
+            fim = cs + Math.ceilDiv(l1.length * 8L, cs) * cs;
+            c = novoArquivo(f, false);
+        }
+        void descarregarL2() throws java.io.IOException {
+            if (l2 == null) return;
+            byte[] b = new byte[(int) cs];
+            for (int i = 0; i < porL2; i++) pbe64(b, i * 8, l2[i]);
+            escrever(c, l2Off, b, 0, b.length);
+        }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            long cl = off / cs;
+            int i1 = (int) (cl / porL2);
+            if (i1 != l2Idx) {                                          // o convert anda so para frente: a L2 anterior acabou
+                descarregarL2();
+                l2 = new long[(int) porL2];
+                l2Off = fim;
+                fim += cs;
+                l1[i1] = l2Off | COPIADO;
+                l2Idx = i1;
+            }
+            int i2 = (int) (cl % porL2);
+            if (l2[i2] == 0) { l2[i2] = fim | COPIADO; fim += cs; }
+            escrever(c, (l2[i2] & ~COPIADO) + off % cs, b, pos, n);
+        }
+        void fechar() throws java.io.IOException {
+            try {
+                descarregarL2();
+                byte[] t = new byte[(int) (Math.ceilDiv(l1.length * 8L, cs) * cs)];
+                for (int i = 0; i < l1.length; i++) pbe64(t, i * 8, l1[i]);
+                escrever(c, cs, t, 0, t.length);
+                // refcount no fim: R blocos (32768 clusters cada) e T clusters de tabela, cobrindo N + T + R
+                long n = fim / cs, porBloco = cs / 2, r = Math.ceilDiv(n, porBloco), tt;
+                while (true) {
+                    tt = Math.ceilDiv(r * 8, cs);
+                    long precisa = Math.ceilDiv(n + tt + r, porBloco);
+                    if (precisa <= r) break;
+                    r = precisa;
+                }
+                long tabOff = fim, blocosOff = fim + tt * cs, total = n + tt + r;
+                byte[] tab = new byte[(int) (tt * cs)];
+                for (long i = 0; i < r; i++) pbe64(tab, (int) (i * 8), blocosOff + i * cs);
+                escrever(c, tabOff, tab, 0, tab.length);
+                byte[] rb = new byte[(int) cs];
+                for (long i = 0; i < r; i++) {
+                    java.util.Arrays.fill(rb, (byte) 0);
+                    long de = i * porBloco, ate = Math.min(total, de + porBloco);
+                    for (long k = de; k < ate; k++) pbe16(rb, (int) ((k - de) * 2), 1);
+                    escrever(c, blocosOff + i * cs, rb, 0, rb.length);
+                }
+                byte[] h = new byte[(int) cs];
+                pbe32(h, 0, 0x514649FB);
+                pbe32(h, 4, 3);
+                pbe32(h, 20, 16);                                         // cluster_bits: 64 KB
+                pbe64(h, 24, tamanho);
+                pbe32(h, 36, l1.length);
+                pbe64(h, 40, cs);
+                pbe64(h, 48, tabOff);
+                pbe32(h, 56, (int) tt);
+                pbe32(h, 96, 4);                                          // refcount_order: 16 bits
+                pbe32(h, 100, 104);                                       // header_length (extensoes: so o fim, zeros)
+                escrever(c, 0, h, 0, 104);
+                estenderArquivo(c, f, total * cs);
+                c.force(true);
+            } finally { c.close(); }
+        }
+        void abortar() { fecharQuieto(c); }
+    }
+
+    /** Descritor vmdk (texto) com um extent; geometria IDE 16/63 como o qemu-img e o VMware gravam. */
+    private String descritorVmdk(long tamanho, String tipo, String extent) {
+        long setores = tamanho / 512;
+        int cab = setores < 2097152 ? 64 : 255, spt = setores < 2097152 ? 32 : 63;    // geometria SCSI, como o VMware grava
+        var rnd = new java.security.SecureRandom();
+        String cid = String.format("%08x", rnd.nextInt());
+        var u = new StringBuilder();
+        for (int i = 0; i < 16; i++) u.append(i == 0 ? "" : i == 8 ? "-" : " ").append(String.format("%02x", rnd.nextInt(256)));
+        var lc = new StringBuilder();
+        for (int i = 0; i < 12; i++) lc.append(String.format("%02x", rnd.nextInt(256)));
+        return "# Disk DescriptorFile\nversion=1\nencoding=\"windows-1252\"\nCID=" + cid + "\nparentCID=ffffffff\n"
+                + "createType=\"" + tipo + "\"\n\n# Extent description\n" + extent + "\n\n# The Disk Data Base \n#DDB\n\n"
+                + "ddb.adapterType = \"lsilogic\"\n"
+                + "ddb.geometry.cylinders = \"" + Math.min(setores / (cab * spt), 65535) + "\"\n"
+                + "ddb.geometry.heads = \"" + cab + "\"\nddb.geometry.sectors = \"" + spt + "\"\n"
+                + "ddb.longContentID = \"" + lc + cid + "\"\n"
+                + "ddb.uuid = \"" + u + "\"\n"
+                + "ddb.virtualHWVersion = \"20\"\n";              // a versao da VM do Workstation 17 (21 bloqueia em VM 20; 4 pede conversao)
+    }
+
+    /** vmdk cheio: descritor monolithicFlat + nome-flat.vmdk cru com o disco inteiro gravado. */
+    private class GravVmdkFlat extends Gravador {
+        final java.io.File f, flatF;
+        final GravRaw dados;
+        final long tamanho;
+        GravVmdkFlat(java.io.File f, long tamanho) throws Exception {
+            this.f = f;
+            this.tamanho = tamanho;
+            flatF = flat(f, "vmdk");
+            if (f.exists()) throw new java.nio.file.FileAlreadyExistsException(f.getPath());
+            dados = new GravRaw(flatF, tamanho, false);
+        }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException { dados.gravar(off, b, pos, n); }
+        void fechar() throws java.io.IOException {
+            dados.fechar();
+            java.nio.file.Files.write(f.toPath(), descritorVmdk(tamanho, "monolithicFlat", "RW " + tamanho / 512 + " FLAT \"" + flatF.getName() + "\" 0")
+                    .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), java.nio.file.StandardOpenOption.CREATE_NEW);
+        }
+        void abortar() { dados.abortar(); }
+    }
+
+    /**
+     * vmdk monolithicSparse (como o qemu-img/VMware): cabecalho KDMV no setor 0, descritor embutido nos setores 1-20,
+     * grain directory redundante + grain tables redundantes, grain directory + grain tables, e os graos de 64 KB depois
+     * do overhead (alinhado ao grao). As tabelas ficam todas pre-alocadas; graos so os gravados.
+     */
+    private class GravVmdkEsparso extends Gravador {
+        final java.io.File f;
+        final java.nio.channels.FileChannel c;
+        final long setores, grao = 128, rgd = 21, rgt, gdOff, gtIni, overhead;
+        final int porGt = 512, nGt, gdSet;
+        final int[] gt;
+        long fimSet;
+        GravVmdkEsparso(java.io.File f, long tamanho) throws Exception {
+            this.f = f;
+            setores = Math.ceilDiv(tamanho, 512);
+            nGt = (int) Math.ceilDiv(setores, grao * porGt);
+            gdSet = (int) Math.ceilDiv(nGt * 4L, 512);
+            rgt = rgd + gdSet;
+            gdOff = rgt + nGt * 4L;
+            gtIni = gdOff + gdSet;
+            overhead = Math.ceilDiv(gtIni + nGt * 4L, grao) * grao;
+            if (overhead + setores >= 1L << 32) throw new Exception("vmdk esparso vai ate ~2 TB; use -cheio (monolithicFlat) ou outro formato");
+            gt = new int[nGt * porGt];
+            fimSet = overhead;
+            c = novoArquivo(f, false);
+        }
+        void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+            int g = (int) (off / (grao * 512));
+            if (gt[g] == 0) { gt[g] = (int) fimSet; fimSet += grao; }
+            escrever(c, (gt[g] & 0xFFFFFFFFL) * 512 + off % (grao * 512), b, pos, n);
+        }
+        void fechar() throws java.io.IOException {
+            try {
+                estenderArquivo(c, f, fimSet * 512);
+                byte[] h = new byte[512];
+                put32(h, 0, 0x564D444B);
+                put32(h, 4, 1);
+                put32(h, 8, 3);                                           // deteccao de fim de linha + tabelas redundantes
+                put64(h, 12, setores);
+                put64(h, 20, grao);
+                put64(h, 28, 1);
+                put64(h, 36, 20);
+                put32(h, 44, porGt);
+                put64(h, 48, rgd);
+                put64(h, 56, gdOff);
+                put64(h, 64, overhead);
+                h[73] = '\n'; h[74] = ' '; h[75] = '\r'; h[76] = '\n';
+                escrever(c, 0, h, 0, 512);
+                byte[] d = new byte[20 * 512];
+                byte[] txt = descritorVmdk(setores * 512, "monolithicSparse", "RW " + setores + " SPARSE \"" + f.getName() + "\"")
+                        .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+                System.arraycopy(txt, 0, d, 0, Math.min(txt.length, d.length));
+                escrever(c, 512, d, 0, d.length);
+                byte[] tabs = new byte[nGt * porGt * 4];
+                for (int i = 0; i < gt.length; i++) put32(tabs, i * 4, gt[i]);
+                for (long[] par : new long[][]{{rgd, rgt}, {gdOff, gtIni}}) {
+                    byte[] dir = new byte[gdSet * 512];
+                    for (int i = 0; i < nGt; i++) put32(dir, i * 4, (int) (par[1] + i * 4L));
+                    escrever(c, par[0] * 512, dir, 0, dir.length);
+                    escrever(c, par[1] * 512, tabs, 0, tabs.length);
+                }
+                c.force(true);
+            } finally { c.close(); }
+        }
+        void abortar() { fecharQuieto(c); }
+    }
+
+    // ------------------------------------------------------------------ copiar
+
+    /**
+     * Copia o disco logico de origem para um arquivo novo no formato fo. Dinamico: pula o que a origem nao tem alocado e
+     * os trechos de 64 KB so com zeros; cheio: grava tudo (zeros inclusive). Falhou: apaga o que gravou.
+     */
+    private void copiarImagem(java.io.File de, java.io.File para, String fo, boolean cheio) throws Exception {
+        Imagem in = abrirImagem(de);
+        Gravador out = null;
+        try {
+            long tam = in.tamanho;
+            if (!fo.equals("raw")) tam = Math.ceilDiv(tam, 512) * 512;
+            int setorDest = fo.equals("vhdx") ? in.setor : 512;
+            if (fo.equals("vhdx")) tam = Math.ceilDiv(tam, setorDest) * setorDest;
+            if (in.setor == 4096 && !fo.equals("vhdx") && !fo.equals("raw"))
+                System.out.println("AVISO: o disco usa setor de 4096; " + fo + " so tem setor de 512 (a GPT nao sera achada no destino)");
+            out = criarGravador(para, fo, tam, setorDest, cheio);
+            byte[] buf = new byte[(int) MiB];
+            int ultimo = -1;
+            for (long off = 0; off < tam; off += MiB) {
+                int n = (int) Math.min(MiB, tam - off);
+                boolean vazio = off >= in.tamanho || in.vazio(off, Math.min(n, in.tamanho - off));
+                if (vazio && !cheio) { ultimo = progresso(off + n, tam, ultimo); continue; }
+                if (vazio) java.util.Arrays.fill(buf, 0, n, (byte) 0);
+                else {
+                    int real = (int) Math.min(n, in.tamanho - off);
+                    in.ler(off, buf, 0, real);
+                    if (real < n) java.util.Arrays.fill(buf, real, n, (byte) 0);
+                }
+                for (int u = 0; u < n; u += UNID) {
+                    int k = Math.min(UNID, n - u);
+                    if (cheio || !zero(buf, u, k)) out.gravar(off + u, buf, u, k);
+                }
+                ultimo = progresso(off + n, tam, ultimo);
+            }
+            out.fechar();
+            out = null;
+            System.out.println();
+        } catch (Exception e) {
+            if (out != null) out.abortar();
+            System.out.println();
+            para.delete();
+            if (fo.equals("vmdk") && cheio) flat(para, fo).delete();
+            throw e;
+        } finally { in.fechar(); }
+    }
+
+    private int progresso(long feito, long total, int ultimo) {
+        int p = total == 0 ? 100 : (int) (feito * 100 / total);
+        if (p != ultimo) System.out.print("\r  " + p + "%");
+        return p;
+    }
+
+    // ===================================================================== CONVERT
+
+    /**
+     * convert origem destino [-cheio|-dinamico]: copia em Java (sem qemu-img) para o formato da extensao do destino.
+     * Padrao dinamico; -cheio = tudo alocado (vhdx/vhd fixo, vdi estatico, qcow2/raw pre-alocado, vmdk monolithicFlat).
+     * A origem nao e alterada; destino de outro nome nao pode existir. Destino = a propria origem (enxugar, ou mudar o
+     * modo): grava num temporario ao lado e so troca no fim (trocar). Falhou: o destino parcial e apagado.
+     */
+    private void converter(String[] args) throws Exception {
+        String uso = "convert origem destino [-cheio]   (extensoes: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk; padrao dinamico; destino = origem enxuga)";
+        boolean cheio = false;
+        var pos = new java.util.ArrayList<String>();
+        for (String a : args) {
+            String k = a.toLowerCase().replaceFirst("^--", "-");
+            if (k.equals("-cheio")) cheio = true;
+            else if (k.equals("-dinamico")) cheio = false;
+            else if (k.startsWith("-")) throw new Exception("opcao desconhecida: " + a + "\nuse: " + uso);
+            else pos.add(a);
+        }
+        if (pos.size() != 2) throw new Exception("use: " + uso);
+        var orig = new java.io.File(pos.get(0)).getCanonicalFile();
+        var dest = new java.io.File(pos.get(1)).getCanonicalFile();
+        String fi = formatoDisco(orig.getName()), fo = formatoDisco(dest.getName());
+        if (fi == null) throw new Exception("extensao de origem nao suportada: " + orig.getName() + "\nuse: " + uso);
+        if (fo == null) throw new Exception("extensao de destino nao suportada: " + dest.getName() + "\nuse: " + uso);
+        if (!orig.isFile()) throw new Exception("origem nao encontrada: " + orig);
+        boolean noLugar = dest.equals(orig);
+        if (!noLugar && dest.exists()) throw new Exception("o destino ja existe: " + dest + " (apague antes ou escolha outro nome)");
+        var saida = noLugar ? temporario(orig, ".convert_tmp") : dest;
+        if (cheio && flat(saida, fo).exists()) throw new Exception("o destino ja existe: " + flat(saida, fo) + " (o vmdk cheio grava dois arquivos)");
+        if (vdisk(orig.getName())) exigirDesanexado(orig.getPath());
+        System.out.println(orig.getName() + " -> " + saida.getName() + " (" + fo + " " + (cheio ? "cheio" : "dinamico") + ")");
+        copiarImagem(orig, saida, fo, cheio);
+        if (noLugar) trocar(saida, orig);
+        var f = flat(dest, fo);
+        long ocupa = dest.length() + (f.isFile() ? f.length() : 0);
+        System.out.println("convertido: " + dest + " (" + fo + ", " + (cheio ? "cheio" : "dinamico") + ", " + mb(ocupa) + " no disco"
+                + (f.isFile() ? "; dados em " + f.getName() : "") + ")");
+    }
+
+    /** arquivo de dados do vmdk monolithicFlat (b.vmdk -> b-flat.vmdk); para outros formatos um nome que nunca existe */
+    private java.io.File flat(java.io.File f, String fo) {
+        if (!fo.equals("vmdk")) return new java.io.File(f.getPath() + ".sem-flat");
+        return new java.io.File(f.getPath().replaceFirst("(?i)\\.vmdk$", "") + "-flat.vmdk");
+    }
+
+    /** a.vhdx -> a.<marca>.vhdx ao lado (mesma extensao, para o qemu-img e o y par reconhecerem); apaga resto antigo */
+    private java.io.File temporario(java.io.File f, String marca) throws Exception {
+        String n = f.getName();
+        int p = n.lastIndexOf('.');
+        var t = new java.io.File(f.getParentFile(), n.substring(0, p) + marca + n.substring(p));
+        for (var x : new java.io.File[]{t, flat(t, formatoDisco(n))})
+            if (x.exists() && !x.delete()) throw new Exception("nao consegui apagar o resto " + x);
+        return t;
+    }
+
+    /**
+     * Poe novo no lugar de alvo (mesmo nome final): o alvo vira .old ate o novo estar no lugar e so entao e apagado; se a
+     * troca falhar no meio, volta o .old. vmdk: o -flat vai junto e o descritor (texto) passa a apontar o nome novo dele.
+     */
+    private void trocar(java.io.File novo, java.io.File alvo) throws Exception {
+        String fo = formatoDisco(alvo.getName());
+        var novoFlat = flat(novo, fo);
+        var alvoFlat = flat(alvo, fo);
+        var velho = new java.io.File(alvo.getPath() + ".old");
+        var velhoFlat = new java.io.File(alvoFlat.getPath() + ".old");
+        for (var x : new java.io.File[]{velho, velhoFlat})
+            if (x.exists() && !x.delete()) throw new Exception("nao consegui apagar o resto " + x);
+        boolean tinhaFlat = alvoFlat.isFile();
+        if (!alvo.renameTo(velho)) throw new Exception("nao consegui renomear " + alvo + " (aberto em outro programa?); o novo ficou em " + novo);
+        if (tinhaFlat && !alvoFlat.renameTo(velhoFlat)) {
+            velho.renameTo(alvo);
+            throw new Exception("nao consegui renomear " + alvoFlat + "; o novo ficou em " + novo);
+        }
+        try {
+            if (!novo.renameTo(alvo)) throw new Exception("nao consegui renomear " + novo + " para " + alvo);
+            if (novoFlat.isFile()) {
+                if (!novoFlat.renameTo(alvoFlat)) throw new Exception("nao consegui renomear " + novoFlat + " para " + alvoFlat);
+                String d = new String(java.nio.file.Files.readAllBytes(alvo.toPath()), java.nio.charset.StandardCharsets.ISO_8859_1);
+                java.nio.file.Files.write(alvo.toPath(), d.replace("\"" + novoFlat.getName() + "\"", "\"" + alvoFlat.getName() + "\"")
+                        .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+            }
+        } catch (Exception e) {
+            if (alvo.exists() && !novo.exists()) alvo.renameTo(novo);
+            if (alvoFlat.exists() && !novoFlat.exists()) alvoFlat.renameTo(novoFlat);
+            velho.renameTo(alvo);
+            if (tinhaFlat) velhoFlat.renameTo(alvoFlat);
+            throw new Exception(e.getMessage() + " (o original foi mantido; o novo ficou em " + novo + ")");
+        }
+        velho.delete();
+        if (tinhaFlat) velhoFlat.delete();
+    }
+
+    /**
+     * O disco esta cheio (pre-alocado)? vhd: tipo 2 no rodape; vdi: tipo 2 no cabecalho (0x4C); vmdk: tem o -flat;
+     * raw/img: sem o atributo esparso; qcow2 (nao grava o modo): o arquivo ocupa pelo menos o tamanho virtual.
+     */
+    private boolean ehCheio(java.io.File f, String fo) throws Exception {
+        switch (fo) {
+            case "vpc": return vhdTipo(f) == 2;
+            case "vmdk": return flat(f, fo).isFile();
+            case "raw": return !ehEsparso(f);
+            case "vhdx": { var v = new Particao(); try { v.abrirVhdx(f.getPath(), false); return v.fixoVhdx; } finally { v.fechar(); } }
+        }
+        try (var r = new java.io.RandomAccessFile(f, "r")) {
+            byte[] h = new byte[0x50];
+            r.readFully(h);
+            if (fo.equals("vdi")) return le32(h, 0x4C) == 2;
+            return f.length() >= java.nio.ByteBuffer.wrap(h).getLong(24);    // qcow2: tamanho virtual em big-endian
+        }
+    }
+
+    // ============================================================ RESIZE IDA E VOLTA
+
+    /**
+     * resize de .qcow2/.vdi/.vmdk/.vhd dinamico (e de particao em .raw/.img): vai e volta por um VHDX ao lado do arquivo,
+     * tudo em Java (copiarImagem): copia -> resize ou particao (as mesmas travas do VHDX) -> copia de volta no
+     * mesmo formato e modo (cheio/dinamico, ou o -cheio/-dinamico pedido) -> troca o original (trocar). Falhou antes da
+     * troca: o original fica intacto e os temporarios sao apagados.
+     */
+    private void pelaVolta(String arq, int num, String tam, Boolean modo) throws Exception {
+        var orig = new java.io.File(arq);
+        String fo = formatoDisco(orig.getName());
+        boolean cheio = modo != null ? modo : ehCheio(orig, fo);
+        var tmp = temporario(new java.io.File(orig.getParentFile(), orig.getName().replace('.', '_') + ".vhdx"), ".resize_tmp");
+        var volta = temporario(orig, ".resize_tmp");
+        System.out.println(orig.getName() + ": " + fo + " " + (cheio ? "cheio" : "dinamico") + "; resize pelo VHDX temporario " + tmp.getName());
+        try {
+            copiarImagem(orig, tmp, "vhdx", false);
+            maximo(new String[]{tmp.getPath() + (num > 0 ? "#" + num : ""), tam});
+            copiarImagem(tmp, volta, fo, cheio);
+            trocar(volta, orig);
+        } finally {
+            tmp.delete();
+            if (volta.exists()) { volta.delete(); if (cheio) flat(volta, fo).delete(); }
+        }
+        System.out.println(orig.getName() + ": pronto (" + fo + " " + (cheio ? "cheio" : "dinamico") + ")");
+    }
+
+    /** formato do qemu-img pela extensao; null se nao suportada */
+    private String formatoDisco(String nomeArq) {
+        String n = nomeArq.toLowerCase();
+        int p = n.lastIndexOf('.');
+        return switch (p < 0 ? "" : n.substring(p + 1)) {
+            case "raw", "img" -> "raw";
+            case "qcow2" -> "qcow2";
+            case "vhdx" -> "vhdx";
+            case "vhd" -> "vpc";
+            case "vdi" -> "vdi";
+            case "vmdk" -> "vmdk";
+            default -> null;
+        };
     }
 
     /** qemu-img do %QEMU% (ferramenta do QEMU, nao do Windows), saida no console; erro se o codigo nao for 0 */
@@ -53744,6 +55315,864 @@ exit 0
         }
     }
     """;
+    }
+    // ================================================================= EMPACOTAR
+    // y par empacotar win11_98G.vhdx novo.vmdk 110000 [-cheio]   (ou alpine.vhd: mesma logica, pasta \vhds)
+    // Classe isolada de proposito: nao chama nada da Particao (tudo duplicado aqui dentro), para nenhuma mudanca em
+    // outro comando poder quebrar este. Sem diskpart, sem qemu-img, sem PowerShell.
+    // Gera o disco destino de uma vez, em ordem, sem arquivo temporario:
+    //   GPT (MBR protetor + 128 entradas, primaria e backup), uma particao "Basic data" de 1 MB ate o ultimo MB do disco,
+    //   NTFS 3.1 nela (o mesmo layout do format_ntfs: boot, $MFT, $LogFile limpo, $Bitmap, $Secure, $UpCase, $Extend...),
+    //   a pasta \vhdxs (origem .vhdx) ou \vhds (origem .vhd) e o arquivo dentro dela, contiguo (um run so).
+    // Destino .vmdk (dinamico: monolithicSparse; -cheio: monolithicFlat) ou .vhdx (dinamico ou -cheio = fixo).
+
+    private static final class Empacotar {
+        static final long MiB = 1L << 20;
+        static final int CL = 4096, SETOR = 512, REC = 1024, NREC = 64 * CL / REC, UNID = 64 * 1024;
+        static final String T_BASICO = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+        static final String R_BAT = "2DC27766-F623-4200-9D64-115E9BFD4A08", R_META = "8B7CA206-4790-4B9A-B8FE-575F050F886E";
+        static final String M_PARAMS = "CAA16737-FA36-4D43-B3B6-33F0AA44E76B", M_TAMANHO = "2FA54224-CD1B-4876-B211-5DBED83BF4B8";
+        static final String M_ID = "BECA12AB-B2E6-4523-93EF-C309E000C746", M_SETOR_LOG = "8141BF1D-A96F-4709-BA47-F233A8FAAB5F";
+        static final String M_SETOR_FIS = "CDA348C7-445D-4471-9CC9-E9885251C556";
+        static final long REG_PASTA = 27, REG_ARQ = 28;
+
+        static void main(String[] args) throws Exception {
+            String uso = "empacotar origem.vhdx|origem.vhd destino.vmdk|destino.vhdx tamanhoMB [-cheio]";
+            boolean cheio = false;
+            var pos = new java.util.ArrayList<String>();
+            for (String a : args) {
+                String k = a.toLowerCase().replaceFirst("^--", "-");
+                if (k.equals("-cheio")) cheio = true;
+                else if (k.startsWith("-")) throw new Exception("opcao desconhecida: " + a + "\nuse: " + uso);
+                else pos.add(a);
+            }
+            if (pos.size() != 3) throw new Exception("use: " + uso);
+            var orig = new java.io.File(pos.get(0)).getAbsoluteFile();
+            var dest = new java.io.File(pos.get(1)).getAbsoluteFile();
+            String tam = pos.get(2).toLowerCase();
+            String on = orig.getName().toLowerCase();
+            if (!on.endsWith(".vhdx") && !on.endsWith(".vhd")) throw new Exception("a origem tem que ser .vhdx ou .vhd: " + orig.getName());
+            String pasta = on.endsWith(".vhdx") ? "vhdxs" : "vhds";        // as pastas que o ybootloader varre
+            if (!orig.isFile()) throw new Exception("origem nao encontrada: " + orig);
+            String de = dest.getName().toLowerCase();
+            boolean vmdk = de.endsWith(".vmdk");
+            if (!vmdk && !de.endsWith(".vhdx")) throw new Exception("o destino tem que ser .vmdk ou .vhdx: " + dest.getName());
+            if (!tam.matches("\\d{1,9}(mb|m)?")) throw new Exception("tamanho invalido: " + pos.get(2) + " (em MB, ex: 110000)");
+            long mb = Long.parseLong(tam.replaceAll("[^0-9]", ""));
+            if (dest.exists()) throw new Exception("o destino ja existe: " + dest);
+            var flat = new java.io.File(dest.getPath().replaceFirst("(?i)\\.vmdk$", "") + "-flat.vmdk");
+            if (vmdk && cheio && flat.exists()) throw new Exception("o destino ja existe: " + flat);
+            if (orig.getCanonicalFile().equals(dest.getCanonicalFile())) throw new Exception("origem e destino sao o mesmo arquivo");
+            try (var r = new java.io.RandomAccessFile(orig, "r")) {             // vhdx: "vhdxfile" no inicio; vhd: "conectix" no rodape
+                byte[] id = new byte[8];
+                if (r.length() >= 1024) { r.seek(pasta.equals("vhdxs") ? 0 : r.length() - 512); r.readFully(id); }
+                String sig = new String(id, java.nio.charset.StandardCharsets.ISO_8859_1);
+                if (!sig.equals(pasta.equals("vhdxs") ? "vhdxfile" : "conectix"))
+                    throw new Exception(orig.getName() + " nao e um " + (pasta.equals("vhdxs") ? "VHDX" : "VHD") + " valido.");
+            }
+            if (orig.canWrite())
+                try { new java.io.RandomAccessFile(orig, "rw").close(); }
+                catch (java.io.IOException e) { throw new Exception("o " + orig + " esta anexado ou aberto por outro programa; desanexe antes"); }
+
+            long disco = mb * MiB, arqTam = orig.length();
+            var ntfs = new Ntfs(disco, pasta, orig.getName(), arqTam);        // valida espaco e monta as estruturas
+            System.out.println("empacotando " + orig.getName() + " (" + Math.ceilDiv(arqTam, MiB) + " MB) em " + dest.getName() + " ("
+                    + mb + " MB, " + (vmdk ? (cheio ? "vmdk monolithicFlat" : "vmdk monolithicSparse") : (cheio ? "vhdx fixo" : "vhdx dinamico"))
+                    + "): GPT + NTFS + \\" + pasta + "\\" + orig.getName());
+            Gravador g = vmdk ? (cheio ? new GravVmdkFlat(dest, flat, disco) : new GravVmdkEsparso(dest, disco)) : new GravVhdx(dest, disco, cheio);
+            boolean ok = false;
+            try {
+                var s = new Saida(g, cheio, disco);
+                for (Object[] p : ntfs.pedacos()) {
+                    long off = (Long) p[0];
+                    if (p[1] instanceof byte[] b) s.por(off, b, 0, b.length);
+                    else {                                                // o arquivo de origem, em pedacos de 1 MB
+                        try (var in = new java.io.RandomAccessFile(orig, "r")) {
+                            byte[] buf = new byte[(int) MiB];
+                            int ult = -1;
+                            for (long o = 0; o < arqTam; o += buf.length) {
+                                int n = (int) Math.min(buf.length, arqTam - o);
+                                in.readFully(buf, 0, n);
+                                s.por(off + o, buf, 0, n);
+                                int pct = (int) ((o + n) * 100 / arqTam);
+                                if (pct != ult) { System.out.print("\r  " + pct + "%"); ult = pct; }
+                            }
+                            System.out.println();
+                            if (in.length() != arqTam) throw new Exception("a origem mudou de tamanho durante a copia");
+                        }
+                    }
+                }
+                s.fim();
+                g.fechar();
+                ok = true;
+            } finally {
+                if (!ok) { g.abortar(); dest.delete(); if (vmdk && cheio) flat.delete(); }
+            }
+            long ocupa = dest.length() + (vmdk && cheio ? flat.length() : 0);
+            System.out.println("pronto: " + dest + " (" + Math.ceilDiv(ocupa, MiB) + " MB no disco" + (vmdk && cheio ? "; dados em " + flat.getName() : "") + ")");
+        }
+
+        // ------------------------------------------------------------ bytes
+
+        static int le16(byte[] b, int o) { return (b[o] & 0xFF) | (b[o + 1] & 0xFF) << 8; }
+        static int le32(byte[] b, int o) { return le16(b, o) | le16(b, o + 2) << 16; }
+        static long le64(byte[] b, int o) { return (le32(b, o) & 0xFFFFFFFFL) | (long) le32(b, o + 4) << 32; }
+        static void put16(byte[] b, int o, int v) { b[o] = (byte) v; b[o + 1] = (byte) (v >>> 8); }
+        static void put32(byte[] b, int o, int v) { put16(b, o, v); put16(b, o + 2, v >>> 16); }
+        static void put64(byte[] b, int o, long v) { put32(b, o, (int) v); put32(b, o + 4, (int) (v >>> 32)); }
+        static void putAscii(byte[] b, int o, String s) {
+            byte[] x = s.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            System.arraycopy(x, 0, b, o, x.length);
+        }
+        static void putUtf16(byte[] b, int o, String s) {
+            byte[] x = s.getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+            System.arraycopy(x, 0, b, o, x.length);
+        }
+        /** GUID no formato misto do Windows (3 primeiros campos little-endian). */
+        static void putGuid(byte[] b, int o, String g) {
+            String h = g.replace("-", "");
+            long a = Long.parseLong(h.substring(0, 8), 16);
+            int b1 = Integer.parseInt(h.substring(8, 12), 16), c = Integer.parseInt(h.substring(12, 16), 16);
+            put32(b, o, (int) a); put16(b, o + 4, b1); put16(b, o + 6, c);
+            for (int i = 0; i < 8; i++) b[o + 8 + i] = (byte) Integer.parseInt(h.substring(16 + 2 * i, 18 + 2 * i), 16);
+        }
+        static String guidAleatorio() { return java.util.UUID.randomUUID().toString().toUpperCase(); }
+        static int crc32(byte[] b, int o, int n) { var c = new java.util.zip.CRC32(); c.update(b, o, n); return (int) c.getValue(); }
+        static int crc32c(byte[] b) { var c = new java.util.zip.CRC32C(); c.update(b); return (int) c.getValue(); }
+        static byte[] hex(String s) {
+            byte[] b = new byte[s.length() / 2];
+            for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
+            return b;
+        }
+        static boolean zero(byte[] b, int o, int n) { for (int i = o; i < o + n; i++) if (b[i] != 0) return false; return true; }
+
+        // ------------------------------------------------------------ disco: GPT + NTFS
+
+        /**
+         * Monta, em memoria, tudo que nao e o arquivo: GPT, boot, MFT etc. pedacos() devolve {offset no disco, byte[]} e um
+         * {offset, null} para o arquivo, em ordem de offset. Layout NTFS como o format_ntfs (cluster 4 KB, registro 1 KB):
+         * sistema no inicio, $LogFile + $Bitmap + $MFT perto de 1/3 do volume (no maximo em 3 GB) e o arquivo logo depois
+         * do $MFT; se nao couber ali, o $MFT desce para logo depois do sistema.
+         */
+        static final class Ntfs {
+            final long disco, partOff = MiB, partTam, arqTam, arqLcn, arqCl;
+            final java.util.TreeMap<Long, byte[]> pedaco = new java.util.TreeMap<>();
+            final String nomeArq, pasta;
+
+            Ntfs(long disco, String pasta, String nomeArq, long arqTam) throws Exception {
+                this.disco = disco;
+                this.pasta = pasta;
+                this.nomeArq = nomeArq;
+                this.arqTam = arqTam;
+                if (disco < 64 * MiB) throw new Exception("disco pequeno demais");
+                partTam = (disco / MiB - 1) * MiB - partOff;               // de 1 MB ate o ultimo MB (onde fica a GPT backup)
+                long setores = partTam / SETOR - 1, total = setores * SETOR / CL;
+                long t = (System.currentTimeMillis() + 11644473600000L) * 10000;
+                int mirrCl = Math.ceilDiv(4 * REC, CL);
+                long mirr = 2, up = mirr + mirrCl, attrDef = up + 32, raizIdx = attrDef + 1, mftBmp = raizIdx + 1, sds = mftBmp + 1, sdhIdx = sds + 65;
+                long inicioFim = sdhIdx + 1;
+                long logCl = Math.max(512, Math.min(16384, total / 256)), bmpReal = Math.ceilDiv(total, 64) * 8, bmpCl = Math.ceilDiv(bmpReal, CL);
+                arqCl = Math.ceilDiv(arqTam, CL);
+                long mft = Math.max(inicioFim + logCl + bmpCl, Math.min(786432, total / 3));
+                if (mft + 64 + arqCl > total) mft = inicioFim + logCl + bmpCl;
+                if (mft + 64 + arqCl > total)
+                    throw new Exception("o arquivo (" + Math.ceilDiv(arqTam, MiB) + " MB) nao cabe no NTFS de " + (total * CL >> 20)
+                            + " MB; minimo para o disco: ~" + ((mft + 64 + arqCl) * CL / MiB + 3) + " MB");
+                long bmp = mft - bmpCl, log = bmp - logCl;
+                arqLcn = mft + 64;
+                byte[] upc = tabelaUpcase(NTFS_UPCASE);
+                var rnd = new java.security.SecureRandom();
+
+                // boot (setor 0 do $Boot) e copia no ultimo setor da particao
+                byte[] boot = new byte[8192];
+                boot[0] = (byte) 0xEB; boot[1] = 0x52; boot[2] = (byte) 0x90;
+                putAscii(boot, 3, "NTFS    ");
+                put16(boot, 0x0B, SETOR);
+                boot[0x0D] = (byte) (CL / SETOR);
+                boot[0x15] = (byte) 0xF8;
+                put16(boot, 0x18, 63); put16(boot, 0x1A, 255);
+                put32(boot, 0x1C, (int) (partOff / SETOR));
+                put32(boot, 0x24, 0x00800080);
+                put64(boot, 0x28, setores);
+                put64(boot, 0x30, mft);
+                put64(boot, 0x38, mirr);
+                boot[0x40] = (byte) -Integer.numberOfTrailingZeros(REC);
+                boot[0x44] = 1;
+                put64(boot, 0x48, rnd.nextLong());
+                boot[0x1FE] = 0x55; boot[0x1FF] = (byte) 0xAA;
+
+                // $Secure: descritores ($SDS, com espelho em 256 KB) e os indices $SII (id) e $SDH (hash, id)
+                byte[] sd = hex(NTFS_SDS);
+                var sii = new java.util.ArrayList<byte[]>();
+                var sdh = new java.util.TreeMap<Long, byte[]>();
+                for (int o = 0; o < sd.length; o = (o + le32(sd, o + 16) + 15) / 16 * 16) {
+                    byte[] cab = java.util.Arrays.copyOfRange(sd, o, o + 20), k1 = new byte[4], k2 = new byte[8];
+                    put32(k1, 0, le32(sd, o + 4));
+                    put32(k2, 0, le32(sd, o)); put32(k2, 4, le32(sd, o + 4));
+                    sii.add(entradaVista(k1, cab, 0x28, 0));
+                    byte[] e = entradaVista(k2, cab, 0x30, 0);
+                    put32(e, 0x2C, 0x00490049);
+                    sdh.put((le32(sd, o) & 0xFFFFFFFFL) << 32 | (le32(sd, o + 4) & 0xFFFFFFFFL), e);
+                }
+                sii.add(entradaVista(new byte[0], new byte[0], 16, 2));
+                var sdhL = new java.util.ArrayList<>(sdh.values());
+                sdhL.add(entradaVista(new byte[0], new byte[0], 16, 2));
+                byte[] sdsDados = new byte[65 * CL];
+                System.arraycopy(sd, 0, sdsDados, 0, sd.length);
+                System.arraycopy(sd, 0, sdsDados, 0x40000, sd.length);
+
+                // registros da MFT (0-11 sistema, 12-15 reservados, 24-26 do $Extend, 27 a pasta, 28 o arquivo)
+                long tamUp = 131072;
+                byte[][] regs = new byte[NREC][];
+                String[] nomes = {"$MFT", "$MFTMirr", "$LogFile", "$Volume", "$AttrDef", ".", "$Bitmap", "$Boot", "$BadClus", "$Secure", "$UpCase", "$Extend"};
+                long[][] tm = {{64 * CL, 64 * CL}, {mirrCl * CL, 4 * REC}, {logCl * CL, logCl * CL}, {0, 0}, {CL, 2560}, {0, 0}, {bmpCl * CL, bmpReal},
+                        {8192, 8192}, {0, 0}, {0, 0}, {tamUp, tamUp}, {0, 0}};
+                int[] fnFlags = {6, 6, 6, 6, 6, 0x10000006, 6, 6, 6, 0x20000006, 6, 0x10000006};
+                byte[][] fn = new byte[12][];
+                for (int i = 0; i < 12; i++) fn[i] = fnAttr(ref(5, 5), t, tm[i][0], tm[i][1], fnFlags[i], nomes[i], 3);
+                byte[] fim3 = entrada(0, new byte[0], 3, 0), fim = entrada(0, new byte[0], 2, 0);
+                regs[0] = reg(0, 1, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[0], true),
+                        naoRes(0x80, "", new long[][]{{mft, 64}}, 64L * CL, 64L * CL), naoRes(0xB0, "", new long[][]{{mftBmp, 1}}, NREC / 8, NREC / 8));
+                regs[1] = reg(1, 1, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[1], true),
+                        naoRes(0x80, "", new long[][]{{mirr, mirrCl}}, 4 * REC, 4 * REC));
+                regs[2] = reg(2, 2, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[2], true),
+                        naoRes(0x80, "", new long[][]{{log, logCl}}, logCl * CL, logCl * CL));
+                byte[] info = new byte[12];
+                info[8] = 3; info[9] = 1;
+                regs[3] = reg(3, 3, 1, 1, res(0x10, "", si(t, 6, 0x101), false), res(0x30, "", fn[3], true),
+                        res(0x60, "", new byte[0], false), res(0x70, "", info, false), res(0x80, "", new byte[0], false));
+                regs[4] = reg(4, 4, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[4], true),
+                        naoRes(0x80, "", new long[][]{{attrDef, 1}}, 2560, 2560));
+                byte[] um = new byte[8];
+                um[0] = 1;
+                regs[5] = reg(5, 5, 1, 3, res(0x10, "", si(t, 6, -1), false), res(0x30, "", fn[5], true),
+                        res(0x50, "", hex(NTFS_SD_RAIZ), false), res(0x90, "$I30", raizIndice(0x30, 1, 1, fim3), false),
+                        naoRes(0xA0, "$I30", new long[][]{{raizIdx, 1}}, CL, CL), res(0xB0, "$I30", um, false));
+                regs[6] = reg(6, 6, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[6], true),
+                        naoRes(0x80, "", new long[][]{{bmp, bmpCl}}, bmpReal, bmpReal));
+                regs[7] = reg(7, 7, 1, 1, res(0x10, "", si(t, 6, -1), false), res(0x30, "", fn[7], true),
+                        res(0x50, "", hex(NTFS_SD_BOOT), false), naoRes(0x80, "", new long[][]{{0, 2}}, 8192, 8192));
+                regs[8] = reg(8, 8, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[8], true),
+                        res(0x80, "", new byte[0], false), naoRes(0x80, "$Bad", new long[][]{{-1, total}}, total * CL, 0));
+                regs[9] = reg(9, 9, 1, 9, res(0x10, "", si(t, 0x20000006, 0x101), false), res(0x30, "", fn[9], true),
+                        naoRes(0x80, "$SDS", new long[][]{{sds, 65}}, 0x40000 + sd.length, 0x40000 + sd.length),
+                        res(0x90, "$SDH", raizIndice(0, 0x12, 1, entradaVista(new byte[0], new byte[0], 24, 3)), false),
+                        res(0x90, "$SII", raizIndice(0, 0x10, 0, sii.toArray(new byte[0][])), false),
+                        naoRes(0xA0, "$SDH", new long[][]{{sdhIdx, 1}}, CL, CL), res(0xB0, "$SDH", um, false));
+                regs[10] = reg(10, 10, 1, 1, res(0x10, "", si(t, 6, 0x100), false), res(0x30, "", fn[10], true),
+                        naoRes(0x80, "", new long[][]{{up, 32}}, tamUp, tamUp), res(0x80, "$Info", hex(NTFS_UPCASE_INFO), false));
+                String[] ext = {"$ObjId", "$Quota", "$Reparse"};
+                int[] extReg = {25, 24, 26};
+                byte[][] extFn = new byte[3][], extE = new byte[4][];
+                for (int i = 0; i < 3; i++) {
+                    extFn[i] = fnAttr(ref(11, 11), t, 0, 0, 0x20000006, ext[i], 0);
+                    extE[i] = entrada(ref(extReg[i], 1), extFn[i], 0, 0);
+                }
+                extE[3] = fim;
+                regs[11] = reg(11, 11, 1, 3, res(0x10, "", si(t, 6, 0x101), false), res(0x30, "", fn[11], true),
+                        res(0x90, "$I30", raizIndice(0x30, 1, 0, extE), false));
+                for (int i = 12; i < 16; i++)
+                    regs[i] = reg(i, i, 0, 1, res(0x10, "", si(t, 6, -1), false), res(0x50, "", hex(NTFS_SD_RESERV), false),
+                            res(0x80, "", new byte[0], false));
+                byte[] q = hex(NTFS_QUOTA_Q), vaziaO = raizIndice(0, 0x13, 0, entradaVista(new byte[0], new byte[0], 16, 2));
+                for (int j = 0; j + 8 <= q.length; j++) if (le64(q, j) == 0x01DD5788903292C3L) put64(q, j, t);
+                regs[24] = reg(24, 1, 1, 0xD, res(0x10, "", si(t, 0x20000006, 0x101), false), res(0x30, "", extFn[1], true),
+                        res(0x90, "$O", hex(NTFS_QUOTA_O), false), res(0x90, "$Q", q, false));
+                regs[25] = reg(25, 1, 1, 0xD, res(0x10, "", si(t, 0x20000006, 0x101), false), res(0x30, "", extFn[0], true),
+                        res(0x90, "$O", vaziaO, false));
+                regs[26] = reg(26, 1, 1, 0xD, res(0x10, "", si(t, 0x20000006, 0x101), false), res(0x30, "", extFn[2], true),
+                        res(0x90, "$R", vaziaO, false));
+
+                // a pasta \vhdxs (indice pequeno, residente, com o arquivo) e o arquivo (um run so, contiguo)
+                byte[] fnArq = fnAttr(ref(REG_PASTA, 1), t, arqCl * CL, arqTam, 0x20, nomeArq, 1);
+                byte[] fnPasta = fnAttr(ref(5, 5), t, 0, 0, 0x10000000, pasta, 3);
+                regs[(int) REG_PASTA] = reg(REG_PASTA, 1, 1, 3, res(0x10, "", si(t, 0, -1), false), res(0x30, "", fnPasta, true),
+                        res(0x50, "", hex(NTFS_SD_RAIZ), false),
+                        res(0x90, "$I30", raizIndice(0x30, 1, 0, entrada(ref(REG_ARQ, 1), fnArq, 0, 0), fim), false));
+                regs[(int) REG_ARQ] = reg(REG_ARQ, 1, 1, 1, res(0x10, "", si(t, 0x20, -1), false), res(0x30, "", fnArq, true),
+                        res(0x50, "", hex(NTFS_SD_RAIZ), false),
+                        arqCl == 0 ? res(0x80, "", new byte[0], false) : naoRes(0x80, "", new long[][]{{arqLcn, arqCl}}, arqTam, arqTam));
+                for (byte[] r : regs) if (r != null && le32(r, 0x18) > REC) throw new Exception("registro da MFT grande demais (nome do arquivo longo?)");
+
+                // raiz: as 12 entradas do sistema + a pasta, num bloco INDX na ordem do $UpCase
+                var raiz = new java.util.TreeMap<String, byte[]>((a, b) -> {
+                    for (int i = 0; i < Math.min(a.length(), b.length()); i++) {
+                        int x = le16(upc, 2 * a.charAt(i)), y = le16(upc, 2 * b.charAt(i));
+                        if (x != y) return x - y;
+                    }
+                    return a.length() - b.length();
+                });
+                for (int i = 0; i < 12; i++) raiz.put(nomes[i], entrada(ref(i, i < 2 ? 1 : i), fn[i], 0, 0));
+                raiz.put(pasta, entrada(ref(REG_PASTA, 1), fnPasta, 0, 0));
+                var raizL = new java.util.ArrayList<>(raiz.values());
+                raizL.add(fim);
+
+                byte[] mftDados = new byte[64 * CL];
+                for (int i = 0; i < NREC; i++) if (regs[i] != null) System.arraycopy(regs[i], 0, mftDados, i * REC, REC);
+                byte[] bm = new byte[NREC / 8];
+                for (int i = 0; i < NREC; i++) if (regs[i] != null) bm[i / 8] |= (byte) (1 << (i % 8));
+                byte[] mb1 = new byte[CL];
+                System.arraycopy(bm, 0, mb1, 0, bm.length);
+                byte[] bits = new byte[(int) (bmpCl * CL)];
+                for (long[] f : new long[][]{{0, inicioFim}, {log, mft + 64}, {arqLcn, arqLcn + arqCl}, {total, bmpReal * 8}})
+                    for (long c = f[0]; c < f[1]; c++) bits[(int) (c >>> 3)] |= (byte) (1 << (c & 7));
+                byte[] mirrDados = new byte[mirrCl * CL];
+                System.arraycopy(mftDados, 0, mirrDados, 0, 4 * REC);
+                byte[] logDados = new byte[(int) (logCl * CL)];
+                java.util.Arrays.fill(logDados, (byte) 0xFF);
+                byte[] rst = restart(logCl * CL, rnd.nextInt());
+                System.arraycopy(rst, 0, logDados, 0, CL);
+                System.arraycopy(rst, 0, logDados, CL, CL);
+
+                long p = partOff;
+                pedaco.put(p, boot);
+                pedaco.put(p + mirr * CL, mirrDados);
+                pedaco.put(p + up * CL, upc);
+                pedaco.put(p + attrDef * CL, attrDef());
+                pedaco.put(p + raizIdx * CL, indx(raizL.toArray(new byte[0][])));
+                pedaco.put(p + mftBmp * CL, mb1);
+                pedaco.put(p + sds * CL, sdsDados);
+                pedaco.put(p + sdhIdx * CL, indx(sdhL.toArray(new byte[0][])));
+                pedaco.put(p + log * CL, logDados);
+                pedaco.put(p + bmp * CL, bits);
+                pedaco.put(p + mft * CL, mftDados);
+                pedaco.put(p + partTam - SETOR, java.util.Arrays.copyOf(boot, SETOR));
+                gpt();
+            }
+
+            /** MBR protetor + GPT (primaria no inicio, backup no ultimo MB) com a particao 1 "Basic data". */
+            void gpt() {
+                long ultimo = disco / SETOR - 1, entSet = 128 * 128 / SETOR;
+                byte[] mbr = new byte[SETOR];
+                int o = 446;
+                mbr[o + 2] = 2;
+                mbr[o + 4] = (byte) 0xEE;
+                mbr[o + 5] = (byte) 0xFF; mbr[o + 6] = (byte) 0xFF; mbr[o + 7] = (byte) 0xFF;
+                put32(mbr, o + 8, 1);
+                put32(mbr, o + 12, (int) Math.min(ultimo, 0xFFFFFFFFL));
+                mbr[510] = 0x55; mbr[511] = (byte) 0xAA;
+                byte[] ent = new byte[128 * 128];
+                putGuid(ent, 0, T_BASICO);
+                putGuid(ent, 16, guidAleatorio());
+                put64(ent, 32, partOff / SETOR);
+                put64(ent, 40, (partOff + partTam) / SETOR - 1);
+                putUtf16(ent, 56, "Basic data partition");
+                int crcEnt = crc32(ent, 0, ent.length);
+                String guidDisco = guidAleatorio();
+                byte[] pri = cabGpt(1, ultimo, 2 + entSet, ultimo - entSet - 1, 2, crcEnt, guidDisco);
+                byte[] bak = cabGpt(ultimo, 1, 2 + entSet, ultimo - entSet - 1, ultimo - entSet, crcEnt, guidDisco);
+                byte[] ini = new byte[(int) ((2 + entSet) * SETOR)];
+                System.arraycopy(mbr, 0, ini, 0, SETOR);
+                System.arraycopy(pri, 0, ini, SETOR, SETOR);
+                System.arraycopy(ent, 0, ini, 2 * SETOR, ent.length);
+                pedaco.put(0L, ini);
+                byte[] fimDisco = new byte[(int) ((entSet + 1) * SETOR)];
+                System.arraycopy(ent, 0, fimDisco, 0, ent.length);
+                System.arraycopy(bak, 0, fimDisco, ent.length, SETOR);
+                pedaco.put((ultimo - entSet) * SETOR, fimDisco);
+            }
+
+            byte[] cabGpt(long eu, long outro, long primeiro, long ultimoUtil, long entLba, int crcEnt, String guidDisco) {
+                byte[] h = new byte[SETOR];
+                putAscii(h, 0, "EFI PART");
+                put32(h, 8, 0x00010000);
+                put32(h, 12, 92);
+                put64(h, 24, eu);
+                put64(h, 32, outro);
+                put64(h, 40, primeiro);
+                put64(h, 48, ultimoUtil);
+                putGuid(h, 56, guidDisco);
+                put64(h, 72, entLba);
+                put32(h, 80, 128);
+                put32(h, 84, 128);
+                put32(h, 88, crcEnt);
+                put32(h, 16, crc32(h, 0, 92));
+                return h;
+            }
+
+            /** {offset, byte[]} em ordem, com {offset do arquivo, null} no lugar dele. */
+            java.util.List<Object[]> pedacos() {
+                var l = new java.util.ArrayList<Object[]>();
+                for (var e : pedaco.entrySet()) l.add(new Object[]{e.getKey(), e.getValue()});
+                if (arqTam > 0) l.add(new Object[]{partOff + arqLcn * CL, null});
+                l.sort((a, b) -> Long.compare((Long) a[0], (Long) b[0]));
+                return l;
+            }
+        }
+
+        // ------------------------------------------------------------ estruturas NTFS (copias do format_ntfs)
+
+        static byte[] restart(long tamLog, int abertura) {
+            byte[] p = new byte[4096];
+            putAscii(p, 0, "RSTR");
+            put16(p, 4, 0x1E); put16(p, 6, 9);
+            put32(p, 0x10, 4096); put32(p, 0x14, 4096);
+            put16(p, 0x18, 0x30); put16(p, 0x1A, 1); put16(p, 0x1C, 1);
+            put16(p, 0x38, 1); put16(p, 0x3A, 0xFFFF); put16(p, 0x3C, 0); put16(p, 0x3E, 2);
+            put32(p, 0x40, 67 - (64 - Long.numberOfLeadingZeros(tamLog)));
+            put16(p, 0x44, 0xE0); put16(p, 0x46, 0x40);
+            put64(p, 0x48, tamLog);
+            put16(p, 0x54, 0x30); put16(p, 0x56, 0x40);
+            put32(p, 0x58, abertura);
+            put16(p, 0x80, 0xFFFF); put16(p, 0x82, 0xFFFF);
+            put32(p, 0x8C, 8);
+            putUtf16(p, 0x90, "NTFS");
+            fixup(p, 0x1E);
+            return p;
+        }
+
+        static byte[] attrDef() {
+            String[] n = {"$STANDARD_INFORMATION", "$ATTRIBUTE_LIST", "$FILE_NAME", "$OBJECT_ID", "$SECURITY_DESCRIPTOR", "$VOLUME_NAME",
+                    "$VOLUME_INFORMATION", "$DATA", "$INDEX_ROOT", "$INDEX_ALLOCATION", "$BITMAP", "$REPARSE_POINT", "$EA_INFORMATION", "$EA",
+                    "$LOGGED_UTILITY_STREAM"};
+            long[][] v = {{0x10, 0, 0x40, 48, 72}, {0x20, 0, 0x80, 0, -1}, {0x30, 0, 0x42, 68, 578}, {0x40, 0, 0x40, 0, 256}, {0x50, 0, 0x80, 0, -1},
+                    {0x60, 0, 0x40, 2, 256}, {0x70, 0, 0x40, 12, 12}, {0x80, 0, 0, 0, -1}, {0x90, 0, 0x40, 0, -1}, {0xA0, 0, 0x80, 0, -1},
+                    {0xB0, 0, 0x80, 0, -1}, {0xC0, 0, 0x80, 0, 16384}, {0xD0, 0, 0x40, 8, 8}, {0xE0, 0, 0, 0, 65536}, {0x100, 0, 0x80, 0, 65536}};
+            byte[] b = new byte[4096];
+            for (int i = 0; i < n.length; i++) {
+                putUtf16(b, 160 * i, n[i]);
+                put32(b, 160 * i + 128, (int) v[i][0]);
+                put32(b, 160 * i + 136, (int) v[i][1]);
+                put32(b, 160 * i + 140, (int) v[i][2]);
+                put64(b, 160 * i + 144, v[i][3]);
+                put64(b, 160 * i + 152, v[i][4]);
+            }
+            return b;
+        }
+
+        static long ref(long reg, int seq) { return reg | (long) seq << 48; }
+
+        static byte[] si(long t, int attrs, int secId) {
+            byte[] v = new byte[secId < 0 ? 48 : 72];
+            for (int i = 0; i < 4; i++) put64(v, 8 * i, t);
+            put32(v, 32, attrs);
+            if (secId >= 0) put32(v, 52, secId);
+            return v;
+        }
+
+        static byte[] fnAttr(long pai, long t, long aloc, long real, int flags, String nome, int ns) {
+            byte[] v = new byte[66 + 2 * nome.length()];
+            put64(v, 0, pai);
+            for (int i = 0; i < 4; i++) put64(v, 8 + 8 * i, t);
+            put64(v, 40, aloc); put64(v, 48, real); put32(v, 56, flags);
+            v[64] = (byte) nome.length(); v[65] = (byte) ns;
+            putUtf16(v, 66, nome);
+            return v;
+        }
+
+        static byte[] res(int tipo, String nome, byte[] valor, boolean indexado) {
+            int nl = nome.length(), vo = (0x18 + 2 * nl + 7) / 8 * 8, tam = (vo + valor.length + 7) / 8 * 8;
+            byte[] a = new byte[tam];
+            put32(a, 0, tipo); put32(a, 4, tam); a[9] = (byte) nl; put16(a, 10, 0x18);
+            put32(a, 16, valor.length); put16(a, 20, vo); a[22] = (byte) (indexado ? 1 : 0);
+            putUtf16(a, 0x18, nome);
+            System.arraycopy(valor, 0, a, vo, valor.length);
+            return a;
+        }
+
+        static byte[] naoRes(int tipo, String nome, long[][] runs, long real, long init) {
+            var r = new java.io.ByteArrayOutputStream();
+            long ant = 0, vcns = 0;
+            for (long[] x : runs) {
+                byte[] qt = num(x[1]), d = x[0] < 0 ? new byte[0] : num(x[0] - ant);
+                r.write(qt.length | d.length << 4);
+                r.writeBytes(qt);
+                r.writeBytes(d);
+                if (x[0] >= 0) ant = x[0];
+                vcns += x[1];
+            }
+            r.write(0);
+            byte[] rb = r.toByteArray();
+            int nl = nome.length(), ro = (0x40 + 2 * nl + 7) / 8 * 8, tam = (ro + rb.length + 7) / 8 * 8;
+            byte[] a = new byte[tam];
+            put32(a, 0, tipo); put32(a, 4, tam); a[8] = 1; a[9] = (byte) nl; put16(a, 10, 0x40);
+            put64(a, 0x18, vcns - 1); put16(a, 0x20, ro);
+            put64(a, 0x28, vcns * 4096); put64(a, 0x30, real); put64(a, 0x38, init);
+            putUtf16(a, 0x40, nome);
+            System.arraycopy(rb, 0, a, ro, rb.length);
+            return a;
+        }
+
+        /** Numero do data run com sinal e o minimo de bytes. */
+        static byte[] num(long v) {
+            int n = 1;
+            while (n < 8 && (v >> (8 * n - 1)) != 0 && (v >> (8 * n - 1)) != -1) n++;
+            byte[] b = new byte[n];
+            for (int i = 0; i < n; i++) b[i] = (byte) (v >>> (8 * i));
+            return b;
+        }
+
+        static byte[] reg(long num, int seq, int links, int flags, byte[]... attrs) {
+            byte[] r = new byte[REC];
+            int uc = REC / 512 + 1, o = (0x30 + 2 * uc + 7) / 8 * 8;
+            putAscii(r, 0, "FILE");
+            put16(r, 4, 0x30); put16(r, 6, uc);
+            put16(r, 0x10, seq); put16(r, 0x12, links); put16(r, 0x14, o); put16(r, 0x16, flags);
+            for (int i = 0; i < attrs.length; i++) {
+                put16(attrs[i], 14, i);
+                if (o + attrs[i].length + 8 > REC) { put32(r, 0x18, REC + 1); return r; }   // nao cabe: o chamador recusa
+                System.arraycopy(attrs[i], 0, r, o, attrs[i].length);
+                o += attrs[i].length;
+            }
+            put32(r, o, -1);
+            put32(r, 0x18, o + 8); put32(r, 0x1C, REC); put16(r, 0x28, attrs.length); put32(r, 0x2C, (int) num);
+            fixup(r, 0x30);
+            return r;
+        }
+
+        static void fixup(byte[] b, int usa) {
+            put16(b, usa, 1);
+            for (int i = 1; i <= b.length / 512; i++) {
+                b[usa + 2 * i] = b[i * 512 - 2];
+                b[usa + 2 * i + 1] = b[i * 512 - 1];
+                b[i * 512 - 2] = 1;
+                b[i * 512 - 1] = 0;
+            }
+        }
+
+        static byte[] entrada(long ref, byte[] chave, int flags, long vcn) {
+            int tam = (16 + chave.length + 7) / 8 * 8 + ((flags & 1) != 0 ? 8 : 0);
+            byte[] e = new byte[tam];
+            put64(e, 0, ref); put16(e, 8, tam); put16(e, 10, chave.length); put16(e, 12, flags);
+            System.arraycopy(chave, 0, e, 16, chave.length);
+            if ((flags & 1) != 0) put64(e, tam - 8, vcn);
+            return e;
+        }
+
+        static byte[] entradaVista(byte[] chave, byte[] dados, int tam, int flags) {
+            byte[] e = new byte[tam];
+            int dof = 16 + chave.length;
+            if (dados.length > 0) { put16(e, 0, dof); put16(e, 2, dados.length); }
+            put16(e, 8, tam); put16(e, 10, chave.length); put16(e, 12, flags);
+            System.arraycopy(chave, 0, e, 16, chave.length);
+            System.arraycopy(dados, 0, e, dof, dados.length);
+            return e;
+        }
+
+        static byte[] raizIndice(int tipo, int colacao, int flags, byte[]... entradas) {
+            int n = 0;
+            for (byte[] e : entradas) n += e.length;
+            byte[] v = new byte[32 + n];
+            put32(v, 0, tipo); put32(v, 4, colacao); put32(v, 8, 4096); v[12] = 1;
+            put32(v, 16, 16); put32(v, 20, 16 + n); put32(v, 24, 16 + n); v[28] = (byte) flags;
+            int o = 32;
+            for (byte[] e : entradas) { System.arraycopy(e, 0, v, o, e.length); o += e.length; }
+            return v;
+        }
+
+        static byte[] indx(byte[]... entradas) {
+            byte[] b = new byte[4096];
+            putAscii(b, 0, "INDX");
+            put16(b, 4, 0x28); put16(b, 6, 9);
+            int o = 0x40;
+            for (byte[] e : entradas) { System.arraycopy(e, 0, b, o, e.length); o += e.length; }
+            put32(b, 0x18, 0x28); put32(b, 0x1C, o - 0x18); put32(b, 0x20, 4096 - 0x18);
+            fixup(b, 0x28);
+            return b;
+        }
+
+        static byte[] tabelaUpcase(String faixas) {
+            byte[] u = new byte[131072];
+            for (int i = 0; i < 65536; i++) put16(u, 2 * i, i);
+            for (String f : faixas.trim().split("\\s+")) {
+                String[] q = f.split(":"), dl = q[2].split(",");
+                int a = Integer.parseInt(q[0], 16), n = Integer.parseInt(q[1], 16);
+                for (int i = 0; i < n; i++) put16(u, 2 * (a + i), a + i + Integer.parseInt(dl[dl.length == 1 ? 0 : i % 2]));
+            }
+            return u;
+        }
+
+        // ------------------------------------------------------------ saida em ordem
+
+        /**
+         * Recebe o disco em pedacos com offset crescente; junta numa janela de 1 MB e entrega ao gravador em unidades de
+         * 64 KB: dinamico so as unidades com dado; cheio todas, inclusive as janelas que ninguem tocou (zeros).
+         */
+        static final class Saida {
+            final Gravador g;
+            final boolean cheio;
+            final long disco;
+            final byte[] buf = new byte[(int) MiB];
+            long janela = -1, proxCheia = 0;
+            Saida(Gravador g, boolean cheio, long disco) { this.g = g; this.cheio = cheio; this.disco = disco; }
+            void por(long off, byte[] b, int pos, int n) throws java.io.IOException {
+                while (n > 0) {
+                    long j = off / MiB;
+                    if (j != janela) ir(j);
+                    int d = (int) (off % MiB), k = Math.min(n, (int) MiB - d);
+                    System.arraycopy(b, pos, buf, d, k);
+                    off += k; pos += k; n -= k;
+                }
+            }
+            void ir(long j) throws java.io.IOException {
+                if (j < janela) throw new java.io.IOException("pedacos fora de ordem");
+                descarregar();
+                if (cheio) for (long z = proxCheia; z < j; z++) zeros(z);
+                janela = j;
+                proxCheia = j + 1;
+                java.util.Arrays.fill(buf, (byte) 0);
+            }
+            void descarregar() throws java.io.IOException {
+                if (janela < 0) return;
+                int n = (int) Math.min(MiB, disco - janela * MiB);
+                for (int u = 0; u < n; u += UNID) {
+                    int k = Math.min(UNID, n - u);
+                    if (cheio || !zero(buf, u, k)) g.gravar(janela * MiB + u, buf, u, k);
+                }
+            }
+            void zeros(long j) throws java.io.IOException {
+                byte[] z = new byte[UNID];
+                int n = (int) Math.min(MiB, disco - j * MiB);
+                for (int u = 0; u < n; u += UNID) g.gravar(j * MiB + u, z, 0, Math.min(UNID, n - u));
+            }
+            void fim() throws java.io.IOException {
+                descarregar();
+                if (cheio) for (long z = proxCheia; z * MiB < disco; z++) zeros(z);
+                janela = Long.MAX_VALUE;
+            }
+        }
+
+        // ------------------------------------------------------------ gravadores (copias isoladas)
+
+        abstract static class Gravador {
+            abstract void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException;
+            abstract void fechar() throws java.io.IOException;
+            abstract void abortar();
+        }
+
+        static java.nio.channels.FileChannel novo(java.io.File f) throws java.io.IOException {
+            return java.nio.channels.FileChannel.open(f.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW,
+                    java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.READ);
+        }
+
+        static void escrever(java.nio.channels.FileChannel c, long off, byte[] b, int pos, int n) throws java.io.IOException {
+            var bb = java.nio.ByteBuffer.wrap(b, pos, n);
+            while (bb.hasRemaining()) c.write(bb, off + bb.position() - pos);
+        }
+
+        static void estender(java.nio.channels.FileChannel c, java.io.File f, long len) throws java.io.IOException {
+            if (c.size() >= len) return;
+            c.force(false);
+            try (var r = new java.io.RandomAccessFile(f, "rw")) { r.setLength(len); }
+        }
+
+        static void fecharQuieto(java.io.Closeable c) { try { if (c != null) c.close(); } catch (Exception ignorado) { } }
+
+        /** VHDX: cabecalhos 64/128 KB, regioes 192/256 KB, log 1 MB, metadados 2 MB, BAT 3 MB, blocos depois; setor 512. */
+        static final class GravVhdx extends Gravador {
+            final java.io.File f;
+            final java.nio.channels.FileChannel c;
+            final long bloco, ratio, batOff = 3 * MiB;
+            final long[] bat;
+            long fim;
+            GravVhdx(java.io.File f, long tamanho, boolean fixo) throws Exception {
+                if (tamanho > 64L << 40) throw new Exception("VHDX vai ate 64 TB");
+                this.f = f;
+                bloco = tamanho > 32L << 40 ? 64 * MiB : tamanho > 100L << 30 ? 32 * MiB : tamanho > 1L << 30 ? 16 * MiB : 8 * MiB;
+                ratio = ((1L << 23) * SETOR) / bloco;
+                long blocos = Math.max(1, Math.ceilDiv(tamanho, bloco)), total = blocos + (blocos - 1) / ratio;
+                long batLen = Math.ceilDiv(total * 8, MiB) * MiB;
+                bat = new long[(int) total];
+                fim = batOff + batLen;
+                c = novo(f);
+                byte[] id = new byte[64 * 1024];
+                putAscii(id, 0, "vhdxfile");
+                putAscii(id, 8, "y par empacotar");
+                escrever(c, 0, id, 0, id.length);
+                byte[] h = new byte[4096];
+                putAscii(h, 0, "head");
+                putGuid(h, 16, guidAleatorio());
+                putGuid(h, 32, guidAleatorio());
+                put16(h, 66, 1);
+                put32(h, 68, (int) MiB);
+                put64(h, 72, MiB);
+                for (int i = 0; i < 2; i++) {
+                    put64(h, 8, i + 1);
+                    put32(h, 4, 0);
+                    put32(h, 4, crc32c(h));
+                    escrever(c, (i + 1) * 64 * 1024L, h, 0, h.length);
+                }
+                byte[] rt = new byte[64 * 1024];
+                putAscii(rt, 0, "regi");
+                put32(rt, 8, 2);
+                putGuid(rt, 16, R_BAT);
+                put64(rt, 32, batOff);
+                put32(rt, 40, (int) batLen);
+                put32(rt, 44, 1);
+                putGuid(rt, 48, R_META);
+                put64(rt, 64, 2 * MiB);
+                put32(rt, 72, (int) MiB);
+                put32(rt, 76, 1);
+                put32(rt, 4, crc32c(rt));
+                escrever(c, 192 * 1024, rt, 0, rt.length);
+                escrever(c, 256 * 1024, rt, 0, rt.length);
+                byte[] md = new byte[(int) MiB];
+                putAscii(md, 0, "metadata");
+                put16(md, 10, 5);
+                String[] ids = {M_PARAMS, M_TAMANHO, M_ID, M_SETOR_LOG, M_SETOR_FIS};
+                int[] lens = {8, 8, 16, 4, 4};
+                int off = 64 * 1024;
+                for (int i = 0; i < 5; i++) {
+                    int o = 32 + i * 32;
+                    putGuid(md, o, ids[i]);
+                    put32(md, o + 16, off);
+                    put32(md, o + 20, lens[i]);
+                    put32(md, o + 24, i == 0 ? 4 : 6);
+                    off += lens[i];
+                }
+                put32(md, 64 * 1024, (int) bloco);
+                put32(md, 64 * 1024 + 4, fixo ? 1 : 0);
+                put64(md, 64 * 1024 + 8, tamanho);
+                putGuid(md, 64 * 1024 + 16, guidAleatorio());
+                put32(md, 64 * 1024 + 32, SETOR);
+                put32(md, 64 * 1024 + 36, 4096);
+                escrever(c, 2 * MiB, md, 0, md.length);
+            }
+            void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+                long blk = off / bloco;
+                int idx = (int) (blk + blk / ratio);
+                if (bat[idx] == 0) { bat[idx] = ((fim / MiB) << 20) | 6; fim += bloco; }
+                escrever(c, (bat[idx] >>> 20) * MiB + off % bloco, b, pos, n);
+            }
+            void fechar() throws java.io.IOException {
+                try {
+                    estender(c, f, fim);
+                    byte[] b = new byte[bat.length * 8];
+                    for (int i = 0; i < bat.length; i++) put64(b, i * 8, bat[i]);
+                    escrever(c, batOff, b, 0, b.length);
+                    c.force(true);
+                } finally { c.close(); }
+            }
+            void abortar() { fecharQuieto(c); }
+        }
+
+        static String descritorVmdk(long tamanho, String tipo, String extent) {
+            long setores = tamanho / 512;
+            int cab = setores < 2097152 ? 64 : 255, spt = setores < 2097152 ? 32 : 63;    // geometria SCSI, como o VMware grava
+            var rnd = new java.security.SecureRandom();
+            String cid = String.format("%08x", rnd.nextInt());
+            var u = new StringBuilder();
+            for (int i = 0; i < 16; i++) u.append(i == 0 ? "" : i == 8 ? "-" : " ").append(String.format("%02x", rnd.nextInt(256)));
+            var lc = new StringBuilder();
+            for (int i = 0; i < 12; i++) lc.append(String.format("%02x", rnd.nextInt(256)));
+            return "# Disk DescriptorFile\nversion=1\nencoding=\"windows-1252\"\nCID=" + cid + "\nparentCID=ffffffff\n"
+                    + "createType=\"" + tipo + "\"\n\n# Extent description\n" + extent + "\n\n# The Disk Data Base \n#DDB\n\n"
+                    + "ddb.adapterType = \"lsilogic\"\n"
+                    + "ddb.geometry.cylinders = \"" + Math.min(setores / (cab * spt), 65535) + "\"\n"
+                    + "ddb.geometry.heads = \"" + cab + "\"\nddb.geometry.sectors = \"" + spt + "\"\n"
+                    + "ddb.longContentID = \"" + lc + cid + "\"\n"
+                    + "ddb.uuid = \"" + u + "\"\n"
+                    + "ddb.virtualHWVersion = \"20\"\n";              // a versao da VM do Workstation 17 (21 bloqueia em VM 20; 4 pede conversao)
+        }
+
+        /** vmdk -cheio: descritor monolithicFlat + nome-flat.vmdk cru com o disco inteiro gravado. */
+        static final class GravVmdkFlat extends Gravador {
+            final java.io.File f, flatF;
+            final java.nio.channels.FileChannel c;
+            final long tamanho;
+            GravVmdkFlat(java.io.File f, java.io.File flatF, long tamanho) throws java.io.IOException {
+                this.f = f;
+                this.flatF = flatF;
+                this.tamanho = tamanho;
+                c = novo(flatF);
+            }
+            void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException { escrever(c, off, b, pos, n); }
+            void fechar() throws java.io.IOException {
+                try { estender(c, flatF, tamanho); c.force(true); } finally { c.close(); }
+                java.nio.file.Files.write(f.toPath(), descritorVmdk(tamanho, "monolithicFlat", "RW " + tamanho / 512 + " FLAT \"" + flatF.getName() + "\" 0")
+                        .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), java.nio.file.StandardOpenOption.CREATE_NEW);
+            }
+            void abortar() { fecharQuieto(c); }
+        }
+
+        /** vmdk monolithicSparse: KDMV, descritor embutido, GD/GT redundantes e normais, graos de 64 KB depois do overhead. */
+        static final class GravVmdkEsparso extends Gravador {
+            final java.io.File f;
+            final java.nio.channels.FileChannel c;
+            final long setores, grao = 128, rgd = 21, rgt, gdOff, gtIni, overhead;
+            final int porGt = 512, nGt, gdSet;
+            final int[] gt;
+            long fimSet;
+            GravVmdkEsparso(java.io.File f, long tamanho) throws Exception {
+                this.f = f;
+                setores = Math.ceilDiv(tamanho, 512);
+                nGt = (int) Math.ceilDiv(setores, grao * porGt);
+                gdSet = (int) Math.ceilDiv(nGt * 4L, 512);
+                rgt = rgd + gdSet;
+                gdOff = rgt + nGt * 4L;
+                gtIni = gdOff + gdSet;
+                overhead = Math.ceilDiv(gtIni + nGt * 4L, grao) * grao;
+                if (overhead + setores >= 1L << 32) throw new Exception("vmdk esparso vai ate ~2 TB; use -cheio (monolithicFlat)");
+                gt = new int[nGt * porGt];
+                fimSet = overhead;
+                c = novo(f);
+            }
+            void gravar(long off, byte[] b, int pos, int n) throws java.io.IOException {
+                int g = (int) (off / (grao * 512));
+                if (gt[g] == 0) { gt[g] = (int) fimSet; fimSet += grao; }
+                escrever(c, (gt[g] & 0xFFFFFFFFL) * 512 + off % (grao * 512), b, pos, n);
+            }
+            void fechar() throws java.io.IOException {
+                try {
+                    estender(c, f, fimSet * 512);
+                    byte[] h = new byte[512];
+                    put32(h, 0, 0x564D444B);
+                    put32(h, 4, 1);
+                    put32(h, 8, 3);
+                    put64(h, 12, setores);
+                    put64(h, 20, grao);
+                    put64(h, 28, 1);
+                    put64(h, 36, 20);
+                    put32(h, 44, porGt);
+                    put64(h, 48, rgd);
+                    put64(h, 56, gdOff);
+                    put64(h, 64, overhead);
+                    h[73] = '\n'; h[74] = ' '; h[75] = '\r'; h[76] = '\n';
+                    escrever(c, 0, h, 0, 512);
+                    byte[] d = new byte[20 * 512];
+                    byte[] txt = descritorVmdk(setores * 512, "monolithicSparse", "RW " + setores + " SPARSE \"" + f.getName() + "\"")
+                            .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+                    System.arraycopy(txt, 0, d, 0, Math.min(txt.length, d.length));
+                    escrever(c, 512, d, 0, d.length);
+                    byte[] tabs = new byte[nGt * porGt * 4];
+                    for (int i = 0; i < gt.length; i++) put32(tabs, i * 4, gt[i]);
+                    for (long[] par : new long[][]{{rgd, rgt}, {gdOff, gtIni}}) {
+                        byte[] dir = new byte[gdSet * 512];
+                        for (int i = 0; i < nGt; i++) put32(dir, i * 4, (int) (par[1] + i * 4L));
+                        escrever(c, par[0] * 512, dir, 0, dir.length);
+                        escrever(c, par[1] * 512, tabs, 0, tabs.length);
+                    }
+                    c.force(true);
+                } finally { c.close(); }
+            }
+            void abortar() { fecharQuieto(c); }
+        }
+
+        // ------------------------------------------------------------ dados do format do Windows 11 (copias)
+
+        static final String NTFS_SDS = "CBC6FE3200010000000000000000000078000000010004804800000054000000000000001400000002003400020000000000140089001200010100000000000512000000000018008900120001020000000000052000000020020000010100000000000512000000010200000000000520000000200200000000000000000000F7C814340101000080000000000000007800000001000480480000005400000000000000140000000200340002000000000014009F011200010100000000000512000000000018009F0112000102000000000005200000002002000001010000000000051200000001020000000000052000000020020000000000000000000019227620020100000001000000000000780000000100048048000000580000000000000014000000020034000200000000001400FF011F0001010000000000051200000000001800890012000102000000000005200000002002000001020000000000052000000020020000010100000000000512000000000000000000000059227620030100008001000000000000780000000100048048000000580000000000000014000000020034000200000000001400FF011F0001010000000000051200000000001800A90012000102000000000005200000002002000001020000000000052000000020020000010100000000000512000000000000000000000091588E06040100000002000000000000740000000100048048000000540000000000000014000000020034000200000000001400FF011F0001010000000000051200000000001800A900120001020000000000052000000020020000010100000000000512000000010100000000000512000000000000000000000000000000B587D3230501000080020000000000005C00000001000490300000003C000000000000001400000002001C000100000000031400FF011F0001010000000000051200000001010000000000051200000001010000000000051200000000000000629BA30A06010000E00200000000000060000000010004903000000040000000000000001400000002001C000100000000031400FF011F0001010000000000051200000001020000000000052000000020020000010100000000000512000000F506D3230701000040030000000000005C00000001000480300000003C000000000000001400000002001C000100000000001400FF011F00010100000000000512000000010100000000000512000000010100000000000512000000";
+        static final String NTFS_SD_RAIZ = "01000480CC000000D800000000000000140000000200B8000800000000001800FF011F0001020000000000052000000020020000000B1800000000100102000000000005200000002002000000001400FF011F00010100000000000512000000000B14000000001001010000000000051200000000001400BF01130001010000000000050B000000000B1400000001E001010000000000050B00000000001800A900120001020000000000052000000021020000000B1800000000A001020000000000052000000021020000010100000000000512000000010100000000000512000000";
+        static final String NTFS_SD_BOOT = "01000480480000005400000000000000140000000200340002000000000014008900120001010000000000051200000000001800890012000102000000000005200000002002000001010000000000051200000001020000000000052000000020020000";
+        static final String NTFS_SD_RESERV = "01000480480000005400000000000000140000000200340002000000000014009F011200010100000000000512000000000018009F0112000102000000000005200000002002000001010000000000051200000001020000000000052000000020020000";
+        static final String NTFS_QUOTA_O = "00000000110000000010000001000000100000004800000048000000000000002000040000000000280010000000000001020000000000052000000020020000000100002000000000000000000000001000000002000000";
+        static final String NTFS_QUOTA_Q = "0000000010000000001000000100000010000000C0000000C000000000000000140030000000000048000400000000000100000002000000010000000000000000000000C39232908857DD01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF000000000000000000000000140040000000000058000400000000000001000002000000010000000000000000000000C39232908857DD01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF0000000000000000010200000000000520000000200200000000000000000000000000001000000002000000";
+        static final String NTFS_UPCASE_INFO = "20000000000000000C691B6B777EDCDA00000000000000000000000000000000";
+        static final String NTFS_UPCASE = """
+        61:1A:-32 E0:17:-32 F8:7:-32 FF:1:121 100:30:0,-1 133:6:-1,0 139:10:0,-1 14B:2E:-1,0 179:6:0,-1 180:1:195
+        183:4:-1,0 188:1:-1 18C:1:-1 192:1:-1 195:1:97 199:1:-1 19A:1:163 19E:1:130 1A1:6:-1,0 1A8:1:-1 1AD:1:-1
+        1B0:1:-1 1B4:4:-1,0 1B9:1:-1 1BD:1:-1 1BF:1:56 1C6:1:-2 1C9:1:-2 1CC:1:-2 1CD:10:0,-1 1DD:1:-79 1DE:12:0,-1
+        1F3:1:-2 1F5:1:-1 1F9:28:-1,0 223:12:-1,0 23C:1:-1 242:1:-1 247:8:-1,0 24F:1:-1 250:1:10783 251:1:10780
+        253:1:-210 254:1:-206 256:2:-205 259:1:-202 25B:1:-203 260:1:-205 263:1:-207 268:1:-209 269:1:-211
+        26B:1:10743 26F:1:-211 271:1:10749 272:1:-213 275:1:-214 27D:1:10727 280:1:-218 283:1:-218 288:1:-218
+        289:1:-69 28A:2:-217 28C:1:-71 292:1:-219 371:4:-1,0 377:1:-1 37B:3:130 3AC:1:-38 3AD:3:-37 3B1:11:-32
+        3C3:9:-32 3CC:1:-64 3CD:2:-63 3D7:1:-8 3D8:18:0,-1 3F2:1:7 3F8:1:-1 3FB:1:-1 430:20:-32 450:10:-80
+        460:22:0,-1 48B:36:-1,0 4C1:E:0,-1 4CF:1:-15 4D0:54:0,-1 561:26:-48 1D79:1:35332 1D7D:1:3814 1E01:96:-1,0
+        1EA1:5E:-1,0 1EFF:1:-1 1F00:8:8 1F10:6:8 1F20:8:8 1F30:8:8 1F40:6:8 1F51:8:8,0 1F60:8:8 1F70:2:74 1F72:4:86
+        1F76:2:100 1F78:2:128 1F7A:2:112 1F7C:2:126 1F80:8:8 1F90:8:8 1FA0:8:8 1FB0:2:8 1FB3:1:9 1FC3:1:9 1FD0:2:8
+        1FE0:2:8 1FE5:1:7 1FF3:1:9 214E:1:-28 2170:10:-16 2184:1:-1 24D0:1A:-26 2C30:2F:-48 2C61:1:-1 2C65:1:-10795
+        2C66:1:-10792 2C67:6:0,-1 2C73:1:-1 2C76:1:-1 2C81:64:-1,0 2D00:26:-7264 A641:20:-1,0 A663:C:-1,0
+        A681:18:-1,0 A723:E:-1,0 A733:3E:-1,0 A77A:4:-1,0 A77E:A:0,-1 A78C:1:-1 FF41:1A:-32
+        """;
     }
 }
 //</editor-fold>
@@ -58458,12 +60887,27 @@ Exemplos...
         # desmonta particao (inclusive montada sem letra) para poder gravar nela
             y par detach 1#3
             obs: volta a montar com diskpart (select disk 1, select partition N, assign) ou reexaminando os discos
+        # gpt - inicializa como GPT um disco vazio (como o diskpart: sel dis 3 + convert gpt)
+            y par gpt 3
+            y par gpt a.vhdx
+            y par gpt 3 -msr                      # cria tambem a MSR de 16 MB
+            obs: so disco vazio (sem tabela ou MBR sem particoes); com particao: recusa (use delete antes)
+            obs2: ja GPT: recusa e nao mexe; em Java, sem diskpart; disco fisico: reexamine os discos depois para o Windows ver
+        # empacotar - disco novo com GPT + NTFS + \\vhdxs\\arquivo (ou \\vhds\\ para .vhd), para o ybootloader achar
+            y par empacotar win11_98G.vhdx novo.vmdk 110000
+            y par empacotar win11_98G.vhdx novo.vhdx 110000 -cheio
+            y par empacotar alpine.vhd novo.vmdk 4000
+            obs: tamanho em MB; destino .vmdk (dinamico: monolithicSparse; -cheio: monolithicFlat) ou .vhdx (dinamico ou fixo)
+            obs2: comando isolado (codigo proprio), em Java, sem diskpart/qemu-img; gera direto, sem temporario
         # teste automatico
             y par -test
-        # altera tamanho particao
-            y par maximum a.vhdx#1 3000    
-            y par maximum a.vhdx#1 max
-            y par maximum a.vhdx 3000
+        # resize - altera tamanho particao
+            y par resize a.vhdx#1 3000
+            y par resize a.vhdx#1 max
+            y par resize a.vhdx 3000
+            obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
+            obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N), que usa o diskpart
+            obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
             # detalhe: refs nao aceita diminuicao de particao,
             #                                      nesses casos faça a copia com wimlib(ele consegue copiar o windows corretamente)
             #                                                wimlib-imagex capture D:\\ C:\\temp.wim --compress=none
@@ -58493,6 +60937,24 @@ Exemplos...
             y par tiraSid c:\\tmp\\a.vhdx
             obs: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
             obs2: depois disso nao de boot no modelo; de boot so nas copias
+        # convert - extensoes(aceita a mesma extensao podendo enxugar)
+            y par convert a.vhdx b.raw            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
+            y par convert a.vhdx b.img            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
+            y par convert a.vhdx b.qcow2          # qcow2 v3, cluster de 64 KB, so o que tem dado
+            y par convert a.qcow2 b.vhdx          # vhdx  dinamico (bloco de 8 a 32 MB conforme o tamanho)
+            y par convert a.qcow2 b.vhd           # vhd   dinamico (blocos de 2 MB; ate 2040 GB)
+            y par convert a.qcow2 b.vdi           # vdi   dinamico (blocos de 1 MB)
+            y par convert a.qcow2 b.vmdk          # vmdk  monolithicSparse (um arquivo so; ate ~2 TB)
+            y par convert a.vhdx b.raw   -cheio   # raw   tudo gravado (pre-alocado)
+            y par convert a.vhdx b.img   -cheio   # raw   tudo gravado (pre-alocado)
+            y par convert a.vhdx b.qcow2 -cheio   # qcow2 todo cluster alocado (pre-alocado)
+            y par convert a.qcow2 b.vhdx -cheio   # vhdx  fixo
+            y par convert a.qcow2 b.vhd  -cheio   # vhd   fixo
+            y par convert a.qcow2 b.vdi  -cheio   # vdi   estatico (fixo)
+            y par convert a.qcow2 b.vmdk -cheio   # vmdk  monolithicFlat (gera b.vmdk + b-flat.vmdk)
+            obs: tudo em Java, sem qemu-img; a origem nao e alterada; o destino nao pode existir (menos a propria origem)
+            obs2: origem aceita tambem qcow2 compactado (deflate) e vmdk twoGbMaxExtentSparse/Flat
+            obs3: recusa diferenciais (vhd, vhdx, vdi, qcow2 com backing, vmdk com pai), qcow2 criptografado/zstd e vmdk streamOptimized
         # detalhe use sempre GPT nos discos
         # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
 [y qemu]
