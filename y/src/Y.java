@@ -44696,7 +44696,8 @@ class Particao {
                         y par resize a.vhdx#1 max
                         y par resize a.vhdx 3000
                         obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
-                        obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N), que usa o diskpart
+                        obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N) NTFS/ReFS, que usa o diskpart
+                        obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; so aumenta (diminuir da erro); o FS tem que estar limpo (e2fsck -f)
                         obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
                         # detalhe: refs nao aceita diminuicao de particao,
                         #                                      nesses casos faça a copia com wimlib(ele consegue copiar o windows corretamente)
@@ -45903,7 +45904,8 @@ class Particao {
 
     /**
      * resize a.vhdx MB     muda o disco virtual para MB (so o disco; as particoes nao mudam)
-     * resize a.vhdx#N MB   muda a particao N e o FS para MB (so a particao; NTFS aumenta e diminui, ReFS so aumenta)
+     * resize a.vhdx#N MB   muda a particao N e o FS para MB (so a particao; NTFS aumenta e diminui, ReFS so aumenta;
+     *                      ext2/ext3/ext4 so aumenta, em Java e sem diskpart: crescerExt)
      * Em Java direto: .vhdx, .vhd fixo e .raw/.img (o disco); particao direto so em .vhdx/.vhd fixo (o diskpart anexa).
      * O resto (.qcow2 .vdi .vmdk .vhd dinamico, e particao de .raw/.img) vai e volta por um VHDX temporario (pelaVolta).
      * "maximum" continua aceito como sinonimo de "resize".
@@ -45942,12 +45944,12 @@ class Particao {
         else estender(caminho, num, max, pos.get(0));
     }
 
-    /** O resize roda direto no arquivo? .vhdx e .vhd fixo sempre; .raw/.img so o disco (o diskpart nao anexa disco cru). */
+    /** O resize roda direto no arquivo? .vhdx e .vhd fixo sempre; .raw/.img so o disco ou particao ext (o diskpart nao anexa disco cru). */
     private boolean direto(String arq, int num) throws Exception {
         String f = formatoDisco(arq);
         if (f.equals("vhdx")) return true;
         if (f.equals("vpc")) return vhdTipo(new java.io.File(arq)) == 2;
-        return f.equals("raw") && num == 0;
+        return f.equals("raw") && (num == 0 || ehExt(arq, num));      // particao ext2/3/4 de .raw/.img: Java direto (sem diskpart)
     }
 
     /** Tipo no rodape do VHD: 2 fixo, 3 dinamico, 4 diferencial; 0 se nao tiver rodape valido. */
@@ -46139,12 +46141,345 @@ class Particao {
         } finally { v.fechar(); }
     }
 
+    // ---- resize de ext2/ext3/ext4 (so aumenta), em Java: sem diskpart e sem resize2fs
+
+    /** A particao N de arq e ext2/ext3/ext4? (o resize dela e em Java, sem diskpart) */
+    private boolean ehExt(String arq, int num) {
+        try {
+            var d = dispositivo(arq, false);
+            try { return d.temGpt && d.ext4Info(d.particao(num)) != null; } finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /**
+     * resize a.vhd#N MB|max com ext2/ext3/ext4: so aumenta (diminuir da erro). A entrada N da GPT vai ate o novo fim e o
+     * FS cresce como o resize2fs desmontado (extCrescer). Sem diskpart e sem Administrador (menos disco fisico).
+     * O FS cresce ate o fim da particao; se a particao ja estiver maior que o FS (MB igual ao atual), so o FS cresce.
+     */
+    private void crescerExt(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            String fsNome = (String) v.ext4Info(p)[0];
+            long tam = pTam(p), fimP = pOff(p) + tam, limite = (v.gptUltimo + 1) * v.setor;
+            boolean outraDepois = false;
+            for (Object[] q : v.particoes())
+                if (pOff(q) >= fimP && pOff(q) < limite) { limite = pOff(q); outraDepois = true; }
+            long livre = Math.max(0, limite - fimP);
+            long novo = (max < 0 ? tam + livre : max * MiB) / v.setor * v.setor;
+            if (novo < tam)
+                throw new Exception(fsNome + " nao pode ser reduzido (o y so aumenta ext2/ext3/ext4): a particao #" + num + " tem "
+                        + mb(tam) + " e o pedido foi " + max + " MB.");
+            if (novo - tam > livre)
+                throw new Exception(livre < MiB
+                        ? "nao ha espaco livre logo depois da particao #" + num + (outraDepois ? " (ha outra particao depois dela)."
+                            : v.fisico ? " (fim do disco)." : "; aumente o disco antes (resize " + new java.io.File(caminho).getName() + " MB).")
+                        : "nao cabe: " + max + " MB, mas a particao #" + num + " so pode ir ate " + (tam + livre) / MiB + " MB.");
+            long[] r = v.extCrescer(pOff(p), novo, fsNome, () -> {
+                if (novo == tam) return;
+                put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novo) / v.setor - 1);
+                v.escreverGpt();
+            });
+            if (r == null)
+                throw new Exception(novo == tam
+                        ? "a particao #" + num + " ja tem " + mb(tam) + " e o " + fsNome + " ja ocupa ela toda" + (livre >= MiB ? " (use um MB maior ou max)." : ".")
+                        : "o " + fsNome + " nao cresce com so " + (novo - tam) / MiB + " MB a mais (o grupo novo ficaria pequeno demais): nada foi alterado.");
+            System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", " + fsNome + " " + mb(r[0] * r[2]) + " -> "
+                    + mb(r[1] * r[2]) + " (em Java, sem diskpart)");
+        } finally { v.fechar(); }
+    }
+
+    private interface Passo { void rodar() throws Exception; }
+
+    /**
+     * Cresce, desmontado e como o resize2fs, o ext2/ext3/ext4 que comeca em off ate caber em bytes. Grupos novos levam
+     * bitmaps e tabela de inodes (zerada) dentro do proprio grupo (vale com e sem flex_bg); o ultimo grupo antigo, se
+     * incompleto, ganha os blocos que faltavam; se a GDT precisar de mais blocos, usa os reservados do resize_inode (sem
+     * eles: recusa e diz o maximo). Checksums: metadata_csum (crc32c) ou gdt_csum/uninit_bg (crc16).
+     * Tudo e lido e validado antes; antes.rodar() (a GPT) e a primeira gravacao. Ordem: area nova (grupos novos), bitmap
+     * do ultimo grupo antigo, copias da GDT e do superbloco, resize_inode, GDT primaria e por ultimo o superbloco primario.
+     * Recusa (sem gravar nada) FS sujo, com journal pendente ou com feature nao tratada (meta_bg, bigalloc, mmp...).
+     * Retorna {blocos antes, blocos depois, tamanho do bloco} ou null se o FS nao cresce (nada gravado).
+     */
+    private long[] extCrescer(long off, long bytes, String fsNome, Passo antes) throws Exception {
+        byte[] sb = new byte[1024];
+        ler(off + 1024, sb, 0, 1024);
+        if (le16(sb, 56) != 0xEF53) throw new Exception("superbloco do " + fsNome + " invalido.");
+        int log = le32(sb, 24);
+        if (log < 0 || log > 6) throw new Exception("tamanho de bloco do " + fsNome + " invalido.");
+        final int B = 1024 << log;
+        long compat = u32(sb, 92), incompat = u32(sb, 96), ro = u32(sb, 100);
+        var nao = new java.util.ArrayList<String>();
+        long[][] recusa = {
+            {96, 0x4}, {96, 0x1}, {96, 0x8}, {96, 0x10}, {96, 0x100},
+            {100, 0x80}, {100, 0x200}, {100, 0x800}, {100, 0x10000},
+            {92, 0x100}, {92, 0x200}};
+        String[] nomes = {"needs_recovery (journal com transacoes pendentes)", "compression", "journal_dev", "meta_bg", "mmp",
+            "snapshot", "bigalloc", "replica", "orphan_present", "exclude_bitmap", "sparse_super2"};
+        for (int i = 0; i < recusa.length; i++)
+            if (((recusa[i][0] == 96 ? incompat : recusa[i][0] == 100 ? ro : compat) & recusa[i][1]) != 0) nao.add(nomes[i]);
+        long okI = 0x2 | 0x4 | 0x1 | 0x8 | 0x10 | 0x100 | 0x40 | 0x80 | 0x200 | 0x400 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000;
+        long okR = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000;
+        if ((incompat & ~okI) != 0) nao.add(String.format("incompat desconhecida 0x%X", incompat & ~okI));
+        if ((ro & ~okR) != 0) nao.add(String.format("ro_compat desconhecida 0x%X", ro & ~okR));
+        if (!nao.isEmpty()) throw new Exception("o " + fsNome + " usa " + String.join(", ", nao) + ": o y nao cresce esse FS"
+                + (nao.get(0).startsWith("needs_recovery") ? " (monte e desmonte no Linux, ou rode e2fsck -f, antes)." : "."));
+        int estado = le16(sb, 58);
+        if ((estado & 1) == 0 || (estado & 2) != 0)
+            throw new Exception("o " + fsNome + " nao foi desmontado limpo ou tem erros: rode e2fsck -f nele antes.");
+        boolean b64 = (incompat & 0x80) != 0, csum = (ro & 0x400) != 0, gdtCsum = !csum && (ro & 0x10) != 0;
+        boolean sparse = (ro & 0x1) != 0, resizeIno = (compat & 0x10) != 0;
+        byte[] uuid = java.util.Arrays.copyOfRange(sb, 104, 120);
+        int seed = (incompat & 0x2000) != 0 ? le32(sb, 0x270) : crc32cRaw(-1, uuid, 0, 16);
+        if (csum && crc32cRaw(-1, sb, 0, 0x3FC) != le32(sb, 0x3FC))
+            throw new Exception("checksum do superbloco do " + fsNome + " nao confere: rode e2fsck -f nele antes.");
+        long blocos = u32(sb, 4) | (b64 ? u32(sb, 0x150) << 32 : 0);
+        long rBlocos = u32(sb, 8) | (b64 ? u32(sb, 0x154) << 32 : 0);
+        long inodes = u32(sb, 0), first = u32(sb, 20), bpg = u32(sb, 32), ipg = u32(sb, 40);
+        int isz = le32(sb, 76) >= 1 ? le16(sb, 88) : 128;
+        int ds = b64 ? le16(sb, 0xFE) : 32;
+        if (bpg == 0 || bpg > 8L * B || bpg % 8 != 0 || u32(sb, 36) != bpg || ipg == 0 || ipg > 8L * B || ipg % 8 != 0
+                || isz < 128 || isz > B || ds < 32 || ds > B || (ds & (ds - 1)) != 0 || blocos <= first || first > 1)
+            throw new Exception("superbloco do " + fsNome + " com valores inesperados: nada foi alterado.");
+        long resv = resizeIno ? le16(sb, 0xCE) : 0;
+        long itb = Math.ceilDiv(ipg * isz, B), porBloco = B / ds;
+        long ng = Math.ceilDiv(blocos - first, bpg), gdtA = Math.ceilDiv(ng * ds, B);
+        java.util.function.LongPredicate temSb = g -> g == 0 || !sparse || ext4Sb(g);
+
+        // ---------------------------------------------------------------- tamanho novo
+        long nb = bytes / B;
+        if (!b64 || resizeIno) nb = Math.min(nb, 0xFFFFFFFFL);           // sem 64bit (e o resize_inode) o bloco e de 32 bits
+        long nng = 0, gdtN = 0, resvN = 0;
+        for (int i = 0; i < 3; i++) {
+            nng = Math.ceilDiv(nb - first, bpg);
+            gdtN = Math.ceilDiv(nng * ds, B);
+            if (gdtN > gdtA + resv) {
+                long maxMb = (first + (gdtA + resv) * porBloco * bpg) * B / MiB;
+                throw new Exception("o " + fsNome + " so cresce ate uns " + maxMb + " MB: a tabela de grupos (GDT) precisaria de " + gdtN
+                        + " blocos e so tem " + gdtA + (resizeIno ? " + " + resv + " reservados (resize_inode)" : " (sem resize_inode)")
+                        + ". Use um tamanho ate " + maxMb + " MB.");
+            }
+            resvN = resv - Math.max(0, gdtN - gdtA);
+            long g = nng - 1, resto = nb - first - g * bpg;
+            if (nng > ng && resto < (temSb.test(g) ? 1 + gdtN + resvN : 0) + 2 + itb + 50) { nb = first + g * bpg; continue; }
+            break;                                                         // (ultimo grupo pequeno demais: sai, como o mke2fs)
+        }
+        if (nb <= blocos) return null;
+        if (inodes + (nng - ng) * ipg > 0xFFFFFFFFL) throw new Exception("o " + fsNome + " passaria de 2^32 inodes: nada foi alterado.");
+
+        // ---------------------------------------------------------------- GDT (le e confere)
+        byte[] gd = new byte[Math.toIntExact(gdtN * B)];
+        ler(off + (first + 1) * B, gd, 0, (int) (gdtA * B));
+        if (csum || gdtCsum)
+            for (long g = 0; g < ng; g++)
+                if (extDescCsum(gd, (int) (g * ds), ds, g, csum, uuid, seed) != le16(gd, (int) (g * ds) + 30))
+                    throw new Exception("checksum do descritor do grupo " + g + " do " + fsNome + " nao confere: rode e2fsck -f nele antes.");
+
+        // ---------------------------------------------------------------- ultimo grupo antigo (se incompleto)
+        long gU = ng - 1, iniU = first + gU * bpg;
+        long tamUAntes = blocos - iniU, tamUDepois = Math.min(bpg, nb - iniU);
+        int oU = (int) (gU * ds);
+        byte[] bmU = null;
+        if (tamUDepois > tamUAntes) {
+            bmU = new byte[B];
+            int flags = le16(gd, oU + 18);
+            if ((flags & 0x2) != 0) {                      // BLOCK_UNINIT: o bitmap nao existe no disco; monta como o kernel
+                if (temSb.test(gU)) for (long b = 0; b < 1 + gdtN + resvN; b++) bitSet(bmU, b);
+                for (long h = 0; h < ng; h++) {
+                    int o = (int) (h * ds);
+                    long[] m = {d32(gd, o, 0, 0x20, b64), d32(gd, o, 4, 0x24, b64)};
+                    for (long x : m) if (x >= iniU && x < iniU + tamUDepois) bitSet(bmU, x - iniU);
+                    long it = d32(gd, o, 8, 0x28, b64);
+                    for (long x = it; x < it + itb; x++) if (x >= iniU && x < iniU + tamUDepois) bitSet(bmU, x - iniU);
+                }
+                for (long b = tamUAntes; b < 8L * B; b++) bitSet(bmU, b);
+                put16(gd, oU + 18, flags & ~0x2);
+            } else ler(off + d32(gd, oU, 0, 0x20, b64) * B, bmU, 0, B);
+            if (zeros(bmU, tamUAntes) != d16(gd, oU, 12, 0x2C, b64))
+                throw new Exception("blocos livres do grupo " + gU + " do " + fsNome + " nao conferem com o bitmap: rode e2fsck -f nele antes.");
+            for (long b = tamUAntes; b < tamUDepois; b++) bmU[(int) (b / 8)] &= (byte) ~(1 << (b % 8));
+            dPut16(gd, oU, 12, 0x2C, b64, zeros(bmU, tamUDepois));
+            if (csum) {
+                int c = crc32cRaw(seed, bmU, 0, (int) (bpg / 8));
+                put16(gd, oU + 0x18, c);
+                if (ds >= 64) put16(gd, oU + 0x38, c >>> 16);
+            }
+        }
+
+        // ---------------------------------------------------------------- grupos novos (descritores e bitmaps)
+        int flagsNovo = csum || gdtCsum ? 0x1 | 0x4 : 0;               // INODE_UNINIT + ITABLE_ZEROED (a tabela e zerada aqui)
+        byte[] bmI = new byte[B];
+        for (long i = ipg; i < 8L * B; i++) bitSet(bmI, i);            // fim do bitmap de inodes: 1
+        int cI = crc32cRaw(seed, bmI, 0, (int) (ipg / 8));
+        var bmNovos = new java.util.HashMap<Long, byte[]>();
+        for (long g = ng; g < nng; g++) {
+            int o = (int) (g * ds);
+            long ini = first + g * bpg, tamG = Math.min(bpg, nb - ini);
+            long pos = ini + (temSb.test(g) ? 1 + gdtN + resvN : 0), usado = pos + 2 + itb - ini;
+            dPut32(gd, o, 0, 0x20, b64, pos);
+            dPut32(gd, o, 4, 0x24, b64, pos + 1);
+            dPut32(gd, o, 8, 0x28, b64, pos + 2);
+            dPut16(gd, o, 12, 0x2C, b64, tamG - usado);
+            dPut16(gd, o, 14, 0x2E, b64, ipg);
+            put16(gd, o + 18, flagsNovo);
+            if (flagsNovo != 0) dPut16(gd, o, 28, 0x32, b64, ipg);   // itable_unused
+            byte[] bm = new byte[B];
+            for (long b = 0; b < usado; b++) bitSet(bm, b);
+            for (long b = tamG; b < 8L * B; b++) bitSet(bm, b);
+            bmNovos.put(g, bm);
+            if (csum) {
+                int c = crc32cRaw(seed, bm, 0, (int) (bpg / 8));
+                put16(gd, o + 0x18, c); put16(gd, o + 0x1A, cI);
+                if (ds >= 64) { put16(gd, o + 0x38, c >>> 16); put16(gd, o + 0x3A, cI >>> 16); }
+            }
+        }
+        if (csum || gdtCsum)
+            for (long g = gU; g < nng; g++) put16(gd, (int) (g * ds) + 30, extDescCsum(gd, (int) (g * ds), ds, g, csum, uuid, seed));
+
+        // ---------------------------------------------------------------- superbloco novo
+        long livresB = 0, livresI = 0;
+        for (long g = 0; g < nng; g++) { livresB += d16(gd, (int) (g * ds), 12, 0x2C, b64); livresI += d16(gd, (int) (g * ds), 14, 0x2E, b64); }
+        long nr = Math.round((double) rBlocos * nb / blocos);
+        put32(sb, 4, (int) nb); put32(sb, 8, (int) nr); put32(sb, 12, (int) livresB);
+        if (b64) { put32(sb, 0x150, (int) (nb >>> 32)); put32(sb, 0x154, (int) (nr >>> 32)); put32(sb, 0x158, (int) (livresB >>> 32)); }
+        put32(sb, 0, (int) (inodes + (nng - ng) * ipg));
+        put32(sb, 16, (int) livresI);
+        if (resizeIno) put16(sb, 0xCE, (int) resvN);
+
+        // ---------------------------------------------------------------- resize_inode (inode 7), como o resize2fs
+        byte[] inoR = null, dind = null;
+        long inoOff = 0, dindBlk = 0;
+        var reservados = new java.util.ArrayList<Object[]>();          // {bloco, conteudo}
+        if (resizeIno) {
+            long it0 = d32(gd, 0, 8, 0x28, b64);
+            inoOff = off + it0 * B + 6L * isz;                         // inode 7 = 7o da tabela do grupo 0
+            inoR = new byte[isz];
+            ler(inoOff, inoR, 0, isz);
+            if (csum && extInodeCsum(inoR, 7, isz, seed) != extInodeCsumLido(inoR, isz))
+                throw new Exception("checksum do inode 7 (resize_inode) do " + fsNome + " nao confere: rode e2fsck -f nele antes.");
+            dindBlk = u32(inoR, 40 + 13 * 4);
+            if (dindBlk == 0 || dindBlk >= blocos) throw new Exception("resize_inode do " + fsNome + " sem bloco duplo indireto: rode e2fsck -f nele antes.");
+            int apb = B / 4;
+            dind = new byte[B];
+            var backups = new java.util.ArrayList<Long>();
+            for (long g = 1; g < nng; g++) if (temSb.test(g)) backups.add(g);
+            if (backups.size() > apb) throw new Exception("resize_inode: copias demais para um bloco: nada foi alterado.");
+            long qtd = 1;
+            for (long k = 0; k < resvN; k++) {
+                int idx = (int) ((gdtN + k) % apb);
+                long blk = first + 1 + gdtN + k;
+                if (le32(dind, idx * 4) != 0) throw new Exception("resize_inode: reservados demais: nada foi alterado.");
+                put32(dind, idx * 4, (int) blk);
+                byte[] ind = new byte[B];
+                for (int j = 0; j < backups.size(); j++) put32(ind, j * 4, (int) (blk + backups.get(j) * bpg));
+                reservados.add(new Object[]{blk, ind});
+                qtd += 1 + backups.size();
+            }
+            long iblocks = (le32(inoR, 32) & 0x40000) != 0 && (ro & 0x8) != 0 ? qtd : qtd * (B / 512);   // HUGE_FILE_FL: em blocos
+            put32(inoR, 28, (int) iblocks);
+            put16(inoR, 116, (int) (iblocks >>> 32));
+            if (csum) extInodeCsumGrava(inoR, 7, isz, seed);
+        }
+
+        // ================================================================ grava
+        antes.rodar();
+        byte[] z = new byte[BLOCO];
+        java.util.function.LongFunction<byte[]> sbDoGrupo = g -> {
+            byte[] c = sb.clone();
+            put16(c, 0x5A, (int) g);
+            if (csum) put32(c, 0x3FC, crc32cRaw(-1, c, 0, 0x3FC));
+            return c;
+        };
+        for (long g = ng; g < nng; g++) {                              // area nova: nada do FS antigo e tocado
+            int o = (int) (g * ds);
+            long ini = first + g * bpg, tab = off + d32(gd, o, 8, 0x28, b64) * B;
+            for (long x = 0; x < itb * B; x += z.length) gravar(tab + x, z, 0, (int) Math.min(z.length, itb * B - x));
+            gravar(off + d32(gd, o, 0, 0x20, b64) * B, bmNovos.get(g), 0, B);
+            gravar(off + d32(gd, o, 4, 0x24, b64) * B, bmI, 0, B);
+            if (temSb.test(g)) {
+                gravar(off + ini * B, sbDoGrupo.apply(g), 0, 1024);
+                gravar(off + (ini + 1) * B, gd, 0, gd.length);
+                for (long k = 0; k < resvN; k++) gravar(off + (ini + 1 + gdtN + k) * B, z, 0, B);
+            }
+        }
+        if (bmU != null) gravar(off + d32(gd, oU, 0, 0x20, b64) * B, bmU, 0, B);
+        for (long g = 1; g < ng; g++)
+            if (temSb.test(g)) {
+                long ini = first + g * bpg;
+                gravar(off + (ini + 1) * B, gd, 0, gd.length);
+                gravar(off + ini * B, sbDoGrupo.apply(g), 0, 1024);
+            }
+        if (resizeIno) {
+            for (Object[] r : reservados) gravar(off + (Long) r[0] * B, (byte[]) r[1], 0, B);
+            gravar(off + dindBlk * B, dind, 0, B);
+            gravar(inoOff, inoR, 0, isz);
+        }
+        gravar(off + (first + 1) * B, gd, 0, gd.length);
+        gravar(off + 1024, sbDoGrupo.apply(0), 0, 1024);
+        return new long[]{blocos, nb, B};
+    }
+
+    private long u32(byte[] b, int o) { return le32(b, o) & 0xFFFFFFFFL; }
+    /** campo do descritor de grupo: lo (32 bits) + hi (32 bits, so com 64bit) */
+    private long d32(byte[] g, int o, int lo, int hi, boolean b64) { return u32(g, o + lo) | (b64 ? u32(g, o + hi) << 32 : 0); }
+    private void dPut32(byte[] g, int o, int lo, int hi, boolean b64, long v) { put32(g, o + lo, (int) v); if (b64) put32(g, o + hi, (int) (v >>> 32)); }
+    private long d16(byte[] g, int o, int lo, int hi, boolean b64) { return le16(g, o + lo) | (b64 ? (long) le16(g, o + hi) << 16 : 0); }
+    private void dPut16(byte[] g, int o, int lo, int hi, boolean b64, long v) { put16(g, o + lo, (int) v); if (b64) put16(g, o + hi, (int) (v >>> 16)); }
+    private void bitSet(byte[] b, long i) { b[(int) (i / 8)] |= (byte) (1 << (i % 8)); }
+    private long zeros(byte[] b, long n) { long z = 0; for (long i = 0; i < n; i++) if ((b[(int) (i / 8)] >> (i % 8) & 1) == 0) z++; return z; }
+
+    /** checksum do descritor de grupo: metadata_csum = crc32c(seed, grupo, descritor) & 0xFFFF; gdt_csum = crc16 do uninit_bg. */
+    private int extDescCsum(byte[] g, int o, int ds, long grupo, boolean csum, byte[] uuid, int seed) {
+        byte[] d = java.util.Arrays.copyOfRange(g, o, o + ds);
+        put16(d, 30, 0);
+        byte[] n = new byte[4];
+        put32(n, 0, (int) grupo);
+        if (csum) return crc32cRaw(crc32cRaw(seed, n, 0, 4), d, 0, ds) & 0xFFFF;
+        int c = crc16(crc16(crc16(0xFFFF, uuid, 0, 16), n, 0, 4), d, 0, 30);
+        return ds > 32 ? crc16(c, d, 32, ds - 32) : c;
+    }
+
+    /** checksum do inode (metadata_csum): crc32c(seed, numero, geracao, inode com os campos do checksum zerados) */
+    private int extInodeCsum(byte[] ino, long num, int isz, int seed) {
+        byte[] c = ino.clone();
+        boolean hi = isz > 128 && le16(c, 128) >= 4;
+        put16(c, 0x7C, 0);
+        if (hi) put16(c, 0x82, 0);
+        byte[] n = new byte[4];
+        put32(n, 0, (int) num);
+        int r = crc32cRaw(crc32cRaw(crc32cRaw(seed, n, 0, 4), c, 100, 4), c, 0, isz);
+        return hi ? r : r & 0xFFFF;
+    }
+    private int extInodeCsumLido(byte[] ino, int isz) { return le16(ino, 0x7C) | (isz > 128 && le16(ino, 128) >= 4 ? le16(ino, 0x82) << 16 : 0); }
+    private void extInodeCsumGrava(byte[] ino, long num, int isz, int seed) {
+        int c = extInodeCsum(ino, num, isz, seed);
+        put16(ino, 0x7C, c);
+        if (isz > 128 && le16(ino, 128) >= 4) put16(ino, 0x82, c >>> 16);
+    }
+
+    private static final int[] CRC32C_T = new int[256];
+    static {
+        for (int i = 0; i < 256; i++) {
+            int c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? (c >>> 1) ^ 0x82F63B78 : c >>> 1;
+            CRC32C_T[i] = c;
+        }
+    }
+
+    /** crc32c "cru" do kernel (sem inverter no fim), como o ext4 usa: semente -1 (~0) ou o s_checksum_seed. */
+    private int crc32cRaw(int crc, byte[] b, int o, int n) {
+        for (int i = o; i < o + n; i++) crc = CRC32C_T[(crc ^ b[i]) & 0xFF] ^ (crc >>> 8);
+        return crc;
+    }
+
     /**
      * maximum a.vhdx#N MB: muda so a particao N e o FS para MB. Aumentar (NTFS/ReFS) usa o espaco livre logo depois
      * dela; diminuir so NTFS (ReFS nao reduz). diskpart: attach vdisk (confere se o disco apareceu), extend size= ou
      * shrink querymax + shrink desired= minimum=, detach vdisk.
      */
     private void estender(String caminho, int num, long max, String rotulo) throws Exception {
+        if (ehExt(caminho, num)) { crescerExt(caminho, num, max, rotulo); return; }   // ext2/3/4: em Java, sem diskpart
         // le o VHDX desmontado (ou o disco fisico), sem gravar nada
         boolean fisico = caminho.matches("\\d+");
         var v = dispositivo(caminho, false);
@@ -46158,7 +46493,7 @@ class Particao {
             if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
             p = v.particao(num);
             Object[] fs = v.fsInfo(p);
-            if (fs == null) throw new Exception("a particao #" + num + " nao e NTFS nem ReFS. Particoes:\n" + v.descreverParticoes());
+            if (fs == null) throw new Exception("a particao #" + num + " nao e NTFS, ReFS nem ext2/ext3/ext4. Particoes:\n" + v.descreverParticoes());
             fsNome = (String) fs[0];
             if (!fsNome.equals("NTFS") && !fsNome.equals("ReFS"))
                 throw new Exception("a particao #" + num + " e " + fsNome + ": o diskpart so estende NTFS e ReFS.");
@@ -61136,7 +61471,8 @@ Exemplos...
             y par resize a.vhdx#1 max
             y par resize a.vhdx 3000
             obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
-            obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N), que usa o diskpart
+            obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N) NTFS/ReFS, que usa o diskpart
+            obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; so aumenta (diminuir da erro); o FS tem que estar limpo (e2fsck -f)
             obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
             # detalhe: refs nao aceita diminuicao de particao,
             #                                      nesses casos faça a copia com wimlib(ele consegue copiar o windows corretamente)
