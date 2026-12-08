@@ -44698,6 +44698,7 @@ class Particao {
                         obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
                         obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N) NTFS/ReFS, que usa o diskpart
                         obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; so aumenta (diminuir da erro); o FS tem que estar limpo (e2fsck -f)
+                              ext4 sem resize_inode que passa do limite da GDT (16 GB com bloco de 4 KB e sem 64bit) vira meta_bg, como no resize online do kernel
                         obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
                         # detalhe: refs nao aceita diminuicao de particao,
                         #                                      nesses casos faça a copia com wimlib(ele consegue copiar o windows corretamente)
@@ -46199,7 +46200,10 @@ class Particao {
      * eles: recusa e diz o maximo). Checksums: metadata_csum (crc32c) ou gdt_csum/uninit_bg (crc16).
      * Tudo e lido e validado antes; antes.rodar() (a GPT) e a primeira gravacao. Ordem: area nova (grupos novos), bitmap
      * do ultimo grupo antigo, copias da GDT e do superbloco, resize_inode, GDT primaria e por ultimo o superbloco primario.
-     * Recusa (sem gravar nada) FS sujo, com journal pendente ou com feature nao tratada (meta_bg, bigalloc, mmp...).
+     * meta_bg: o descritor de cada "meta grupo" (os grupos de um bloco da GDT) fica no 1o, 2o e ultimo grupo dele. Se a GDT
+     * nao couber e nao houver resize_inode, o FS vira meta_bg (s_first_meta_bg = blocos da GDT antiga), como o kernel faz
+     * no resize online: a parte antiga nao muda e os grupos novos levam os proprios descritores.
+     * Recusa (sem gravar nada) FS sujo, com journal pendente ou com feature nao tratada (bigalloc, mmp...).
      * Retorna {blocos antes, blocos depois, tamanho do bloco} ou null se o FS nao cresce (nada gravado).
      */
     private long[] extCrescer(long off, long bytes, String fsNome, Passo antes) throws Exception {
@@ -46212,10 +46216,10 @@ class Particao {
         long compat = u32(sb, 92), incompat = u32(sb, 96), ro = u32(sb, 100);
         var nao = new java.util.ArrayList<String>();
         long[][] recusa = {
-            {96, 0x4}, {96, 0x1}, {96, 0x8}, {96, 0x10}, {96, 0x100},
+            {96, 0x4}, {96, 0x1}, {96, 0x8}, {96, 0x100},
             {100, 0x80}, {100, 0x200}, {100, 0x800}, {100, 0x10000},
             {92, 0x100}, {92, 0x200}};
-        String[] nomes = {"needs_recovery (journal com transacoes pendentes)", "compression", "journal_dev", "meta_bg", "mmp",
+        String[] nomes = {"needs_recovery (journal com transacoes pendentes)", "compression", "journal_dev", "mmp",
             "snapshot", "bigalloc", "replica", "orphan_present", "exclude_bitmap", "sparse_super2"};
         for (int i = 0; i < recusa.length; i++)
             if (((recusa[i][0] == 96 ? incompat : recusa[i][0] == 100 ? ro : compat) & recusa[i][1]) != 0) nao.add(nomes[i]);
@@ -46229,7 +46233,9 @@ class Particao {
         if ((estado & 1) == 0 || (estado & 2) != 0)
             throw new Exception("o " + fsNome + " nao foi desmontado limpo ou tem erros: rode e2fsck -f nele antes.");
         boolean b64 = (incompat & 0x80) != 0, csum = (ro & 0x400) != 0, gdtCsum = !csum && (ro & 0x10) != 0;
-        boolean sparse = (ro & 0x1) != 0, resizeIno = (compat & 0x10) != 0;
+        boolean sparse = (ro & 0x1) != 0, resizeIno = (compat & 0x10) != 0, metaBg = (incompat & 0x10) != 0;
+        long firstMeta = metaBg ? u32(sb, 0x104) : 0;
+        if (metaBg && resizeIno) throw new Exception("o " + fsNome + " tem meta_bg e resize_inode juntos: nada foi alterado.");
         byte[] uuid = java.util.Arrays.copyOfRange(sb, 104, 120);
         int seed = (incompat & 0x2000) != 0 ? le32(sb, 0x270) : crc32cRaw(-1, uuid, 0, 16);
         if (csum && crc32cRaw(-1, sb, 0, 0x3FC) != le32(sb, 0x3FC))
@@ -46251,26 +46257,37 @@ class Particao {
         long nb = bytes / B;
         if (!b64 || resizeIno) nb = Math.min(nb, 0xFFFFFFFFL);           // sem 64bit (e o resize_inode) o bloco e de 32 bits
         long nng = 0, gdtN = 0, resvN = 0;
+        boolean virouMeta = false;
         for (int i = 0; i < 3; i++) {
             nng = Math.ceilDiv(nb - first, bpg);
             gdtN = Math.ceilDiv(nng * ds, B);
-            if (gdtN > gdtA + resv) {
-                long maxMb = (first + (gdtA + resv) * porBloco * bpg) * B / MiB;
-                throw new Exception("o " + fsNome + " so cresce ate uns " + maxMb + " MB: a tabela de grupos (GDT) precisaria de " + gdtN
-                        + " blocos e so tem " + gdtA + (resizeIno ? " + " + resv + " reservados (resize_inode)" : " (sem resize_inode)")
-                        + ". Use um tamanho ate " + maxMb + " MB.");
+            if (!metaBg && gdtN > gdtA + resv) {
+                if (resizeIno) {                                       // os reservados acabaram: converter exigiria tirar o resize_inode
+                    long maxMb = (first + (gdtA + resv) * porBloco * bpg) * B / MiB;
+                    throw new Exception("o " + fsNome + " so cresce ate uns " + maxMb + " MB: a tabela de grupos (GDT) precisaria de " + gdtN
+                            + " blocos e so tem " + gdtA + " + " + resv + " reservados (resize_inode). Use um tamanho ate " + maxMb + " MB.");
+                }
+                metaBg = virouMeta = true;                             // sem resize_inode: vira meta_bg (a GDT antiga fica onde esta)
+                firstMeta = gdtA;
             }
-            resvN = resv - Math.max(0, gdtN - gdtA);
+            resvN = metaBg ? 0 : resv - Math.max(0, gdtN - gdtA);
             long g = nng - 1, resto = nb - first - g * bpg;
-            if (nng > ng && resto < (temSb.test(g) ? 1 + gdtN + resvN : 0) + 2 + itb + 50) { nb = first + g * bpg; continue; }
+            if (nng > ng && resto < extCabeca(g, sparse, metaBg, firstMeta, gdtN, resvN, porBloco) + 2 + itb + 50) { nb = first + g * bpg; continue; }
             break;                                                         // (ultimo grupo pequeno demais: sai, como o mke2fs)
         }
+        final boolean meta = metaBg;
+        final long fMeta = firstMeta, gdtNf = gdtN, resvNf = resvN;
+        final long velhos = meta ? fMeta : gdtN;                         // blocos da GDT no formato antigo (logo apos o superbloco)
+        java.util.function.LongUnaryOperator cabeca = g -> extCabeca(g, sparse, meta, fMeta, gdtNf, resvNf, porBloco);
+        // bloco m da GDT: formato antigo = logo apos o superbloco do grupo 0; meta_bg = no 1o grupo do meta grupo m
+        java.util.function.LongUnaryOperator gdtLoc = m -> m < velhos ? first + 1 + m
+                : first + m * porBloco * bpg + (temSb.test(m * porBloco) ? 1 : 0);
         if (nb <= blocos) return null;
         if (inodes + (nng - ng) * ipg > 0xFFFFFFFFL) throw new Exception("o " + fsNome + " passaria de 2^32 inodes: nada foi alterado.");
 
         // ---------------------------------------------------------------- GDT (le e confere)
         byte[] gd = new byte[Math.toIntExact(gdtN * B)];
-        ler(off + (first + 1) * B, gd, 0, (int) (gdtA * B));
+        for (long m = 0; m < gdtA; m++) ler(off + gdtLoc.applyAsLong(m) * B, gd, (int) (m * B), B);
         if (csum || gdtCsum)
             for (long g = 0; g < ng; g++)
                 if (extDescCsum(gd, (int) (g * ds), ds, g, csum, uuid, seed) != le16(gd, (int) (g * ds) + 30))
@@ -46285,7 +46302,7 @@ class Particao {
             bmU = new byte[B];
             int flags = le16(gd, oU + 18);
             if ((flags & 0x2) != 0) {                      // BLOCK_UNINIT: o bitmap nao existe no disco; monta como o kernel
-                if (temSb.test(gU)) for (long b = 0; b < 1 + gdtN + resvN; b++) bitSet(bmU, b);
+                for (long b = 0; b < cabeca.applyAsLong(gU); b++) bitSet(bmU, b);
                 for (long h = 0; h < ng; h++) {
                     int o = (int) (h * ds);
                     long[] m = {d32(gd, o, 0, 0x20, b64), d32(gd, o, 4, 0x24, b64)};
@@ -46316,7 +46333,7 @@ class Particao {
         for (long g = ng; g < nng; g++) {
             int o = (int) (g * ds);
             long ini = first + g * bpg, tamG = Math.min(bpg, nb - ini);
-            long pos = ini + (temSb.test(g) ? 1 + gdtN + resvN : 0), usado = pos + 2 + itb - ini;
+            long pos = ini + cabeca.applyAsLong(g), usado = pos + 2 + itb - ini;
             dPut32(gd, o, 0, 0x20, b64, pos);
             dPut32(gd, o, 4, 0x24, b64, pos + 1);
             dPut32(gd, o, 8, 0x28, b64, pos + 2);
@@ -46346,6 +46363,7 @@ class Particao {
         put32(sb, 0, (int) (inodes + (nng - ng) * ipg));
         put32(sb, 16, (int) livresI);
         if (resizeIno) put16(sb, 0xCE, (int) resvN);
+        if (virouMeta) { put32(sb, 96, (int) (incompat | 0x10)); put32(sb, 0x104, (int) fMeta); }
 
         // ---------------------------------------------------------------- resize_inode (inode 7), como o resize2fs
         byte[] inoR = null, dind = null;
@@ -46391,36 +46409,52 @@ class Particao {
             if (csum) put32(c, 0x3FC, crc32cRaw(-1, c, 0, 0x3FC));
             return c;
         };
+        // GDT do grupo g: formato antigo = os blocos "velhos" (e os reservados zerados, so em grupo novo) logo apos a copia do
+        // superbloco; meta_bg = o bloco do meta grupo dele, se g for o 1o, 2o ou ultimo do meta grupo
+        long[] gAtual = new long[1];
+        Passo gdtDoGrupo = () -> {
+            long g = gAtual[0], ini = first + g * bpg, sbB = temSb.test(g) ? 1 : 0;
+            if (!meta || g / porBloco < fMeta) {
+                if (sbB == 0) return;
+                gravar(off + (ini + 1) * B, gd, 0, (int) (velhos * B));
+                if (g >= ng) for (long k = 0; k < resvNf; k++) gravar(off + (ini + 1 + velhos + k) * B, z, 0, B);
+            } else if (cabeca.applyAsLong(g) > sbB) {
+                gravar(off + (ini + sbB) * B, gd, (int) (g / porBloco * B), B);
+            }
+        };
         for (long g = ng; g < nng; g++) {                              // area nova: nada do FS antigo e tocado
             int o = (int) (g * ds);
             long ini = first + g * bpg, tab = off + d32(gd, o, 8, 0x28, b64) * B;
             for (long x = 0; x < itb * B; x += z.length) gravar(tab + x, z, 0, (int) Math.min(z.length, itb * B - x));
             gravar(off + d32(gd, o, 0, 0x20, b64) * B, bmNovos.get(g), 0, B);
             gravar(off + d32(gd, o, 4, 0x24, b64) * B, bmI, 0, B);
-            if (temSb.test(g)) {
-                gravar(off + ini * B, sbDoGrupo.apply(g), 0, 1024);
-                gravar(off + (ini + 1) * B, gd, 0, gd.length);
-                for (long k = 0; k < resvN; k++) gravar(off + (ini + 1 + gdtN + k) * B, z, 0, B);
-            }
+            if (temSb.test(g)) gravar(off + ini * B, sbDoGrupo.apply(g), 0, 1024);
+            gAtual[0] = g; gdtDoGrupo.rodar();
         }
         if (bmU != null) gravar(off + d32(gd, oU, 0, 0x20, b64) * B, bmU, 0, B);
-        for (long g = 1; g < ng; g++)
-            if (temSb.test(g)) {
-                long ini = first + g * bpg;
-                gravar(off + (ini + 1) * B, gd, 0, gd.length);
-                gravar(off + ini * B, sbDoGrupo.apply(g), 0, 1024);
-            }
+        for (long g = 1; g < ng; g++) {
+            gAtual[0] = g; gdtDoGrupo.rodar();
+            if (temSb.test(g)) gravar(off + (first + g * bpg) * B, sbDoGrupo.apply(g), 0, 1024);
+        }
         if (resizeIno) {
             for (Object[] r : reservados) gravar(off + (Long) r[0] * B, (byte[]) r[1], 0, B);
             gravar(off + dindBlk * B, dind, 0, B);
             gravar(inoOff, inoR, 0, isz);
         }
-        gravar(off + (first + 1) * B, gd, 0, gd.length);
+        gAtual[0] = 0; gdtDoGrupo.rodar();
         gravar(off + 1024, sbDoGrupo.apply(0), 0, 1024);
         return new long[]{blocos, nb, B};
     }
 
     private long u32(byte[] b, int o) { return le32(b, o) & 0xFFFFFFFFL; }
+
+    /** Blocos do inicio do grupo g ocupados por copia do superbloco + GDT (+ reservados), como o ext2fs_super_and_bgd_loc. */
+    private long extCabeca(long g, boolean sparse, boolean meta, long firstMeta, long gdt, long resv, long porBloco) {
+        long sbB = g == 0 || !sparse || ext4Sb(g) ? 1 : 0;
+        if (!meta || g / porBloco < firstMeta) return sbB == 0 ? 0 : 1 + (meta ? firstMeta : gdt + resv);
+        long r = g % porBloco;
+        return sbB + (r == 0 || r == 1 || r == porBloco - 1 ? 1 : 0);
+    }
     /** campo do descritor de grupo: lo (32 bits) + hi (32 bits, so com 64bit) */
     private long d32(byte[] g, int o, int lo, int hi, boolean b64) { return u32(g, o + lo) | (b64 ? u32(g, o + hi) << 32 : 0); }
     private void dPut32(byte[] g, int o, int lo, int hi, boolean b64, long v) { put32(g, o + lo, (int) v); if (b64) put32(g, o + hi, (int) (v >>> 32)); }
@@ -61473,6 +61507,7 @@ Exemplos...
             obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
             obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N) NTFS/ReFS, que usa o diskpart
             obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; so aumenta (diminuir da erro); o FS tem que estar limpo (e2fsck -f)
+                  ext4 sem resize_inode que passa do limite da GDT (16 GB com bloco de 4 KB e sem 64bit) vira meta_bg, como no resize online do kernel
             obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
             # detalhe: refs nao aceita diminuicao de particao,
             #                                      nesses casos faça a copia com wimlib(ele consegue copiar o windows corretamente)
