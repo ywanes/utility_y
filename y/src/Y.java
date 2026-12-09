@@ -1,9 +1,12 @@
 /*
-    curl https://www.datanucleus.org/downloads/maven2/oracle/ojdbc6/11.2.0.3/ojdbc6-11.2.0.3.jar > ojdbc6.jar
-    curl https://repo.clojars.org/com/microsoft/sqljdbc4/3.0/sqljdbc4-3.0.jar > sqljdbc4-3.0.jar
-    curl http://121.42.227.72:8081/nexus/content/groups/public/mysql/mysql-connector-java/8.0.26/mysql-connector-java-8.0.26.jar > mysql-connector-java-8.0.26.jar
-    curl https://ufpr.dl.sourceforge.net/project/jsch/jsch.jar/0.1.55/jsch-0.1.55.jar > jsch-0.1.55.jar
-    curl https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/Y.java > Y.java
+
+
+    curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/ojdbc6.jar" -o ojdbc6.jar
+    curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/sqljdbc4-3.0.jar" -o sqljdbc4-3.0.jar
+    curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/mysql-connector-java-8.0.26.jar" -o mysql-connector-java-8.0.26.jar
+    curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/postgresql-42.7.5.jar" -o postgresql-42.7.5.jar
+    curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/jsch-0.1.55.jar" -o jsch-0.1.55.jar
+    curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/Y.java" -o Y.java
     javac -encoding UTF-8 -cp ojdbc6.jar:sqljdbc4-3.0.jar:mysql-connector-java-8.0.26.jar:jsch-0.1.55.jar:. Y.java
     javac -encoding UTF-8 -cp ojdbc6.jar;sqljdbc4-3.0.jar;mysql-connector-java-8.0.26.jar;jsch-0.1.55.jar;. Y.java
     alias y='java -Dfile.encoding=UTF-8 -cp /opt/y:/opt/y/ojdbc6.jar:/opt/y/sqljdbc4-3.0.jar:/opt/y/mysql-connector-java-8.0.26.jar:/opt/y/jsch-0.1.55.jar:. Y'
@@ -5391,7 +5394,7 @@ cat buffer.log
 
     public Connection loadJar_getConnection(String url, String user, String password) throws Exception{
         if ( url.startsWith("jdbc:postgresql:") )
-            return loadJar_getConnection("postgresql-42.7.5.jar", "org.postgresql.Driver", "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar", url, user, password);
+            return loadJar_getConnection("postgresql-42.7.5.jar", "org.postgresql.Driver", "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/postgresql-42.7.5.jar", url, user, password);
         return null;
     }
     public Connection loadJar_getConnection(String jar, String className, String indexOfdown, String url, String user, String password) throws Exception{
@@ -5548,9 +5551,9 @@ cat buffer.log
             //System.out.println(e.toString());
             /*
             if ( isWindows() )
-                System.err.println("warming... comando pendente!!\ncurl \"https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar\" > \"c:\\y\\postgresql-42.7.5.jar\"");
+                System.err.println("warming... comando pendente!!\ncurl \"https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/postgresql-42.7.5.jar\" > \"c:\\y\\postgresql-42.7.5.jar\"");
             else
-                System.err.println("warming... comando pendente!!\ncurl https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar > /opt/y/postgresql-42.7.5.jar");
+                System.err.println("warming... comando pendente!!\ncurl https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/postgresql-42.7.5.jar > /opt/y/postgresql-42.7.5.jar");
             */
         }                
     }	

@@ -49,12 +49,12 @@ $NewPATH = ("%JAVA_HOME%\bin;c:\programFiles\java\graalvm-jdk-21\bin;c:\programF
 New-Item c:/y -ItemType Directory -ea 0
 cd c:/y
 
-curl.exe -L "https://www.datanucleus.org/downloads/maven2/oracle/ojdbc6/11.2.0.3/ojdbc6-11.2.0.3.jar" -o ojdbc6.jar
-curl.exe -L "https://repo.clojars.org/com/microsoft/sqljdbc4/3.0/sqljdbc4-3.0.jar" -o sqljdbc4-3.0.jar
-curl.exe -L "https://adams.cms.waikato.ac.nz/nexus/repository/public/mysql/mysql-connector-java/8.0.26/mysql-connector-java-8.0.26.jar" -o mysql-connector-java-8.0.26.jar
-curl.exe -L "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar" -o postgresql-42.7.5.jar
-curl.exe -L "https://repo1.maven.org/maven2/com/jcraft/jsch/0.1.55/jsch-0.1.55.jar" -o jsch-0.1.55.jar
-curl.exe -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/Y.java" -o Y.java
+curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/ojdbc6.jar" -o ojdbc6.jar
+curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/sqljdbc4-3.0.jar" -o sqljdbc4-3.0.jar
+curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/mysql-connector-java-8.0.26.jar" -o mysql-connector-java-8.0.26.jar
+curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/postgresql-42.7.5.jar" -o postgresql-42.7.5.jar
+curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/jsch-0.1.55.jar" -o jsch-0.1.55.jar
+curl -L "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/Y.java" -o Y.java
 
 c:\programFiles\java\graalvm-jdk-21\bin\javac.exe -encoding UTF-8 -cp "ojdbc6.jar;sqljdbc4-3.0.jar;mysql-connector-java-8.0.26.jar;postgresql-42.7.5.jar;jsch-0.1.55.jar;." Y.java
 
