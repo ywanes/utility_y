@@ -440,7 +440,7 @@ while (true) {
   if (saldo <= 0 && !temCreditoFuturo) break;
 
   const novoSaldo = Math.max(saldo - desconto, 0);
-  console.log(`${fmt(data)}  saldo: ${saldo} -> ${novoSaldo}`);
+  console.log(`${fmt(data)}  saldo ${saldo} -> ${novoSaldo}`);
   saldo = novoSaldo;
 
   data.setDate(data.getDate() + 14);
@@ -449,25 +449,25 @@ while (true) {
 
 
 
-2026-02-04  saldo: 0 -> 0
+2026-02-04  saldo 0 -> 0
 2026-02-15  add saldo 1250 -> 1250
-2026-02-18  saldo: 1250 -> 1000
+2026-02-18  saldo 1250 -> 1000
 2026-02-25  add saldo 700 -> 1700
-2026-03-04  saldo: 1700 -> 1450
-2026-03-18  saldo: 1450 -> 1200
-2026-04-01  saldo: 1200 -> 950
+2026-03-04  saldo 1700 -> 1450
+2026-03-18  saldo 1450 -> 1200
+2026-04-01  saldo 1200 -> 950
 2026-04-13  add saldo 260 -> 1210
-2026-04-15  saldo: 1210 -> 960
-2026-04-29  saldo: 960 -> 710
+2026-04-15  saldo 1210 -> 960
+2026-04-29  saldo 960 -> 710
 2026-05-11  add saldo 250 -> 960
 2026-05-13  Cida não veio
-2026-05-20  saldo: 960 -> 710
+2026-05-20  saldo 960 -> 710
 2026-06-02  add saldo 40 -> 750
-2026-06-03  saldo: 750 -> 500
+2026-06-03  saldo 750 -> 500
 2026-06-12  add saldo 30 -> 530
-2026-06-17  saldo: 530 -> 280
+2026-06-17  saldo 530 -> 280
 2026-07-01  add saldo 220 -> 500
-2026-07-01  saldo: 500 -> 250
+2026-07-01  saldo 500 -> 250
 2026-07-08  add saldo 150 -> 400
 2026-07-14  add saldo 100 -> 500
 2026-07-15  saldo 500 -> 250
@@ -486,6 +486,8 @@ while (true) {
 2026-11-03  saldo 410 -> 160
 2026-11-17  saldo 160 -> -90
 2026-11-22  add 1250 saldo -90 -> 1160
+2026-12-01  saldo 1160 -> 910
+2026-12-09  add 200 saldo 910 -> 1110
 
 */
 		
