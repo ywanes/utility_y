@@ -44727,8 +44727,9 @@ class Particao {
                         y par -modoVhdx win11_refs.vhdx -fromVhdx win11_ntfs.vhdx -refs -usuario base -senha base
                     # tira o SID do windows de um vhdx (cada copia gera o seu SID no primeiro boot)
                         y par tiraSid c:\\tmp\\a.vhdx
-                        obs: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
-                        obs2: depois disso nao de boot no modelo; de boot so nas copias
+                        obs: DESLIGUE O ANTI VIRUS ANTES
+                        obs2: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
+                        obs3: depois disso nao de boot no modelo; de boot so nas copias
                     # convert - extensoes(aceita a mesma extensao podendo enxugar)
                         y par convert a.vhdx b.raw            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
                         y par convert a.vhdx b.img            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
@@ -63762,8 +63763,9 @@ Exemplos...
             y par -modoVhdx win11_refs.vhdx -fromVhdx win11_ntfs.vhdx -refs -usuario base -senha base
         # tira o SID do windows de um vhdx (cada copia gera o seu SID no primeiro boot)
             y par tiraSid c:\\tmp\\a.vhdx
-            obs: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
-            obs2: depois disso nao de boot no modelo; de boot so nas copias
+            obs: DESLIGUE O ANTI VIRUS ANTES
+            obs2: o vhdx precisa estar desanexado e o windows dele desligado limpo (shutdown /s /t 0); usa a letra T:
+            obs3: depois disso nao de boot no modelo; de boot so nas copias
         # convert - extensoes(aceita a mesma extensao podendo enxugar)
             y par convert a.vhdx b.raw            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
             y par convert a.vhdx b.img            # raw   dinamico: arquivo esparso (o vazio nao ocupa disco)
