@@ -56579,19 +56579,13 @@ exit 0
                 java.nio.file.Files.createDirectories(dest);
                 java.nio.file.Files.writeString(dest.resolve("config.txt"), "marcador=" + txt(marc) + "\r\noriginal=" + original + "\r\n");
                 var arqs = listar();
-                for (var c : arqs) {
-                    if (ignorado(c)) continue;
-                    byte[] cab;
-                    try {
-                        if (java.nio.file.Files.size(c) < 16) continue;
-                        cab = cabecalho(c);
-                    } catch (java.io.IOException e) {
-                        continue;   // sem leitura (ACL): o laco de baixo passa para o primeiro boot
-                    }
-                    if (cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f' && u32(cab, 4) != u32(cab, 8)) throw new IllegalStateException("hive sujo: " + c);
-                }
+                System.out.println(arqs.size() + " arquivos listados");
                 if (!java.util.Arrays.equals(sid, marc)) System.out.println("O SID sera TIRADO. Cada copia gera o seu no primeiro boot. NAO de boot no modelo depois.");
+                // so abre o que o arquivo() pode tratar (hive, SQLite, texto, Tasks); o resto nem e aberto
+                int i = 0;
                 for (var c : arqs) {
+                    if (++i % 500 == 0) System.out.print("\r  " + i + "/" + arqs.size());
+                    if (!tratavel(c)) continue;
                     try {
                         arquivo(c);
                     } catch (java.nio.file.AccessDeniedException e) {
@@ -56604,6 +56598,7 @@ exit 0
                         avisos.add(c + ": " + e.getMessage());
                     }
                 }
+                System.out.println("\r  " + arqs.size() + "/" + arqs.size());
                 renomear();
                 System.out.println("Hives: " + nHives + ", arquivos: " + nArq + ", renomeados: " + nRen + (nAdiados > 0 ? ", para o primeiro boot: " + nAdiados : "") + "  (as permissoes sao corrigidas no primeiro boot)");
             }
@@ -56633,6 +56628,18 @@ exit 0
             for (var s : ignorar) if (n.endsWith(s)) return true;
             return false;
         }
+        // o que o arquivo() pode tratar: sem extensao (hives do config, SQLite como History/Cookies), .dat/.hve (hives),
+        // SQLite, os textos da lista e tudo em System32\Tasks
+        boolean tratavel(java.nio.file.Path c) {
+            var n = c.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+            if (!n.contains(".")) return true;
+            for (var e : new String[]{".dat", ".hve", ".db", ".sqlite", ".sqlite3", ".db3"}) if (n.endsWith(e)) return true;
+            for (var e : texto) if (n.endsWith(e)) return true;
+            return c.toString().replace('\\', '/').toLowerCase(java.util.Locale.ROOT).contains("/system32/tasks/");
+        }
+        // pastas de cache (navegadores, shaders, INetCache): muitos arquivos, sem hive nem SID
+        final java.util.Set<String> caches = java.util.Set.of("cache", "cache_data", "code cache", "gpucache", "dawncache",
+                "dawngraphitecache", "dawnwebgpucache", "grshadercache", "shadercache", "inetcache");
         java.util.List<java.nio.file.Path> listar() throws Exception {
             var lista = new java.util.LinkedHashSet<java.nio.file.Path>();
             for (var pasta : pastas) {
@@ -56640,7 +56647,8 @@ exit 0
                 if (!java.nio.file.Files.isDirectory(topo)) continue;
                 java.nio.file.Files.walkFileTree(topo, new java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
                     public java.nio.file.FileVisitResult preVisitDirectory(java.nio.file.Path d, java.nio.file.attribute.BasicFileAttributes a) {
-                        return reparse(d) || d.equals(dest) ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
+                        var n = d.getFileName() == null ? "" : d.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                        return caches.contains(n) || reparse(d) || d.equals(dest) ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
                     }
                     public java.nio.file.FileVisitResult visitFile(java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
                         if (a.isRegularFile() && !reparse(f)) lista.add(f);
@@ -56648,6 +56656,9 @@ exit 0
                     }
                     public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
                         return java.nio.file.FileVisitResult.CONTINUE;
+                    }
+                    public java.nio.file.FileVisitResult postVisitDirectory(java.nio.file.Path d, java.io.IOException e) {
+                        return java.nio.file.FileVisitResult.CONTINUE;   // erro no meio da leitura da pasta: segue
                     }
                 });
             }
@@ -56658,6 +56669,10 @@ exit 0
             var n = c.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
             byte[] cab = cabecalho(c);
             boolean hive = cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f';
+            if (hive && u32(cab, 4) != u32(cab, 8)) {
+                avisos.add(raiz.relativize(c) + ": hive sujo, nao mexi (ligue e desligue o Windows com shutdown /s /t 0 e rode de novo)");
+                return;
+            }
             boolean sqlite = new String(cab, java.nio.charset.StandardCharsets.ISO_8859_1).equals("SQLite format 3\0");
             boolean ese = (cab[4] & 255) == 0xEF && (cab[5] & 255) == 0xCD && (cab[6] & 255) == 0xAB && (cab[7] & 255) == 0x89;
             boolean txt = c.toString().replace('\\', '/').toLowerCase(java.util.Locale.ROOT).contains("/system32/tasks/");
@@ -56695,6 +56710,9 @@ exit 0
                 }
                 public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
                     return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                public java.nio.file.FileVisitResult postVisitDirectory(java.nio.file.Path d, java.io.IOException e) {
+                    return java.nio.file.FileVisitResult.CONTINUE;   // erro no meio da leitura da pasta: segue
                 }
             });
             nomes.sort((x, y) -> y.getNameCount() - x.getNameCount());
@@ -56750,6 +56768,9 @@ exit 0
                 }
                 public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
                     return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                public java.nio.file.FileVisitResult postVisitDirectory(java.nio.file.Path d, java.io.IOException e) {
+                    return java.nio.file.FileVisitResult.CONTINUE;   // erro no meio da leitura da pasta: segue
                 }
             });
             if (achados.size() > 1) throw new IllegalStateException("o modelo ja tem o marcador, mas sobraram nomes com mais de um SID: " + achados);
