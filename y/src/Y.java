@@ -45368,6 +45368,9 @@ class Particao {
             if (d.fisico) d.abrirBruto("\\\\.\\PhysicalDrive" + spec, "Disco " + spec, w);
             else if (s.endsWith(".vhdx")) d.abrirVhdx(spec, w);
             else if (s.endsWith(".vhd")) d.abrirVhd(spec, w);
+            else if (s.endsWith(".qcow2")) d.abrirQcow2(spec, w);
+            else if (s.endsWith(".vdi")) d.abrirVdi(spec, w);
+            else if (s.endsWith(".vmdk")) d.abrirVmdk(spec, w);
             else if (s.endsWith(".img") || s.endsWith(".raw")) d.abrirBruto(spec, spec, w);
             else throw new Exception("dispositivo invalido: " + spec);
             d.lerTabela();
@@ -45431,6 +45434,9 @@ class Particao {
 
     /** Le do disco "logico" (no VHDX traduz pelo BAT; bloco nao alocado vale zero). */
     private void ler(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        if (qcow2) { lerQcow2(off, buf, pos, len); return; }
+        if (vdi) { lerVdi(off, buf, pos, len); return; }
+        if (vmdk) { lerVmdk(off, buf, pos, len); return; }
         if (!vhdx) {
             if (fisico && (off % setor != 0 || len % setor != 0)) {      // disco fisico so le setores inteiros
                 long ini = off / setor * setor;
@@ -45458,6 +45464,9 @@ class Particao {
 
     /** Grava no disco "logico" (no VHDX aloca blocos sob demanda; zeros em bloco livre nao ocupam espaco). */
     private void gravar(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        if (qcow2) { gravarQcow2(off, buf, pos, len); return; }
+        if (vdi) { gravarVdi(off, buf, pos, len); return; }
+        if (vmdk) { gravarVmdk(off, buf, pos, len); return; }
         if (canal != null) {
             if (off % setor != 0 || len % setor != 0) {               // disco fisico so grava setores inteiros: le, troca, grava
                 long ini = off / setor * setor;
@@ -46191,6 +46200,2113 @@ class Particao {
         } finally { v.fechar(); }
     }
 
+    // ---- resize de FAT32 (cresce e encolhe), em Java: sem diskpart e sem format do Windows
+
+    /** A particao N de arq e FAT32? (o resize dela e em Java, sem diskpart) */
+    private boolean ehFat(String arq, int num) {
+        try {
+            var d = dispositivo(arq, false);
+            try { return d.temGpt && d.fsInfo(d.particao(num)) != null && d.fsInfo(d.particao(num))[0].equals("FAT32"); }
+            finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /**
+     * resize a.vhd#N MB|max com FAT32: cresce e encolhe, em Java (sem diskpart e sem Administrador, menos disco fisico).
+     * A entrada N da GPT vai ate o novo fim e o FS e ajustado por fatResize. Aumentar usa o espaco livre logo depois da
+     * particao; diminuir nao precisa de espaco (mas o FAT32 tem o minimo de 65525 clusters e os dados tem que caber).
+     */
+    private void resizeFat(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            Object[] fs = v.fsInfo(p);
+            if (fs == null || !fs[0].equals("FAT32")) throw new Exception("a particao #" + num + " nao e FAT32.");
+            long tam = pTam(p), fimP = pOff(p) + tam, limite = (v.gptUltimo + 1) * v.setor;
+            boolean outraDepois = false;
+            for (Object[] q : v.particoes())
+                if (pOff(q) >= fimP && pOff(q) < limite) { limite = pOff(q); outraDepois = true; }
+            long livre = Math.max(0, limite - fimP);
+            long novo = (max < 0 ? tam + livre : max * MiB) / v.setor * v.setor;
+            if (novo == tam) throw new Exception("a particao #" + num + " ja tem " + mb(tam) + ".");
+            if (novo > tam && novo - tam > livre)
+                throw new Exception(livre < MiB
+                        ? "nao ha espaco livre logo depois da particao #" + num + (outraDepois ? " (ha outra particao depois dela)."
+                            : v.fisico ? " (fim do disco)." : "; aumente o disco antes (resize " + new java.io.File(caminho).getName() + " MB).")
+                        : "nao cabe: " + max + " MB, mas a particao #" + num + " so pode ir ate " + (tam + livre) / MiB + " MB.");
+            long[] r = v.fatResize(pOff(p), novo, () -> {
+                put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novo) / v.setor - 1);
+                v.escreverGpt();
+            });
+            System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", FAT32 " + r[0] + " -> " + r[1]
+                    + " clusters (em Java, sem diskpart)");
+        } finally { v.fechar(); }
+    }
+
+    /**
+     * resize FAT32 em off para novoBytes, em Java (sem diskpart): cresce e encolhe.
+     * Crescer: se os clusters novos nao cabem na FAT atual, a FAT aumenta e toda a regiao de dados e deslocada para
+     * frente (os numeros de cluster nao mudam, so o offset dos dados). Encolher: mantem a geometria e realoca os
+     * clusters usados que ficam acima do novo fim para clusters livres antes dele (falha se nao couberem), remapeando
+     * a FAT e todos os campos de cluster dos diretorios (inclusive "." e ".."). antes.rodar() (a GPT) e chamado antes
+     * da primeira gravacao no FS. Retorna {clusters antes, clusters depois}.
+     */
+    private long[] fatResize(long off, long novoBytes, Passo antes) throws Exception {
+        byte[] bpb = new byte[setor];
+        ler(off, bpb, 0, setor);
+        if (le16(bpb, 510) != 0xAA55) throw new Exception("FAT32: assinatura 0x55AA do boot nao encontrada.");
+        if (le16(bpb, 11) != setor) throw new Exception("FAT32: bytes por setor do BPB (" + le16(bpb, 11) + ") != " + setor + ".");
+        if (le16(bpb, 17) != 0 || le16(bpb, 22) != 0) throw new Exception("nao e FAT32 (tem raiz fixa ou FATSz16): so FAT32.");
+        int spc = bpb[13] & 0xFF, nFat = bpb[16] & 0xFF, res = le16(bpb, 14), fsinfoSec = le16(bpb, 48), backSec = le16(bpb, 50);
+        long fatsz = u32(bpb, 36), totVelho = u32(bpb, 32), raizCl = u32(bpb, 44);
+        if (spc == 0 || nFat == 0 || fatsz == 0 || res == 0) throw new Exception("BPB do FAT32 com valores invalidos.");
+        long clB = (long) spc * setor, inicioDados = res + nFat * fatsz;
+        long clVelho = (totVelho - inicioDados) / spc;                 // ultimo cluster valido = clVelho + 1
+        long totNovo = novoBytes / setor;
+        if (totNovo <= inicioDados) throw new Exception("tamanho pequeno demais para o FAT32 (nem cabe a area reservada e a FAT).");
+
+        // -------- CRESCER (ou manter): a FAT pode precisar aumentar e deslocar os dados --------
+        if (totNovo >= totVelho) {
+            long fatszN = fatsz, inicioN, clN;
+            for (int i = 0; i < 12; i++) {                             // FAT grande o bastante para os clusters que sobram
+                inicioN = res + nFat * fatszN;
+                clN = (totNovo - inicioN) / spc;
+                fatszN = Math.max(fatszN, (long) Math.ceil((clN + 2) * 4.0 / setor));
+            }
+            inicioN = res + nFat * fatszN;
+            clN = (totNovo - inicioN) / spc;
+            if (clN < 65525) throw new Exception("FAT32 precisa de 65525 clusters; esse tamanho da so " + clN + ".");
+            if (clN > 0x0FFFFFF5L) throw new Exception("clusters demais para FAT32.");
+            if (totNovo == totVelho && fatszN == fatsz) throw new Exception("o FAT32 ja ocupa a particao toda (" + mb(totVelho * setor) + ").");
+            antes.rodar();
+            long desloca = (inicioN - inicioDados) * setor;
+            if (desloca > 0) {                                        // move a regiao de dados para frente, do fim para o inicio
+                byte[] buf = new byte[BLOCO];
+                long bytesDados = clVelho * clB, orig = off + inicioDados * setor;
+                for (long pp = bytesDados; pp > 0; ) {
+                    int n = (int) Math.min(BLOCO, pp);
+                    pp -= n;
+                    ler(orig + pp, buf, 0, n);
+                    gravar(orig + desloca + pp, buf, 0, n);
+                }
+            }
+            byte[] fatV = new byte[(int) (fatsz * setor)];
+            ler(off + res * setor, fatV, 0, fatV.length);
+            byte[] fatN = new byte[(int) (fatszN * setor)];
+            System.arraycopy(fatV, 0, fatN, 0, Math.min(fatV.length, fatN.length));   // cadeias antigas intactas; resto = livre (0)
+            for (int fcopy = 0; fcopy < nFat; fcopy++) gravar(off + (res + fcopy * fatszN) * setor, fatN, 0, fatN.length);
+            put32(bpb, 36, (int) fatszN);
+            put32(bpb, 32, (int) totNovo);
+            gravar(off, bpb, 0, setor);
+            if (backSec > 0) gravar(off + backSec * setor, bpb, 0, setor);
+            fatFsinfo(off, fsinfoSec, backSec);
+            return new long[]{clVelho, clN};
+        }
+
+        // -------- ENCOLHER: geometria fixa (FAT no mesmo lugar), realoca a cauda para clusters livres --------
+        long clN = (totNovo - inicioDados) / spc;
+        if (clN < 65525) throw new Exception("FAT32 precisa de 65525 clusters; esse tamanho da so " + clN + ".");
+        long ultimoN = clN + 1;
+        byte[] fat = new byte[(int) (fatsz * setor)];
+        ler(off + res * setor, fat, 0, fat.length);
+        java.util.function.LongUnaryOperator fe = c -> le32(fat, (int) (4 * c)) & 0x0FFFFFFFL;   // entrada (28 bits)
+        var cauda = new java.util.ArrayList<Long>();                   // clusters vivos acima do novo fim (alocados ou fim de cadeia)
+        for (long c = ultimoN + 1; c <= clVelho + 1; c++) { long val = fe.applyAsLong(c); if (val >= 2 && val <= clVelho + 1 || val >= 0x0FFFFFF8L) cauda.add(c); }
+        var livres = new java.util.ArrayDeque<Long>();                 // livres antes do novo fim
+        for (long c = 2; c <= ultimoN; c++) if (fe.applyAsLong(c) == 0) livres.add(c);
+        if (cauda.size() > livres.size())
+            throw new Exception("nao cabe: o FAT32 tem " + cauda.size() + " clusters usados acima de " + mb(novoBytes)
+                    + " e so " + livres.size() + " livres abaixo. Apague arquivos ou use um tamanho maior.");
+        var mapa = new java.util.HashMap<Long, Long>();               // cluster da cauda -> destino livre
+        for (long c : cauda) mapa.put(c, livres.poll());
+        java.util.function.LongUnaryOperator loc = c -> mapa.getOrDefault(c, c);   // tradutor cluster antigo -> novo
+        antes.rodar();
+        byte[] cl = new byte[(int) clB];                              // copia os dados remapeados (destinos sao livres: nao clobbera nada vivo)
+        for (var e : mapa.entrySet()) {
+            ler(off + (inicioDados + (e.getKey() - 2) * spc) * setor, cl, 0, (int) clB);
+            gravar(off + (inicioDados + (e.getValue() - 2) * spc) * setor, cl, 0, (int) clB);
+        }
+        byte[] fatN = new byte[(int) (fatsz * setor)];                // nova FAT: 0/1 preservados; cada vivo vai para loc() com o elo traduzido
+        System.arraycopy(fat, 0, fatN, 0, 8);
+        for (long c = 2; c <= clVelho + 1; c++) {
+            long val = fe.applyAsLong(c);
+            boolean vivo = val >= 2 && val <= clVelho + 1 || val >= 0x0FFFFFF8L;
+            if (!vivo) continue;                                      // livre ou defeito: some (se cauda) ou fica 0 (se cabeca)
+            long nc = loc.applyAsLong(c), elo = val >= 0x0FFFFFF8L ? val : loc.applyAsLong(val);
+            int old = le32(fatN, (int) (4 * nc));
+            put32(fatN, (int) (4 * nc), (int) ((old & 0xF0000000) | (elo & 0x0FFFFFFFL)));
+        }
+        long raizN = loc.applyAsLong(raizCl);                         // conserta os campos de cluster dos diretorios ("." e ".." inclusos)
+        fatArrumarDir(off, inicioDados, spc, fatN, raizN, loc, new java.util.HashSet<Long>());
+        for (int fcopy = 0; fcopy < nFat; fcopy++) gravar(off + (res + fcopy * fatsz) * setor, fatN, 0, fatN.length);
+        put32(bpb, 32, (int) totNovo);
+        put32(bpb, 44, (int) raizN);
+        gravar(off, bpb, 0, setor);
+        if (backSec > 0) gravar(off + backSec * setor, bpb, 0, setor);
+        fatFsinfo(off, fsinfoSec, backSec);
+        return new long[]{clVelho, clN};
+    }
+
+    /** Percorre a cadeia de uma pasta pela FAT nova, traduz os clusters das entradas (e "."/"..") e grava as paginas mudadas. */
+    private void fatArrumarDir(long off, long inicioDados, int spc, byte[] fatN, long head,
+                               java.util.function.LongUnaryOperator loc, java.util.HashSet<Long> visto) throws Exception {
+        if (head < 2 || !visto.add(head)) return;
+        long clB = (long) spc * setor;
+        for (long c = head; c >= 2 && c < 0x0FFFFFF8L; c = le32(fatN, (int) (4 * c)) & 0x0FFFFFFFL) {
+            byte[] b = new byte[(int) clB];
+            ler(off + (inicioDados + (c - 2) * spc) * setor, b, 0, (int) clB);
+            boolean mudou = false;
+            var subs = new java.util.ArrayList<Long>();
+            for (int o = 0; o + 32 <= clB; o += 32) {
+                int m0 = b[o] & 0xFF, attr = b[o + 11] & 0xFF;
+                if (m0 == 0x00) break;                                // fim do diretorio
+                if (m0 == 0xE5 || attr == 0x0F) continue;             // apagada ou LFN (nao tem cluster)
+                long sc = ((long) le16(b, o + 20) << 16) | le16(b, o + 26), nc = loc.applyAsLong(sc);
+                if (nc != sc) { put16(b, o + 20, (int) (nc >>> 16)); put16(b, o + 26, (int) (nc & 0xFFFF)); mudou = true; }
+                if ((attr & 0x10) != 0 && b[o] != '.' && sc >= 2) subs.add(sc);   // subpasta real (ignora "." e "..")
+            }
+            if (mudou) gravar(off + (inicioDados + (c - 2) * spc) * setor, b, 0, (int) clB);
+            for (long sc : subs) fatArrumarDir(off, inicioDados, spc, fatN, loc.applyAsLong(sc), loc, visto);
+        }
+    }
+
+    /** FSInfo: marca livres e proximo livre como desconhecidos (0xFFFFFFFF); o Windows/fsck recalculam ao montar. */
+    private void fatFsinfo(long off, int fsinfoSec, int backSec) throws Exception {
+        if (fsinfoSec <= 0) return;
+        byte[] fi = new byte[setor];
+        ler(off + (long) fsinfoSec * setor, fi, 0, setor);
+        if (le32(fi, 0) == 0x41615252) {
+            put32(fi, 488, -1); put32(fi, 492, -1);
+            gravar(off + (long) fsinfoSec * setor, fi, 0, setor);
+            if (backSec > 0) gravar(off + (long) (backSec + fsinfoSec) * setor, fi, 0, setor);
+        }
+    }
+    // ==================================================================== qcow2 (leitura e escrita, com alocacao)
+
+    private static final long QC_MASK = 0x00fffffffffffe00L, QC_COPIED = 1L << 63, QC_COMPR = 1L << 62;
+    private boolean qcow2;
+    private long qcCS, qcL1Off, qcRtOff, qcRtEnt, qcRbBits, qcRbEnt;
+    private int qcL2Ent;
+    private long[] qcL1;
+
+    private static long qcBe64(byte[] b, int o) { return java.nio.ByteBuffer.wrap(b, o, 8).getLong(); }
+    private static int qcBe32(byte[] b, int o) { return java.nio.ByteBuffer.wrap(b, o, 4).getInt(); }
+    private void qcWbe64(long off, long v) throws java.io.IOException { raf.seek(off); raf.write(java.nio.ByteBuffer.allocate(8).putLong(v).array()); }
+
+    /** Abre um qcow2 (v2/v3, sem compressao, sem snapshots, sem backing/data-file externo): le o cabecalho e a tabela L1. */
+    private void abrirQcow2(String c, boolean w) throws Exception {
+        nome = c;
+        escrita = w;
+        qcow2 = true;
+        if (!new java.io.File(c).isFile()) throw new Exception("qcow2 nao encontrado: " + c);
+        raf = new java.io.RandomAccessFile(c, w ? "rw" : "r");
+        byte[] h = lerArq(0, 104);
+        if (qcBe32(h, 0) != 0x514649FB) throw new Exception(c + " nao e um qcow2 valido.");
+        int versao = qcBe32(h, 4);
+        if (versao < 2 || versao > 3) throw new Exception(c + ": versao de qcow2 " + versao + " nao suportada.");
+        if (qcBe64(h, 8) != 0) throw new Exception(c + ": qcow2 com backing file nao suportado.");
+        qcCS = 1L << qcBe32(h, 20);
+        tamanho = qcBe64(h, 24);
+        if (qcBe32(h, 32) != 0) throw new Exception(c + ": qcow2 criptografado nao suportado.");
+        long l1Size = qcBe32(h, 36) & 0xFFFFFFFFL;
+        qcL1Off = qcBe64(h, 40);
+        qcRtOff = qcBe64(h, 48);
+        long rtClusters = qcBe32(h, 56) & 0xFFFFFFFFL;
+        if (qcBe32(h, 60) != 0) throw new Exception(c + ": qcow2 com snapshots nao suportado.");
+        if (versao >= 3 && qcBe64(h, 72) != 0) throw new Exception(c + ": qcow2 com recurso incompativel 0x" + Long.toHexString(qcBe64(h, 72)) + " nao suportado.");
+        qcRbBits = versao >= 3 ? (1L << qcBe32(h, 96)) : 16;
+        qcL2Ent = (int) (qcCS / 8);
+        qcRbEnt = qcCS * 8 / qcRbBits;
+        qcRtEnt = rtClusters * qcCS / 8;
+        if (qcCS < 512 || tamanho <= 0) throw new Exception(c + ": cabecalho de qcow2 invalido.");
+        byte[] l1 = lerArq(qcL1Off, (int) (l1Size * 8));
+        qcL1 = new long[(int) l1Size];
+        for (int i = 0; i < l1Size; i++) qcL1[i] = qcBe64(l1, i * 8);
+    }
+
+    /** Offset real (no arquivo) do cluster que contem o offset logico, ou 0 se buraco. aloca=true cria o cluster (e a L2). */
+    private long qcMapa(long off, boolean aloca) throws java.io.IOException {
+        long ci = off / qcCS;
+        int l1i = (int) (ci / qcL2Ent), l2i = (int) (ci % qcL2Ent);
+        if (l1i >= qcL1.length) { if (!aloca) return 0; throw new java.io.IOException("qcow2: escrita alem do tamanho virtual."); }
+        long l2off = qcL1[l1i] & QC_MASK;
+        if (l2off == 0) {
+            if (!aloca) return 0;
+            l2off = qcNovoCluster();                                   // nova tabela L2 (zerada)
+            qcL1[l1i] = l2off | QC_COPIED;
+            qcWbe64(qcL1Off + l1i * 8L, qcL1[l1i]);
+        }
+        long l2e = qcBe64(lerArq(l2off + l2i * 8L, 8), 0);
+        if ((l2e & QC_COMPR) != 0) throw new java.io.IOException("qcow2: cluster comprimido nao suportado.");
+        long dado = l2e & QC_MASK;
+        if (dado == 0 && aloca) { dado = qcNovoCluster(); qcWbe64(l2off + l2i * 8L, dado | QC_COPIED); }
+        return dado;
+    }
+
+    private void lerQcow2(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        while (len > 0) {
+            long dentro = off & (qcCS - 1);
+            int n = (int) Math.min(len, qcCS - dentro);
+            long dado = qcMapa(off, false);
+            if (dado == 0) java.util.Arrays.fill(buf, pos, pos + n, (byte) 0);
+            else { raf.seek(dado + dentro); raf.readFully(buf, pos, n); }
+            off += n; pos += n; len -= n;
+        }
+    }
+
+    private void gravarQcow2(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        while (len > 0) {
+            long dentro = off & (qcCS - 1);
+            int n = (int) Math.min(len, qcCS - dentro);
+            long dado = qcMapa(off, false);
+            if (dado == 0 && zero(buf, pos, n)) { off += n; pos += n; len -= n; continue; }   // buraco + zeros: continua esparso
+            if (dado == 0) dado = qcMapa(off, true);                                            // aloca o cluster (e a L2 se preciso)
+            raf.seek(dado + dentro);
+            raf.write(buf, pos, n);
+            off += n; pos += n; len -= n;
+        }
+    }
+
+    /** Aloca um cluster no fim do arquivo (zerado), marca refcount=1 e devolve o offset real. */
+    private long qcNovoCluster() throws java.io.IOException {
+        long off = Math.ceilDiv(raf.length(), qcCS) * qcCS;
+        raf.setLength(off + qcCS);
+        qcRefcount(off / qcCS, 1);
+        return off;
+    }
+
+    /** Ajusta o refcount do cluster idx (aloca o bloco de refcount se faltar). refcount_order ate 16 bits. */
+    private void qcRefcount(long idx, int rc) throws java.io.IOException {
+        long rtIdx = idx / qcRbEnt, rbIdx = idx % qcRbEnt;
+        if (rtIdx >= qcRtEnt) throw new java.io.IOException("qcow2: imagem grande demais (a tabela de refcount precisaria crescer).");
+        long rbOff = qcBe64(lerArq(qcRtOff + rtIdx * 8L, 8), 0) & ~(qcCS - 1);
+        if (rbOff == 0) {
+            rbOff = Math.ceilDiv(raf.length(), qcCS) * qcCS;
+            raf.setLength(rbOff + qcCS);
+            qcWbe64(qcRtOff + rtIdx * 8L, rbOff);
+            qcRefcount(rbOff / qcCS, 1);                               // o proprio bloco de refcount conta como usado
+        }
+        int larg = (int) (qcRbBits / 8);
+        raf.seek(rbOff + rbIdx * larg);
+        if (larg == 1) raf.write(rc);
+        else if (larg == 2) raf.write(java.nio.ByteBuffer.allocate(2).putShort((short) rc).array());
+        else throw new java.io.IOException("qcow2: refcount_order nao suportado.");
+    }
+    // ==================================================================== VDI (VirtualBox: leitura e escrita, com alocacao)
+
+    private static final long VDI_FREE = 0xFFFFFFFFL, VDI_ZERO = 0xFFFFFFFEL;
+    private boolean vdi;
+    private long vdiBS, vdiOffData, vdiOffBlocks;
+    private int vdiBlocksAlloc;
+    private long[] vdiMapa;
+
+    /** Abre um VDI (VirtualBox), dinamico (tipo 1) ou fixo (tipo 2): le o cabecalho e o mapa de blocos. */
+    private void abrirVdi(String c, boolean w) throws Exception {
+        nome = c;
+        escrita = w;
+        vdi = true;
+        if (!new java.io.File(c).isFile()) throw new Exception("VDI nao encontrado: " + c);
+        raf = new java.io.RandomAccessFile(c, w ? "rw" : "r");
+        byte[] h = lerArq(0, 0x200);
+        if ((le32(h, 0x40) & 0xFFFFFFFFL) != 0xBEDA107FL) throw new Exception(c + " nao e um VDI valido.");
+        if ((le32(h, 0x44) >>> 16) != 1) throw new Exception(c + ": versao de VDI nao suportada.");
+        int tipo = le32(h, 0x4C);
+        if (tipo != 1 && tipo != 2) throw new Exception(c + ": VDI diferencial/undo (tipo " + tipo + ") nao suportado.");
+        vdiOffBlocks = le32(h, 0x154) & 0xFFFFFFFFL;
+        vdiOffData = le32(h, 0x158) & 0xFFFFFFFFL;
+        int ss = le32(h, 0x168);
+        if (ss == 512 || ss == 4096) setor = ss;
+        tamanho = le64(h, 0x170);
+        vdiBS = le32(h, 0x178) & 0xFFFFFFFFL;
+        int nBlocos = le32(h, 0x180);
+        vdiBlocksAlloc = le32(h, 0x184);
+        if (vdiBS == 0 || tamanho <= 0 || vdiOffData == 0 || nBlocos <= 0) throw new Exception(c + ": cabecalho de VDI invalido.");
+        byte[] m = lerArq(vdiOffBlocks, nBlocos * 4);
+        vdiMapa = new long[nBlocos];
+        for (int i = 0; i < nBlocos; i++) vdiMapa[i] = le32(m, i * 4) & 0xFFFFFFFFL;
+    }
+
+    private void lerVdi(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        while (len > 0) {
+            long b = off / vdiBS, dentro = off % vdiBS;
+            int n = (int) Math.min(len, vdiBS - dentro);
+            long e = b < vdiMapa.length ? vdiMapa[(int) b] : VDI_FREE;
+            if (e == VDI_FREE || e == VDI_ZERO) java.util.Arrays.fill(buf, pos, pos + n, (byte) 0);
+            else { raf.seek(vdiOffData + e * vdiBS + dentro); raf.readFully(buf, pos, n); }
+            off += n; pos += n; len -= n;
+        }
+    }
+
+    private void gravarVdi(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        while (len > 0) {
+            long b = off / vdiBS, dentro = off % vdiBS;
+            int n = (int) Math.min(len, vdiBS - dentro);
+            if (b >= vdiMapa.length) throw new java.io.IOException("VDI: escrita alem do tamanho virtual.");
+            long e = vdiMapa[(int) b];
+            if (e == VDI_FREE || e == VDI_ZERO) {
+                if (zero(buf, pos, n)) { off += n; pos += n; len -= n; continue; }   // buraco + zeros: continua esparso
+                vdiAlocar((int) b);                                                   // aloca um bloco novo (atualiza vdiMapa[b])
+            }
+            raf.seek(vdiOffData + vdiMapa[(int) b] * vdiBS + dentro);
+            raf.write(buf, pos, n);
+            off += n; pos += n; len -= n;
+        }
+    }
+
+    /** Aloca o bloco b no fim da area de dados (zerado), grava o mapa e o contador no cabecalho; devolve o offset real do bloco. */
+    private long vdiAlocar(int b) throws java.io.IOException {
+        int idx = vdiBlocksAlloc;
+        long fileOff = vdiOffData + (long) idx * vdiBS;
+        raf.setLength(fileOff + vdiBS);
+        vdiMapa[b] = idx;
+        vdiBlocksAlloc++;
+        byte[] t = new byte[4];
+        put32(t, 0, idx); raf.seek(vdiOffBlocks + (long) b * 4); raf.write(t);
+        put32(t, 0, vdiBlocksAlloc); raf.seek(0x184); raf.write(t);
+        return fileOff;
+    }
+    // ==================================================================== VMDK monolithicSparse (leitura e escrita, com alocacao)
+
+    private boolean vmdk;
+    private long vmGS, vmGSsec, vmGdOff, vmRgdOff;
+    private int vmGTEs;
+
+    private long vmR32(long off) throws java.io.IOException { return le32(lerArq(off, 4), 0) & 0xFFFFFFFFL; }
+    private void vmW32(long off, long v) throws java.io.IOException { byte[] t = new byte[4]; put32(t, 0, (int) v); raf.seek(off); raf.write(t); }
+
+    /** Abre um VMDK monolithicSparse (extent unico com cabecalho binario): le o cabecalho (geometria dos graos/GD/RGD). */
+    private void abrirVmdk(String c, boolean w) throws Exception {
+        nome = c;
+        escrita = w;
+        vmdk = true;
+        if (!new java.io.File(c).isFile()) throw new Exception("VMDK nao encontrado: " + c);
+        raf = new java.io.RandomAccessFile(c, w ? "rw" : "r");
+        byte[] h = lerArq(0, 0x200);
+        if ((le32(h, 0) & 0xFFFFFFFFL) != 0x564D444BL) throw new Exception(c + " nao e um VMDK sparse (so monolithicSparse; descriptor/flat/stream nao).");
+        if (le16(h, 77) != 0) throw new Exception(c + ": VMDK comprimido nao suportado.");
+        long gdOff = le64(h, 56);
+        if (gdOff == -1L) throw new Exception(c + ": VMDK streamOptimized (GD no fim) nao suportado.");
+        tamanho = le64(h, 12) * 512;
+        vmGSsec = le64(h, 20);
+        vmGS = vmGSsec * 512;
+        vmGTEs = le32(h, 44);
+        vmGdOff = gdOff * 512;
+        long rgd = le64(h, 48);
+        vmRgdOff = rgd == 0 || rgd == -1L ? 0 : rgd * 512;
+        if (vmGS == 0 || vmGTEs == 0 || tamanho <= 0 || vmGdOff == 0) throw new Exception(c + ": cabecalho de VMDK invalido.");
+    }
+
+    private void lerVmdk(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        while (len > 0) {
+            long gi = off / vmGS, dentro = off % vmGS;
+            int n = (int) Math.min(len, vmGS - dentro);
+            long gdI = gi / vmGTEs, gtI = gi % vmGTEs;
+            long gt = vmR32(vmGdOff + gdI * 4);
+            long grao = gt == 0 ? 0 : vmR32(gt * 512 + gtI * 4);
+            if (grao == 0) java.util.Arrays.fill(buf, pos, pos + n, (byte) 0);
+            else { raf.seek(grao * 512 + dentro); raf.readFully(buf, pos, n); }
+            off += n; pos += n; len -= n;
+        }
+    }
+
+    private void gravarVmdk(long off, byte[] buf, int pos, int len) throws java.io.IOException {
+        while (len > 0) {
+            long gi = off / vmGS, dentro = off % vmGS;
+            int n = (int) Math.min(len, vmGS - dentro);
+            long gdI = gi / vmGTEs, gtI = gi % vmGTEs;
+            long gt = vmR32(vmGdOff + gdI * 4);
+            if (gt == 0) { if (zero(buf, pos, n)) { off += n; pos += n; len -= n; continue; } throw new java.io.IOException("VMDK: tabela de graos ausente (imagem incomum)."); }
+            long grao = vmR32(gt * 512 + gtI * 4);
+            if (grao == 0) {
+                if (zero(buf, pos, n)) { off += n; pos += n; len -= n; continue; }   // buraco + zeros: continua esparso
+                grao = vmAlocarGrao();
+                vmW32(gt * 512 + gtI * 4, grao);                                      // tabela de graos primaria
+                if (vmRgdOff != 0) { long rgt = vmR32(vmRgdOff + gdI * 4); if (rgt != 0) vmW32(rgt * 512 + gtI * 4, grao); }   // redundante
+            }
+            raf.seek(grao * 512 + dentro);
+            raf.write(buf, pos, n);
+            off += n; pos += n; len -= n;
+        }
+    }
+
+    /** Aloca um grao no fim do arquivo (alinhado ao grao, zerado) e devolve o setor dele. */
+    private long vmAlocarGrao() throws java.io.IOException {
+        long off = Math.ceilDiv(raf.length(), vmGS) * vmGS;
+        raf.setLength(off + vmGS);
+        long sec = off / 512;
+        if (sec > 0xFFFFFFFFL) throw new java.io.IOException("VMDK: imagem grande demais para o setor de grao (u32).");
+        return sec;
+    }
+
+
+    /** Inverso exato do acrescentarRefs: remove os ultimos 'rem' registros (os anexados) de um no MSB+ de 1 nivel. */
+    private void removerRefs(byte[] p, int rem) throws Exception {
+        int h = noRefs(p), dend = le32(p, h + 4), ks = le32(p, h + 16), n = le32(p, h + 20), nn = n - rem;
+        if (rem <= 0 || nn < 0) throw new Exception("ReFS: removerRefs invalido.");
+        int[] offs = new int[n];
+        for (int i = 0; i < n; i++) offs[i] = le32(p, h + ks + 4 * i);
+        int sumTam = 0;
+        for (int i = nn; i < n; i++) sumTam += le32(p, h + (offs[i] & 0xFFFF));
+        int newDend = dend - sumTam, nks = ks + 4 * rem;
+        java.util.Arrays.fill(p, h + newDend, h + dend, (byte) 0);     // zera a area de dados removida
+        for (int i = 0; i < nn; i++) put32(p, h + nks + 4 * i, offs[i]);   // survivors sobem para o ks original
+        java.util.Arrays.fill(p, h + ks, h + nks, (byte) 0);           // zera os slots de offset vagos
+        put32(p, h + 4, newDend); put32(p, h + 8, nks - newDend); put32(p, h + 16, nks); put32(p, h + 20, nn);
+    }
+
+    /**
+     * Encolhe o ReFS (refsBase) ate 'novo' clusters: inverso exato do estenderRefs. Remove os containers/faixas anexados
+     * em [novo, velho) (so se o fim estiver livre; senao recusa), restaura os cabecalhos das arvores 7/8 e do medium
+     * allocator, reescreve os 2 CHKP (relogios preservados) e o SUPB/VBR no novo fim. So arvore de containers de 1 nivel.
+     * Tudo e conferido antes da 1a gravacao; soConferir = so confere (nao grava).
+     */
+    private void encolherRefs(long novo, boolean soConferir) throws Exception {
+        byte[] vbr = refsLer(0, 4096);
+        long velho = le64(vbr, 24) / le32(vbr, 36);
+        if (novo >= velho) throw new Exception("ReFS: nada a reduzir (ja tem " + mb(velho * 4096) + ").");
+        if (novo % REFS_BANDA != 0 || (velho - novo) % REFS_BANDA != 0) throw new Exception("ReFS: o tamanho tem que ser multiplo de 64 MB.");
+        if (novo < REFS_BASE) throw new Exception("ReFS: o minimo e " + mb(REFS_BASE * 4096) + ".");
+        long bands = (velho - novo) / REFS_BANDA;
+        byte[] sb = refsLer(30, 4096);
+        int co = le32(sb, 80 + 32);
+        long[] ckL = {le64(sb, co), le64(sb, co + 8)};
+        byte[][] ck = {refsLer(ckL[0], 4096), refsLer(ckL[1], 4096)};
+        int at = Long.compareUnsigned(le64(ck[1], 96), le64(ck[0], 96)) > 0 ? 1 : 0;
+        byte[] c = ck[at];
+        int nref = le32(c, 144), arr = le32(c, 148);
+        int[] ro = new int[nref];
+        for (int i = 0; i < nref; i++) ro[i] = le32(c, arr + 4 * i);
+
+        // container table (7 e 8): popula refsCont (traducao virtual), confere o fim livre e remove os anexados
+        byte[] p7 = refsPag(c, ro[7], false);
+        if (p7[noRefs(p7) + 12] != 0) throw new Exception("ReFS: arvore de containers multinivel: shrink nao suportado.");
+        long maxId = 0; int remC = 0;
+        for (byte[][] r : registrosRefs(p7)) {
+            long id = le64(r[1], 0), cl = le64(r[1], 144);
+            refsCont.put(id, cl);
+            if (cl >= novo) {
+                boolean livre = le32(r[1], 20) == 0x2000, fim = cl == velho - REFS_BANDA;
+                if (!livre && !fim) throw new Exception("ReFS: ha dados acima de " + mb(novo * 4096) + "; nao da para encolher ate ai (use um tamanho maior).");
+                remC++;
+            } else if (id > maxId) maxId = id;
+        }
+        if (remC != bands) throw new Exception("ReFS: estado inesperado do fim (esperava " + bands + " containers no topo, achei " + remC + ").");
+        // medium allocator (1, virtual): remove as faixas anexadas na folha mais a direita
+        var caminho = new java.util.ArrayList<byte[]>();
+        var refs = new java.util.ArrayList<int[]>();
+        byte[] pg = refsPag(c, ro[1], true);
+        caminho.add(pg);
+        while (pg[noRefs(pg) + 12] > 0) {
+            int h = noRefs(pg), ks = le32(pg, h + 16), n = le32(pg, h + 20);
+            int rr = h + (le32(pg, h + ks + 4 * (n - 1)) & 0xFFFF), vo = rr + le16(pg, rr + 10);
+            refs.add(new int[]{caminho.size() - 1, vo});
+            pg = refsPag(pg, vo, true);
+            caminho.add(pg);
+        }
+        byte[] folha = pg, raiz = caminho.get(0), fimNovo = null;
+        for (byte[][] r : registrosRefs(folha)) if (le64(r[0], 0) == novo - REFS_BANDA) fimNovo = r[1];
+        if (fimNovo == null) throw new Exception("ReFS: faixa do novo fim nao esta na ultima folha do medium allocator.");
+        long livreFim = le16(fimNovo, 16), livre = (velho - REFS_BANDA) - novo;
+        int remM = livre > 0 ? 2 : 1;
+        var regsM = registrosRefs(folha);                       // confere o padrao "livre anexado por um grow" (senao recusa)
+        if (le64(regsM.get(regsM.size() - 1)[1], 0) != velho - REFS_BANDA)
+            throw new Exception("ReFS: fim do medium allocator inesperado; o shrink so desfaz um grow com o fim livre.");
+        if (remM == 2) {
+            byte[] fx = regsM.get(regsM.size() - 2)[1];
+            if (le64(fx, 0) != novo || le64(fx, 8) != livre || le16(fx, 18) != 2 || le16(fx, 20) != 0x200)
+                throw new Exception("ReFS: a faixa livre do fim nao bate; nao da para encolher ate " + mb(novo * 4096) + " (use o tamanho de antes do grow).");
+        }
+        if (soConferir) return;                                       // tudo conferido, nada gravado
+        for (int t : new int[]{7, 8}) {
+            byte[] pc = t == 7 ? p7 : refsPag(c, ro[t], false);
+            removerRefs(pc, remC);
+            put32(pc, 112, le32(pc, 112) - remC);
+            put64(pc, 120, maxId);
+            refsGravarPag(c, ro[t], false, pc);
+        }
+
+        removerRefs(folha, remM);
+        put32(raiz, 112, le32(raiz, 112) - remM);
+        put64(raiz, 128, novo);
+        put64(raiz, 136, le64(raiz, 136) - (livre + livreFim));
+        put64(raiz, 152, le64(raiz, 152) - (REFS_BANDA - livreFim));
+        for (int i = caminho.size() - 1; i > 0; i--) { int[] rf = refs.get(i - 1); refsGravarPag(caminho.get(rf[0]), rf[1], true, caminho.get(i)); }
+        refsGravarPag(c, ro[1], true, raiz);
+
+        // 2 CHKP (relogios preservados) + SUPB/VBR no novo fim
+        for (int s : new int[]{at, 1 - at}) {
+            byte[] x = c.clone();
+            long r2 = le64(ck[s], 96);
+            put64(x, 16, r2); put64(x, 96, r2); put64(x, 32, ckL[s]);
+            int self = le32(x, 80 + 8);
+            put64(x, self, ckL[s]);
+            put32(x, self + 40, crc32cRefs(x, self));
+            refsGravar(ckL[s], x, 0, 4096);
+        }
+        if (refsX.get("SUPB") == null) refsX.put("SUPB", sb);
+        if (refsX.get("VBR") == null) refsX.put("VBR", vbr);
+        refsSupbVbr(novo);
+    }
+
+
+    /**
+     * Encolhe o ReFS (refsBase) ate 'novo' clusters MOVENDO o que estiver no fim (EXPERIMENTAL: estrutura achada por
+     * engenharia reversa; confira no Windows). Cada faixa de 64 MB em uso em [novo - 64 MB, velho - 64 MB) troca de lugar
+     * com uma faixa inteira livre abaixo: os 64 MB sao copiados e, na tabela de containers (7 e 8), so os clusters reais
+     * trocam (id e flags vao junto com o dado; os enderecos virtuais nao mudam); o registro da faixa no medium allocator
+     * muda de chave. Depois as faixas do fim saem, a faixa antes do novo fim vira a do fim (como a antiga) e os
+     * cabecalhos, os 2 CHKP e o SUPB/VBR sao refeitos. Antes de gravar confere a leitura (soma dos livres = raiz, cobertura
+     * continua, contagens) e recusa qualquer coisa fora do esperado (arvores com mais niveis, faixa usada que atravessa o
+     * corte, estrutura de endereco real no fim, folha sem espaco...).
+     */
+    private void encolherRefsMovendo(long novo) throws Exception {
+        final long BANDA = REFS_BANDA;
+        byte[] vbr = refsLer(0, 4096);
+        long velho = le64(vbr, 24) / le32(vbr, 36);
+        if ((long) le32(vbr, 0x20) * le32(vbr, 0x24) != 4096) throw new Exception("ReFS: so cluster de 4 KB e suportado.");
+        if (novo >= velho) throw new Exception("ReFS: nada a reduzir.");
+        if (novo % BANDA != 0 || velho % BANDA != 0) throw new Exception("ReFS: tamanhos fora das faixas de 64 MB.");
+        if (novo < REFS_BASE) throw new Exception("ReFS: o minimo e " + mb(REFS_BASE * 4096) + ".");
+        long novoFim = novo - BANDA, velhoFim = velho - BANDA;
+        byte[] sb = refsLer(30, 4096);
+        if (!ascii(sb, 0, 4).equals("SUPB")) throw new Exception("ReFS: superbloco nao encontrado.");
+        int co = le32(sb, 80 + 32);
+        long[] ckL = {le64(sb, co), le64(sb, co + 8)};
+        byte[][] ck = {refsLer(ckL[0], 4096), refsLer(ckL[1], 4096)};
+        int at = Long.compareUnsigned(le64(ck[1], 96), le64(ck[0], 96)) > 0 ? 1 : 0;
+        byte[] c = ck[at];
+        int nref = le32(c, 144), arr = le32(c, 148);
+        int[] ro = new int[nref];
+        for (int i = 0; i < nref; i++) ro[i] = le32(c, arr + 4 * i);
+        String fora = "ReFS: estrutura diferente da esperada (";
+
+        // ---- tabela de containers (7 e 8, iguais, 1 nivel) ----
+        byte[] p7 = refsPag(c, ro[7], false), p8 = refsPag(c, ro[8], false);
+        if (p7[noRefs(p7) + 12] != 0 || p8[noRefs(p8) + 12] != 0) throw new Exception(fora + "tabela de containers com mais de um nivel).");
+        var cont = new java.util.TreeMap<Long, byte[]>();
+        for (byte[][] r : registrosRefs(p7)) cont.put(le64(r[1], 0), r[1].clone());
+        var cont8 = new java.util.TreeMap<Long, byte[]>();
+        for (byte[][] r : registrosRefs(p8)) cont8.put(le64(r[1], 0), r[1]);
+        if (cont.size() != cont8.size() || le32(p7, 112) != cont.size()) throw new Exception(fora + "arvores 7 e 8 nao conferem).");
+        for (var e : cont.entrySet()) if (!java.util.Arrays.equals(e.getValue(), cont8.get(e.getKey()))) throw new Exception(fora + "arvores 7 e 8 diferentes).");
+        var porCl = new java.util.HashMap<Long, Long>();
+        for (var e : cont.entrySet()) { refsCont.put(e.getKey(), le64(e.getValue(), 144)); porCl.put(le64(e.getValue(), 144), e.getKey()); }
+        Long idFim = porCl.get(velhoFim);
+        if (idFim == null || le32(cont.get(idFim), 20) != 0x0001) throw new Exception(fora + "container do fim).");
+        byte[] fimC = cont.get(idFim).clone();
+
+        // ---- medium allocator: raiz + folhas (no maximo 1 nivel de galhos) ----
+        byte[] raiz = refsPag(c, ro[1], true);
+        var folhas = new java.util.ArrayList<byte[]>();
+        var refFolha = new java.util.ArrayList<Integer>();             // offset, na raiz, da referencia da folha
+        var limite = new java.util.ArrayList<Long>();                  // maior inicio de faixa que a folha aceita
+        var chaveFolha = new java.util.ArrayList<Integer>();           // offset, na raiz, da chave do galho (ultimo cluster da folha)
+        if (raiz[noRefs(raiz) + 12] == 0) { folhas.add(raiz); refFolha.add(-1); limite.add(Long.MAX_VALUE); }
+        else {
+            int h = noRefs(raiz), ks = le32(raiz, h + 16), n = le32(raiz, h + 20);
+            for (int i = 0; i < n; i++) {
+                int rr = h + (le32(raiz, h + ks + 4 * i) & 0xFFFF), vo = rr + le16(raiz, rr + 10), ko = rr + le16(raiz, rr + 4), kt = le16(raiz, rr + 6);
+                byte[] f = refsPag(raiz, vo, true);
+                if (f[noRefs(f) + 12] != 0) throw new Exception(fora + "medium allocator com mais de um nivel).");
+                folhas.add(f); refFolha.add(vo); limite.add(kt >= 8 ? le64(raiz, ko) : Long.MAX_VALUE);
+                chaveFolha.add(kt >= 8 ? ko : -1);
+            }
+        }
+        var regs = new java.util.ArrayList<byte[]>();                  // valores (inicio, tamanho, ...), em ordem
+        for (byte[] f : folhas) for (byte[][] r : registrosRefs(f)) regs.add(r[1].clone());
+        regs.sort((a, b) -> Long.compare(le64(a, 0), le64(b, 0)));
+        java.util.function.ToLongFunction<byte[]> livreDe = v -> le16(v, 18) == 2 ? (le16(v, 22) == 0 ? le64(v, 8) : 0) : le16(v, 16);
+        long somaLivre = 0, pos = 0;
+        for (byte[] v : regs) {
+            if (le64(v, 0) != pos) throw new Exception(fora + "buraco no medium allocator em " + pos + ").");
+            pos += le64(v, 8); somaLivre += livreDe.applyAsLong(v);
+        }
+        if (pos != velho || le64(raiz, 128) != velho || le64(raiz, 136) != somaLivre || le32(raiz, 112) != regs.size())
+            throw new Exception(fora + "totais do medium allocator nao conferem).");
+        byte[] fimR = null;
+        for (byte[] v : regs) if (le64(v, 0) == velhoFim && le64(v, 8) == BANDA && le16(v, 18) == 1) fimR = v.clone();
+        if (fimR == null) throw new Exception(fora + "faixa do fim no medium allocator).");
+        java.util.function.Predicate<byte[]> livreTodo = v -> le16(v, 18) == 2 && le16(v, 22) == 0;
+
+        // ---- o que mover: faixas usadas em [novoFim, velhoFim) ----
+        var mover = new java.util.ArrayList<Long>();
+        for (byte[] v : regs) {
+            long ini = le64(v, 0), len = le64(v, 8);
+            if (ini + len <= novoFim || ini >= velhoFim || livreTodo.test(v)) continue;
+            if (ini == novoFim && le16(v, 18) == 1 && porCl.get(ini) != null && le32(cont.get(porCl.get(ini)), 20) == 0x0001) continue;   // ja e um fim antigo: vira o fim
+            if (ini < novoFim || len != BANDA) throw new Exception(fora + "faixa usada de " + len + " clusters atravessando o corte).");
+            if (porCl.get(ini) == null) throw new Exception(fora + "faixa sem container em " + ini + ").");
+            mover.add(ini);
+        }
+        // estruturas de endereco real (CHKP, arvores 7/8/12) tem que ficar abaixo do novo fim
+        var reais = new java.util.ArrayList<Long>(java.util.List.of(ckL[0], ckL[1], 0L, 30L));
+        for (int t : new int[]{7, 8, 12}) {
+            for (int i = 0; i < 4; i++) reais.add(le64(c, ro[t] + 8 * i));
+            byte[] pg = refsPag(c, ro[t], false);
+            if (pg[noRefs(pg) + 12] != 0) {
+                int h = noRefs(pg), ks = le32(pg, h + 16), n = le32(pg, h + 20);
+                for (int k = 0; k < n; k++) { int rr = h + (le32(pg, h + ks + 4 * k) & 0xFFFF), vo = rr + le16(pg, rr + 10); for (int i = 0; i < 4; i++) reais.add(le64(pg, vo + 8 * i)); }
+            }
+        }
+        for (long x : reais) if (x >= novoFim) throw new Exception(fora + "estrutura de endereco real no fim, cluster " + x + ").");
+        // destinos: faixas inteiras livres abaixo de novoFim, com container livre
+        var destinos = new java.util.ArrayList<Long>();
+        for (byte[] v : regs) {
+            if (!livreTodo.test(v)) continue;
+            for (long b = Math.ceilDiv(le64(v, 0), BANDA) * BANDA; b + BANDA <= Math.min(le64(v, 0) + le64(v, 8), novoFim); b += BANDA) {
+                Long id = porCl.get(b);
+                if (id != null && le32(cont.get(id), 20) == 0x2000) destinos.add(b);
+            }
+        }
+        if (destinos.size() < mover.size())
+            throw new Exception("nao cabe: o ReFS tem " + mover.size() + " faixas de 64 MB em uso no fim e so " + destinos.size() + " faixas inteiras livres abaixo.");
+
+        // ---- plano ----
+        var trocas = new java.util.ArrayList<long[]>();                  // {origem, destino}
+        var tomados = new java.util.HashSet<Long>();
+        for (int i = 0; i < mover.size(); i++) {
+            long src = mover.get(i), dst = destinos.get(i);
+            trocas.add(new long[]{src, dst}); tomados.add(dst);
+            long idS = porCl.get(src), idD = porCl.get(dst);
+            put64(cont.get(idS), 144, dst); put64(cont.get(idD), 144, src);
+        }
+        var novoRegs = new java.util.ArrayList<byte[]>();
+        java.util.function.BiConsumer<Long, Long> livreR = (ini, len) -> {
+            if (len <= 0) return;
+            byte[] v = new byte[24];
+            put64(v, 0, ini); put64(v, 8, len); put16(v, 16, (int) Math.min(len, 0xFFFF)); put16(v, 18, 2); put16(v, 20, 0x0200);
+            novoRegs.add(v);
+        };
+        for (byte[] v : regs) {
+            long ini = le64(v, 0), len = le64(v, 8);
+            if (livreTodo.test(v)) {                                     // livre: tira os destinos e o que passa de novoFim
+                long fim = Math.min(ini + len, novoFim), a = ini;
+                var tk = new java.util.ArrayList<Long>();
+                for (long t : tomados) if (t >= ini && t < fim) tk.add(t);
+                java.util.Collections.sort(tk);
+                for (long t : tk) { livreR.accept(a, t - a); a = t + BANDA; }
+                livreR.accept(a, fim - a);
+                continue;
+            }
+            if (ini >= novoFim) {
+                if (mover.contains(ini)) { byte[] x = v.clone(); put64(x, 0, trocas.get(mover.indexOf(ini))[1]); novoRegs.add(x); }
+                continue;                                                // o fim antigo sai
+            }
+            novoRegs.add(v);
+        }
+        byte[] fimNovoR = fimR.clone(); put64(fimNovoR, 0, novoFim); novoRegs.add(fimNovoR);
+        novoRegs.sort((a, b) -> Long.compare(le64(a, 0), le64(b, 0)));
+        long somaN = 0; pos = 0;
+        for (byte[] v : novoRegs) {
+            if (le64(v, 0) != pos) throw new Exception("ReFS: plano invalido (buraco em " + pos + ").");
+            pos += le64(v, 8); somaN += livreDe.applyAsLong(v);
+        }
+        if (pos != novo) throw new Exception("ReFS: plano invalido (cobre " + pos + " de " + novo + ").");
+        // containers: saem os de cluster >= novoFim (livres ou o fim antigo); o que fica em novoFim vira o do fim
+        var contN = new java.util.TreeMap<Long, byte[]>();
+        Long idNovoFim = null;
+        for (var e : cont.entrySet()) {
+            long cl = le64(e.getValue(), 144);
+            if (cl < novoFim) { contN.put(e.getKey(), e.getValue()); continue; }
+            int fl = le32(e.getValue(), 20);
+            if (cl == novoFim) { if (fl != 0x2000 && fl != 0x0001) throw new Exception(fora + "container em uso no novo fim)."); idNovoFim = e.getKey(); continue; }
+            if (fl != 0x2000 && !(cl == velhoFim && fl == 0x0001)) throw new Exception(fora + "container em uso ficaria fora do volume).");
+        }
+        if (idNovoFim == null) throw new Exception(fora + "sem container no novo fim).");
+        byte[] cf = fimC.clone(); put64(cf, 0, idNovoFim); put64(cf, 144, novoFim); contN.put(idNovoFim, cf);
+        long[] novasChaves = null;
+        // distribui os registros pelas folhas (pelos limites dos galhos) e confere o espaco
+        var porFolha = new java.util.ArrayList<java.util.List<Object[]>>();
+        for (int i = 0; i < folhas.size(); i++) porFolha.add(new java.util.ArrayList<>());
+        for (byte[] v : novoRegs) {
+            int i = 0; while (i < folhas.size() - 1 && le64(v, 0) > limite.get(i)) i++;
+            porFolha.get(i).add(new Object[]{0xFFFF, 0, 16, 16, 16, v.length, v});
+        }
+        // folha apertada (sem folga para um grow futuro) -> redistribui por bytes e move os limites dos galhos (chave = ultimo cluster da folha)
+        boolean apertada = false;
+        for (int i = 0; i < folhas.size(); i++) { int usa = noRefs(folhas.get(i)) + 40; for (Object[] x : porFolha.get(i)) usa += 20 + ((byte[]) x[6]).length; if (16384 - usa < 4400) apertada = true; }
+        boolean chavesOk = folhas.size() > 1; for (int i = 0; i < folhas.size() - 1; i++) if (chaveFolha.get(i) < 0) chavesOk = false;
+        if (apertada && chavesOk) {
+            int nf = folhas.size(), tot = 0, j = 0, acum = 0;
+            for (byte[] v : novoRegs) tot += 20 + v.length;
+            for (var l : porFolha) l.clear();
+            for (int i = 0; i < nf; i++) {
+                int alvo = (int) ((long) tot * (i + 1) / nf);
+                while (j < novoRegs.size() && (i == nf - 1 || porFolha.get(i).isEmpty() || (acum + 20 + novoRegs.get(j).length <= alvo && novoRegs.size() - j > nf - 1 - i))) {
+                    byte[] v = novoRegs.get(j++); acum += 20 + v.length; porFolha.get(i).add(new Object[]{0xFFFF, 0, 16, 16, 16, v.length, v});
+                }
+            }
+            novasChaves = new long[nf - 1];
+            for (int i = 0; i < nf - 1; i++) { byte[] u = (byte[]) porFolha.get(i).get(porFolha.get(i).size() - 1)[6]; novasChaves[i] = le64(u, 0) + le64(u, 8) - 1; }
+        }
+        for (int i = 0; i < folhas.size(); i++) {
+            int h = noRefs(folhas.get(i)), usa = 40;
+            for (Object[] x : porFolha.get(i)) usa += 16 + ((byte[]) x[6]).length + 4;
+            if (porFolha.get(i).isEmpty()) throw new Exception(fora + "folha do medium allocator ficaria vazia).");
+            if (h + usa > 16384) throw new Exception("ReFS: folha do medium allocator sem espaco para o plano: nao suportado.");
+        }
+        var regsC = new java.util.ArrayList<Object[]>();
+        for (byte[] v : contN.values()) regsC.add(new Object[]{0xFFFF, 0, 16, 16, 16, 160, v});
+        { int h = noRefs(p7), usa = 40; for (Object[] x : regsC) usa += 16 + 160 + 4; if (h + usa > 16384) throw new Exception("ReFS: tabela de containers sem espaco."); }
+
+        // ================= grava =================
+        byte[] buf = new byte[BLOCO];
+        for (long[] t : trocas)
+            for (long d = 0; d < BANDA; ) {
+                int k = (int) Math.min(BLOCO / 4096, BANDA - d);
+                ler(refsBase + (t[0] + d) * 4096, buf, 0, k * 4096); gravar(refsBase + (t[1] + d) * 4096, buf, 0, k * 4096); d += k;
+            }
+        for (var e : cont.entrySet()) refsCont.put(e.getKey(), le64(e.getValue(), 144));   // traducao virtual ja com o lugar novo
+        for (int i = 0; i < folhas.size(); i++) {
+            byte[] f = folhas.get(i); int h = noRefs(f), tipo = f[h + 13], a24 = le32(f, h + 24), a28 = le32(f, h + 28);
+            escreverNoRefs(f, h, 0, tipo, porFolha.get(i));
+            put32(f, h + 24, a24); put32(f, h + 28, a28);
+            if (refFolha.get(i) >= 0) refsGravarPag(raiz, refFolha.get(i), true, f);
+        }
+        if (novasChaves != null) for (int i = 0; i < novasChaves.length; i++) put64(raiz, chaveFolha.get(i), novasChaves[i]);
+        put32(raiz, 112, novoRegs.size()); put64(raiz, 128, novo); put64(raiz, 136, somaN); put64(raiz, 152, novo - somaN);
+        refsGravarPag(c, ro[1], true, raiz);
+        for (int t : new int[]{7, 8}) {
+            byte[] pg = t == 7 ? p7 : p8; int h = noRefs(pg), tipo = pg[h + 13], a24 = le32(pg, h + 24), a28 = le32(pg, h + 28);
+            escreverNoRefs(pg, h, 0, tipo, regsC);
+            put32(pg, h + 24, a24); put32(pg, h + 28, a28);
+            put32(pg, 112, contN.size());
+            refsGravarPag(c, ro[t], false, pg);
+        }
+        for (int s : new int[]{at, 1 - at}) {
+            byte[] x = c.clone();
+            long r2 = le64(ck[s], 96);
+            put64(x, 16, r2); put64(x, 96, r2); put64(x, 32, ckL[s]);
+            int self = le32(x, 80 + 8);
+            put64(x, self, ckL[s]);
+            put32(x, self + 40, crc32cRefs(x, self));
+            refsGravar(ckL[s], x, 0, 4096);
+        }
+        if (refsX.get("SUPB") == null) refsX.put("SUPB", sb);
+        if (refsX.get("VBR") == null) refsX.put("VBR", vbr);
+        refsSupbVbr(novo);
+    }
+
+    /** A particao N de arq e ReFS e o pedido (max MB) e uma reducao? (o shrink e em Java; o crescer continua no diskpart) */
+    private boolean ehRefsReduz(String arq, int num, long max) {
+        try {
+            var d = dispositivo(arq, false);
+            try { Object[] p; Object[] fs; return d.temGpt && (fs = d.fsInfo(p = d.particao(num))) != null && fs[0].equals("ReFS") && max >= 0 && max * MiB < pTam(p); }
+            finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /** Reduz a particao ReFS #N para max MB, em Java (encolherRefs, sem diskpart), e encolhe a entrada da GPT. Em faixas de 64 MB. */
+    private void reduzirRefs(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            Object[] fs = v.fsInfo(p);
+            if (fs == null || !fs[0].equals("ReFS")) throw new Exception("a particao #" + num + " nao e ReFS.");
+            long tam = pTam(p), banda = REFS_BANDA * 4096;
+            long novoBytes = max * MiB / banda * banda;            // arredonda para baixo em faixas de 64 MB
+            if (novoBytes <= 0 || novoBytes >= tam) throw new Exception("o novo tamanho (" + mb(novoBytes) + ") precisa ser menor que " + mb(tam) + " e multiplo de 64 MB.");
+            v.refsBase = pOff(p);
+            long nc = novoBytes / 4096; boolean moveu = false;
+            try { v.encolherRefs(nc, true); } catch (Exception rapido) {   // o fim nao e um grow livre: tenta movendo as faixas
+                v.refsCont.clear(); v.refsX.clear(); v.refsPags.clear(); v.refsV0.clear();
+                v.encolherRefsMovendo(nc); moveu = true;
+            }
+            if (!moveu) { v.refsCont.clear(); v.refsX.clear(); v.refsPags.clear(); v.refsV0.clear(); v.encolherRefs(nc, false); }
+            put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novoBytes) / v.setor - 1);
+            v.escreverGpt();
+            System.out.println(rotulo + ": ReFS " + mb(tam) + " -> " + mb(novoBytes) + " (em Java, sem diskpart" + (moveu ? "; faixas do fim movidas, EXPERIMENTAL" : "") + ")");
+        } finally { v.fechar(); }
+    }
+
+    // ================= ext4 shrink (remove grupos no fim, realocando os blocos de arquivos; flex_bg/resize_inode/backups) =======
+
+    /**
+     * Encolhe o ext2/3/4 em off para 'bytes' (alinhado para baixo em grupos), em Java (sem resize2fs). Os blocos de arquivos
+     * (dados, indices de extents, xattr, journal) que estao acima do novo fim sao copiados para blocos livres abaixo e as
+     * arvores de extents sao reconstruidas (com checksums); se nao couber, recusa antes de gravar. Inodes em uso dentro dos
+     * grupos removidos ganham numero novo nos grupos que ficam, e todas as entradas de diretorio (e "."/"..") sao trocadas,
+     * com os csums de inode, indices de extents e blocos de diretorio (folha e htree) refeitos. Blocos indiretos (ext2/3)
+     * acima do fim: recusa. Libera os metadados flex_bg
+     * dos grupos removidos (que ficam no grupo lider), ajusta o resize_inode (backups esparsos), o superbloco, a GDT, os
+     * bitmaps e todos os checksums (metadata_csum/gdt_csum), e reescreve as copias nos grupos esparsos.
+     * Retorna {blocos antes, blocos depois, tamanho do bloco} ou null se nao houver o que remover.
+     */
+    private long[] extEncolher(long off, long bytes, String fsNome, Passo antes) throws Exception {
+        byte[] sb = new byte[1024];
+        ler(off + 1024, sb, 0, 1024);
+        if (le16(sb, 56) != 0xEF53) throw new Exception("superbloco do " + fsNome + " invalido.");
+        int log = le32(sb, 24);
+        if (log < 0 || log > 6) throw new Exception("tamanho de bloco do " + fsNome + " invalido.");
+        final int B = 1024 << log;
+        long compat = u32(sb, 92), incompat = u32(sb, 96), ro = u32(sb, 100);
+        int estado = le16(sb, 58);
+        if ((estado & 1) == 0 || (estado & 2) != 0) throw new Exception("o " + fsNome + " nao foi desmontado limpo: rode e2fsck -f antes.");
+        boolean b64 = (incompat & 0x80) != 0, csum = (ro & 0x400) != 0, gdtCsum = !csum && (ro & 0x10) != 0;
+        boolean sparse = (ro & 0x1) != 0, resizeIno = (compat & 0x10) != 0, metaBg = (incompat & 0x10) != 0;
+        if (metaBg) throw new Exception("o " + fsNome + " usa meta_bg: shrink nao suportado.");
+        byte[] uuid = java.util.Arrays.copyOfRange(sb, 104, 120);
+        int seed = (incompat & 0x2000) != 0 ? le32(sb, 0x270) : crc32cRaw(-1, uuid, 0, 16);
+        long blocos = u32(sb, 4) | (b64 ? u32(sb, 0x150) << 32 : 0);
+        long rBlocos = u32(sb, 8) | (b64 ? u32(sb, 0x154) << 32 : 0);
+        long first = u32(sb, 20), bpg = u32(sb, 32), ipg = u32(sb, 40);
+        int isz = le32(sb, 76) >= 1 ? le16(sb, 88) : 128;
+        int ds = b64 ? le16(sb, 0xFE) : 32;
+        long resv = resizeIno ? le16(sb, 0xCE) : 0;
+        long itb = Math.ceilDiv(ipg * isz, B), porBloco = B / ds;
+        long ng = Math.ceilDiv(blocos - first, bpg), gdtA = Math.ceilDiv(ng * ds, B);
+        java.util.function.LongPredicate temSb = g -> g == 0 || !sparse || ext4Sb(g);
+
+        long nbWanted = bytes / B;
+        long ngNew = (nbWanted - first) / bpg;                          // so grupos inteiros
+        long nb = first + ngNew * bpg;
+        if (ngNew < 1) throw new Exception("o " + fsNome + " ficaria pequeno demais.");
+        if (nb >= blocos) return null;
+        long gdtN = Math.ceilDiv(ngNew * ds, B);
+        if (gdtN != gdtA) throw new Exception("o shrink cruzaria o limite da GDT (resize_inode); use um tamanho mais perto do atual.");
+
+        // GDT (formato antigo: logo apos o superbloco do grupo 0)
+        byte[] gd = new byte[Math.toIntExact(gdtA * B)];
+        ler(off + (first + 1) * B, gd, 0, (int) (gdtA * B));
+
+        // bitmaps dos grupos (um bloco cada) em memoria; indice pelo grupo
+        byte[][] bm = new byte[(int) ng][];
+        java.util.function.LongUnaryOperator bmap = g -> d32(gd, (int) (g * ds), 0, 0x20, b64);
+        for (long g = 0; g < ng; g++) {
+            int o = (int) (g * ds); int flags = le16(gd, o + 18);
+            byte[] x = new byte[B];
+            if ((flags & 0x2) == 0) ler(off + bmap.applyAsLong(g) * B, x, 0, B);
+            else {                                                      // BLOCK_UNINIT: monta como o kernel (cabeca + metadados no grupo + fim)
+                long ini = first + g * bpg, tamG = Math.min(bpg, blocos - ini);
+                for (long b = 0; b < extCabeca(g, sparse, false, 0, gdtA, resv, porBloco); b++) bitSet(x, b);
+                for (long h = 0; h < ng; h++) {
+                    int oh = (int) (h * ds);
+                    for (long m : new long[]{d32(gd, oh, 0, 0x20, b64), d32(gd, oh, 4, 0x24, b64)}) if (m >= ini && m < ini + bpg) bitSet(x, m - ini);
+                    long it = d32(gd, oh, 8, 0x28, b64);
+                    for (long m = it; m < it + itb; m++) if (m >= ini && m < ini + bpg) bitSet(x, m - ini);
+                }
+                for (long b = tamG; b < 8L * B; b++) bitSet(x, b);
+            }
+            bm[(int) g] = x;
+        }
+
+        // marca, no bitmap de cada grupo, os blocos de DADOS (fora metadados proprios) usados no intervalo [nb, blocos)
+        // confere que nao ha dado de usuario em [nb, blocos): todo bit setado em [nb,blocos) tem que ser metadado de grupo removido
+        var metaRemovidos = new java.util.HashSet<Long>();
+        for (long g = ngNew; g < ng; g++) {
+            int o = (int) (g * ds);
+            for (long x : new long[]{d32(gd, o, 0, 0x20, b64), d32(gd, o, 4, 0x24, b64)}) metaRemovidos.add(x);
+            long it = d32(gd, o, 8, 0x28, b64);
+            for (long x = it; x < it + itb; x++) metaRemovidos.add(x);
+        }
+        // ================= parte 2/3: renumera os inodes dos grupos removidos e realoca os blocos acima de nb =================
+        var pend = new java.util.ArrayList<Object[]>();                 // gravacoes adiadas {offset, bytes}
+        var ibmPend = new java.util.TreeSet<Long>();                    // grupos com bitmap de inodes alterado
+        byte[][] ibm = new byte[(int) ngNew][];
+        int[] flOrig = new int[(int) ngNew];
+        for (long g = 0; g < ngNew; g++) {
+            int o = (int) (g * ds); flOrig[(int) g] = le16(gd, o + 18);
+            byte[] x = new byte[B];
+            if ((flOrig[(int) g] & 0x1) == 0) ler(off + d32(gd, o, 4, 0x24, b64) * B, x, 0, B);
+            else for (long i = ipg; i < 8L * B; i++) bitSet(x, i);
+            ibm[(int) g] = x;
+        }
+        byte[][] ibmOrig = new byte[(int) ngNew][];
+        for (int g = 0; g < ngNew; g++) ibmOrig[g] = ibm[g].clone();
+        var remap = new java.util.HashMap<Long, Long>();               // inode velho -> novo
+        var todos = new java.util.ArrayList<Object[]>();                // {num final, bytes, offset no disco, renumerado}
+        {
+            var velhos = new java.util.ArrayList<Object[]>();
+            for (long g = ngNew; g < ng; g++) {
+                int o = (int) (g * ds);
+                if ((le16(gd, o + 18) & 0x1) != 0 || d16(gd, o, 14, 0x2E, b64) == ipg) continue;
+                long lim = ipg - ((csum || gdtCsum) ? d16(gd, o, 28, 0x32, b64) : 0);
+                if (lim <= 0) continue;
+                byte[] ib = new byte[B]; ler(off + d32(gd, o, 4, 0x24, b64) * B, ib, 0, B);
+                byte[] t = new byte[(int) (lim * isz)]; ler(off + d32(gd, o, 8, 0x28, b64) * B, t, 0, t.length);
+                for (long i = 0; i < lim; i++)
+                    if ((ib[(int) (i / 8)] >> (i % 8) & 1) != 0)
+                        velhos.add(new Object[]{g * ipg + i + 1, java.util.Arrays.copyOfRange(t, (int) (i * isz), (int) (i * isz) + isz)});
+            }
+            if (!velhos.isEmpty()) {
+                if ((incompat & 0x8400) != 0) throw new Exception("o " + fsNome + " usa inline_data/ea_inode e tem inodes nos grupos removidos: nao suportado.");
+                long gi = 0, ii = 0;
+                for (Object[] v : velhos) {
+                    byte[] ino = (byte[]) v[1];
+                    long novoN = -1;
+                    while (novoN < 0 && gi < ngNew) {
+                        int fl = le16(gd, (int) (gi * ds) + 18);
+                        if ((fl & 0x1) == 0 || (fl & 0x4) != 0)              // tabela de inodes valida (ou zerada)
+                            for (; ii < ipg; ii++) if ((ibm[(int) gi][(int) (ii / 8)] >> (ii % 8) & 1) == 0) { novoN = gi * ipg + ii + 1; break; }
+                        if (novoN < 0) { gi++; ii = 0; }
+                    }
+                    if (novoN < 0) throw new Exception("nao cabe: faltam inodes livres nos grupos que ficam.");
+                    int o = (int) (gi * ds);
+                    bitSet(ibm[(int) gi], ii);
+                    dPut16(gd, o, 14, 0x2E, b64, d16(gd, o, 14, 0x2E, b64) - 1);
+                    if ((le16(ino, 0) & 0xF000) == 0x4000) dPut16(gd, o, 16, 0x30, b64, d16(gd, o, 16, 0x30, b64) + 1);
+                    put16(gd, o + 18, le16(gd, o + 18) & ~0x1);
+                    if (csum || gdtCsum) { long un = d16(gd, o, 28, 0x32, b64); if (ii >= ipg - un) dPut16(gd, o, 28, 0x32, b64, ipg - ii - 1); }
+                    ibmPend.add(gi);
+                    remap.put((Long) v[0], novoN);
+                    todos.add(new Object[]{novoN, ino, off + d32(gd, o, 8, 0x28, b64) * B + ii * isz, true});
+                    ii++;
+                }
+            }
+        }
+        for (long g = 0; g < ngNew; g++) {                              // inodes que ja estao nos grupos que ficam
+            if ((flOrig[(int) g] & 0x1) != 0) continue;
+            int o = (int) (g * ds);
+            long tab = d32(gd, o, 8, 0x28, b64);
+            byte[] t = new byte[(int) (ipg * isz)]; ler(off + tab * B, t, 0, t.length);
+            for (long i = 0; i < ipg; i++) {
+                if ((ibmOrig[(int) g][(int) (i / 8)] >> (i % 8) & 1) == 0) continue;
+                long num = g * ipg + i + 1;
+                if (num == 1 || num == 7) continue;                      // bad blocks e resize_inode (tratado na parte 1)
+                int io = (int) (i * isz);
+                byte[] ino = java.util.Arrays.copyOfRange(t, io, io + isz);
+                if (le16(ino, 0) == 0) continue;
+                todos.add(new Object[]{num, ino, off + tab * B + io, false});
+            }
+        }
+        {
+            long mover = 0, livreK = 0;
+            for (long blk = nb; blk < blocos; blk++) {
+                long g = (blk - first) / bpg, i = blk - (first + g * bpg);
+                if ((bm[(int) g][(int) (i / 8)] >> (i % 8) & 1) == 0 || metaRemovidos.contains(blk)) continue;
+                if (temSb.test(g) && i < 1 + gdtA + resv) continue;
+                mover++;
+            }
+            for (long g = 0; g < ngNew; g++) livreK += d16(gd, (int) (g * ds), 12, 0x2C, b64);
+            if (mover + mover / 300 + 16 + remap.size() > livreK)
+                throw new Exception("nao cabe: o " + fsNome + " tem " + mb(mover * B) + " acima de " + mb(nb * B) + " e so " + mb(livreK * B) + " livres abaixo.");
+            if (mover > 0 || !remap.isEmpty()) {
+                ExtCtx c = new ExtCtx(); c.bm = bm; c.gd = gd; c.ds = ds; c.b64 = b64; c.first = first; c.bpg = bpg; c.nb = nb;
+                c.cur[0] = first; c.B = B; c.off = off; c.csum = csum;
+                var xmap = new java.util.HashMap<Long, Long>();
+                boolean jnlBackup = (sb[0xFD] & 0xFF) == 1;
+                for (Object[] it : todos) {
+                    long num = (Long) it[0]; byte[] ino = (byte[]) it[1]; boolean ren = (Boolean) it[3];
+                    boolean mudou = ren;
+                    long acl = u32(ino, 104) | ((long) le16(ino, 118) << 32);
+                    if (acl >= nb) {                                         // bloco de xattr acima: move (o csum inclui o numero do bloco)
+                        Long nv = xmap.get(acl);
+                        if (nv == null) {
+                            nv = extAloca(c, 1)[0];
+                            byte[] xb = new byte[B]; ler(off + acl * B, xb, 0, B);
+                            if (csum && u32(xb, 0) == 0xEA020000L) {
+                                put32(xb, 16, 0); byte[] bn = new byte[8]; put32(bn, 0, (int) (long) nv); put32(bn, 4, (int) (nv >>> 32));
+                                put32(xb, 16, crc32cRaw(crc32cRaw(seed, bn, 0, 8), xb, 0, B));
+                            }
+                            gravar(off + nv * B, xb, 0, B);
+                            xmap.put(acl, nv); extLibera(c, acl);
+                        }
+                        put32(ino, 104, (int) (long) nv); put16(ino, 118, (int) (nv >>> 32)); mudou = true;
+                    }
+                    long fl = u32(ino, 32);
+                    if ((fl & 0x10000000L) == 0) {                           // sem inline data
+                        if ((fl & 0x80000L) != 0) {                          // extents
+                            var ext = new java.util.ArrayList<long[]>(); var idx = new java.util.ArrayList<Long>();
+                            extArvore(java.util.Arrays.copyOfRange(ino, 40, 100), 0, B, ext, idx, off);
+                            boolean afeta = ren && !idx.isEmpty();             // renumerado: o csum dos blocos de indice muda
+                            for (long[] x : ext) if (x[1] + x[2] > nb) afeta = true;
+                            for (long x : idx) if (x >= nb) afeta = true;
+                            if (afeta) {
+                                ext.sort((a2, b2) -> Long.compare(a2[0], b2[0]));
+                                var nova = new java.util.ArrayList<long[]>();
+                                for (long[] x : ext) {
+                                    long p = x[1], l = x[0], rem = x[2];
+                                    while (rem > 0) {
+                                        if (p < nb) { long tk = Math.min(rem, nb - p); nova.add(new long[]{l, p, tk, x[3]}); p += tk; l += tk; rem -= tk; }
+                                        else {
+                                            long[] a = extAloca(c, rem);
+                                            byte[] buf = new byte[(int) Math.min(BLOCO, a[1] * B)];
+                                            for (long d = 0; d < a[1]; ) {
+                                                int nbk = (int) Math.min(buf.length / B, a[1] - d);
+                                                ler(off + (p + d) * B, buf, 0, nbk * B); gravar(off + (a[0] + d) * B, buf, 0, nbk * B); d += nbk;
+                                            }
+                                            for (long d = 0; d < a[1]; d++) extLibera(c, p + d);
+                                            nova.add(new long[]{l, a[0], a[1], x[3]}); p += a[1]; l += a[1]; rem -= a[1];
+                                        }
+                                    }
+                                }
+                                var junta = new java.util.ArrayList<long[]>();   // junta faixas contiguas
+                                for (long[] x : nova) {
+                                    long[] u = junta.isEmpty() ? null : junta.get(junta.size() - 1);
+                                    if (u != null && u[3] == x[3] && u[0] + u[2] == x[0] && u[1] + u[2] == x[1] && u[2] + x[2] <= (x[3] != 0 ? 32767 : 32768)) u[2] += x[2];
+                                    else junta.add(x.clone());
+                                }
+                                var blocosIdx = new java.util.ArrayList<Object[]>();
+                                byte[] nr = extMonta(c, junta, extSemente(ino, num, seed), blocosIdx);
+                                for (Object[] w : blocosIdx) gravar(off + (Long) w[0] * B, (byte[]) w[1], 0, B);
+                                for (long x : idx) extLibera(c, x);
+                                long delta = blocosIdx.size() - idx.size();
+                                long un = (fl & 0x40000L) != 0 && (ro & 0x8) != 0 ? 1 : B / 512;
+                                long ib2 = (u32(ino, 28) | ((long) le16(ino, 116) << 32)) + delta * un;
+                                put32(ino, 28, (int) ib2); put16(ino, 116, (int) (ib2 >>> 32));
+                                System.arraycopy(nr, 0, ino, 40, 60);
+                                mudou = true;
+                                if (num == 8 && jnlBackup) {                 // copia do i_block do journal no superbloco
+                                    System.arraycopy(ino, 40, sb, 0x10C, 60);
+                                    put32(sb, 0x10C + 60, le32(ino, 108)); put32(sb, 0x10C + 64, le32(ino, 4));
+                                }
+                            }
+                        } else {                                             // blocos indiretos (ext2/3): so confere
+                            boolean link = (le16(ino, 0) & 0xF000) == 0xA000 && u32(ino, 4) < 60;
+                            if (!link && extIndAcima(ino, B, off, nb))
+                                throw new Exception("o inode " + num + " usa blocos indiretos acima de " + mb(nb * B) + ": realocacao so com extents.");
+                        }
+                    }
+                    if (mudou) {
+                        if (csum) extInodeCsumGrava(ino, num, isz, seed);
+                        pend.add(new Object[]{(Long) it[2], ino});
+                    }
+                }
+                // diretorios: troca os inodes renumerados nas entradas (inclusive "." e "..") e refaz os csums dos blocos
+                if (!remap.isEmpty()) {
+                    var dirPend = new java.util.LinkedHashMap<Long, byte[]>();
+                    for (Object[] it : todos) {
+                        byte[] ino = (byte[]) it[1];
+                        if ((le16(ino, 0) & 0xF000) != 0x4000) continue;
+                        long num = (Long) it[0]; boolean ren = (Boolean) it[3];
+                        long fl = u32(ino, 32);
+                        if ((fl & 0x10000000L) != 0) throw new Exception("o diretorio (inode " + num + ") e inline: nao suportado.");
+                        int iseed = extSemente(ino, num, seed);
+                        var blks = extBlocosDir(ino, B, off);
+                        for (int k = 0; k < blks.size(); k++) {
+                            long pb = blks.get(k);
+                            if (pb == 0) continue;
+                            byte[] b = dirPend.get(pb);
+                            if (b == null) { b = new byte[B]; ler(off + pb * B, b, 0, B); }
+                            boolean mud = false;
+                            for (int p = 0; p + 12 <= B; ) {
+                                int rl = le16(b, p + 4); if (rl == 0 || rl == 65535) rl = 65536;
+                                if (rl < 12 || p + rl > B) break;
+                                long in = u32(b, p);
+                                Long nv = in == 0 ? null : remap.get(in);
+                                if (nv != null) { put32(b, p, (int) (long) nv); mud = true; }
+                                p += rl;
+                            }
+                            if ((mud || ren) && csum) extDirCsum(b, B, iseed, (fl & 0x1000) != 0, k);
+                            if (mud || (ren && csum)) dirPend.put(pb, b);
+                        }
+                    }
+                    for (var e : dirPend.entrySet()) pend.add(new Object[]{off + e.getKey() * B, e.getValue()});
+                }
+            }
+        }
+        for (long g : ibmPend) {                                        // csum dos bitmaps de inodes alterados
+            int o = (int) (g * ds);
+            if (csum) { int ci = crc32cRaw(seed, ibm[(int) g], 0, (int) (ipg / 8)); put16(gd, o + 0x1A, ci); if (ds >= 64) put16(gd, o + 0x3A, ci >>> 16); }
+        }
+
+        // backups esparsos (sb+GDT+reservados) dentro dos grupos removidos: estao >= nb, somem com o grupo
+        for (long blk = nb; blk < blocos; blk++) {
+            long g = (blk - first) / bpg; byte[] x = bm[(int) g];
+            long i = blk - (first + g * bpg);
+            boolean usado = (x[(int) (i / 8)] >> (i % 8) & 1) != 0;
+            if (usado && !metaRemovidos.contains(blk)) {
+                // pode ser backup esparso (sb/GDT/reservado) do proprio grupo removido -> ok
+                long rg = (blk - first) / bpg; long rini = first + rg * bpg;
+                boolean ehBackup = temSb.test(rg) && blk - rini < 1 + gdtA + resv;
+                if (!ehBackup) throw new Exception("o " + fsNome + " tem dados acima de " + mb(nb * B) + ": sobrou bloco nao realocado (rode e2fsck -f).");
+            }
+        }
+
+        // ---- libera os metadados (flex_bg) dos grupos removidos, que ficam nos grupos lideres (< nb) ----
+        for (long blk : metaRemovidos) {
+            long g = (blk - first) / bpg;
+            if (g >= ngNew) continue;                                   // metadado dentro de grupo removido: some junto
+            long i = blk - (first + g * bpg);
+            bm[(int) g][(int) (i / 8)] &= (byte) ~(1 << (i % 8));        // marca livre
+            dPut16(gd, (int) (g * ds), 12, 0x2C, b64, d16(gd, (int) (g * ds), 12, 0x2C, b64) + 1);
+        }
+
+        // ---- resize_inode: reescreve os indiretos dos blocos reservados sem os backups dos grupos removidos ----
+        if (resizeIno && gdtA > 0) {
+            long it0 = d32(gd, 0, 8, 0x28, b64);
+            long inoOff = off + it0 * B + 6L * isz;
+            byte[] inoR = new byte[isz]; ler(inoOff, inoR, 0, isz);
+            long dindBlk = u32(inoR, 40 + 13 * 4);
+            if (dindBlk != 0 && dindBlk < nb) {
+                byte[] dind = new byte[B]; ler(off + dindBlk * B, dind, 0, B);
+                var backups = new java.util.ArrayList<Long>();
+                for (long g = 1; g < ngNew; g++) if (temSb.test(g)) backups.add(g);
+                long qtd = 1;
+                int apb = B / 4;
+                for (long k = 0; k < resv; k++) {
+                    int idx = (int) ((gdtA + k) % apb);
+                    long blk = le32(dind, idx * 4) & 0xFFFFFFFFL;
+                    if (blk == 0) continue;
+                    byte[] ind = new byte[B];
+                    for (int j = 0; j < backups.size(); j++) put32(ind, j * 4, (int) (blk + backups.get(j) * bpg));
+                    gravar(off + blk * B, ind, 0, B);
+                    qtd += 1 + backups.size();
+                }
+                long iblocks = (le32(inoR, 32) & 0x40000) != 0 && (ro & 0x8) != 0 ? qtd : qtd * (B / 512);
+                put32(inoR, 28, (int) iblocks); put16(inoR, 116, (int) (iblocks >>> 32));
+                if (csum) extInodeCsumGrava(inoR, 7, isz, seed);
+                gravar(inoOff, inoR, 0, isz);
+            }
+        }
+
+        // ---- zera os descritores removidos; recalcula csums dos bitmaps e descritores que mudaram ----
+        var bmPend = new java.util.ArrayList<Long>();
+        for (long g = ngNew; g < ng; g++) java.util.Arrays.fill(gd, (int) (g * ds), (int) (g * ds) + ds, (byte) 0);
+        for (long g = 0; g < ngNew; g++) {
+            int o = (int) (g * ds);
+            if ((le16(gd, o + 18) & 0x2) == 0) {                         // bitmap existe: recalcula o csum e grava
+                if (csum) { int cbm = crc32cRaw(seed, bm[(int) g], 0, (int) (bpg / 8)); put16(gd, o + 0x18, cbm); if (ds >= 64) put16(gd, o + 0x38, cbm >>> 16); }
+                bmPend.add(g);
+            }
+        }
+
+        // ---- superbloco ----
+        long livresB = 0, livresI = 0;
+        for (long g = 0; g < ngNew; g++) { livresB += d16(gd, (int) (g * ds), 12, 0x2C, b64); livresI += d16(gd, (int) (g * ds), 14, 0x2E, b64); }
+        long nr = Math.round((double) rBlocos * nb / blocos);
+        put32(sb, 4, (int) nb); put32(sb, 8, (int) nr); put32(sb, 12, (int) livresB);
+        if (b64) { put32(sb, 0x150, (int) (nb >>> 32)); put32(sb, 0x154, (int) (nr >>> 32)); put32(sb, 0x158, (int) (livresB >>> 32)); }
+        put32(sb, 0, (int) (ngNew * ipg));
+        put32(sb, 16, (int) livresI);
+
+        // ---- descritores: recalcula o csum de todos os grupos mantidos ----
+        if (csum || gdtCsum)
+            for (long g = 0; g < ngNew; g++) put16(gd, (int) (g * ds) + 30, extDescCsum(gd, (int) (g * ds), ds, g, csum, uuid, seed));
+
+        // ================= grava =================
+        antes.rodar();
+        for (Object[] w : pend) gravar((Long) w[0], (byte[]) w[1], 0, ((byte[]) w[1]).length);
+        for (long g : bmPend) gravar(off + bmap.applyAsLong(g) * B, bm[(int) g], 0, B);
+        for (long g : ibmPend) gravar(off + d32(gd, (int) (g * ds), 4, 0x24, b64) * B, ibm[(int) g], 0, B);
+        java.util.function.LongFunction<byte[]> sbG = g -> { byte[] c = sb.clone(); put16(c, 0x5A, (int) g); if (csum) put32(c, 0x3FC, crc32cRaw(-1, c, 0, 0x3FC)); return c; };
+        gravar(off + (first + 1) * B, gd, 0, (int) (gdtA * B));          // GDT primaria
+        gravar(off + 1024, sbG.apply(0), 0, 1024);                      // superbloco primario
+        for (long g = 1; g < ngNew; g++) if (temSb.test(g)) {           // copias nos grupos esparsos mantidos
+            gravar(off + (first + g * bpg) * B, sbG.apply(g), 0, 1024);
+            gravar(off + (first + g * bpg + 1) * B, gd, 0, (int) (gdtA * B));
+        }
+        return new long[]{blocos, nb, B};
+    }
+
+    /** Contexto do alocador de blocos do shrink do ext (bitmaps em memoria, descritores, cursor). */
+    private static final class ExtCtx { byte[][] bm; byte[] gd; int ds, B; boolean b64, csum; long first, bpg, nb, off; long[] cur = {0}; }
+
+    /** Faixa livre abaixo de nb a partir do cursor: {inicio, qtd (1..want)}; marca no bitmap e desconta do grupo. */
+    private long[] extAloca(ExtCtx c, long want) throws Exception {
+        long b = c.cur[0];
+        for (; b < c.nb; b++) { long g = (b - c.first) / c.bpg, i = b - (c.first + g * c.bpg); if ((c.bm[(int) g][(int) (i / 8)] >> (i % 8) & 1) == 0) break; }
+        if (b >= c.nb) throw new Exception("nao cabe: acabaram os blocos livres abaixo do novo fim.");
+        long n = 0;
+        while (n < want && b + n < c.nb) {
+            long x = b + n, g = (x - c.first) / c.bpg, i = x - (c.first + g * c.bpg);
+            if ((c.bm[(int) g][(int) (i / 8)] >> (i % 8) & 1) != 0) break;
+            c.bm[(int) g][(int) (i / 8)] |= (byte) (1 << (i % 8));
+            int o = (int) (g * c.ds);
+            dPut16(c.gd, o, 12, 0x2C, c.b64, d16(c.gd, o, 12, 0x2C, c.b64) - 1);
+            put16(c.gd, o + 18, le16(c.gd, o + 18) & ~0x2);
+            n++;
+        }
+        c.cur[0] = b + n;
+        return new long[]{b, n};
+    }
+
+    /** Libera o bloco no bitmap (e devolve ao contador do grupo se ficar abaixo de nb). */
+    private void extLibera(ExtCtx c, long blk) {
+        long g = (blk - c.first) / c.bpg, i = blk - (c.first + g * c.bpg);
+        if ((c.bm[(int) g][(int) (i / 8)] >> (i % 8) & 1) == 0) return;
+        c.bm[(int) g][(int) (i / 8)] &= (byte) ~(1 << (i % 8));
+        if (blk < c.nb) { int o = (int) (g * c.ds); dPut16(c.gd, o, 12, 0x2C, c.b64, d16(c.gd, o, 12, 0x2C, c.b64) + 1); }
+    }
+
+    /** Percorre a arvore de extents a partir de node[h]: folhas {lblk, pblk, len, uninit} e blocos de indice. */
+    private void extArvore(byte[] node, int h, int B, java.util.List<long[]> ext, java.util.List<Long> idx, long off) throws Exception {
+        if (le16(node, h) != 0xF30A) throw new Exception("ext: arvore de extents invalida (rode e2fsck -f).");
+        int n = le16(node, h + 2), depth = le16(node, h + 6);
+        for (int k = 0; k < n; k++) {
+            int e = h + 12 + 12 * k;
+            if (depth == 0) {
+                int len = le16(node, e + 4); boolean un = len > 32768; if (un) len -= 32768;
+                ext.add(new long[]{u32(node, e), ((long) le16(node, e + 6) << 32) | u32(node, e + 8), len, un ? 1 : 0});
+            } else {
+                long ch = ((long) le16(node, e + 8) << 32) | u32(node, e + 4);
+                idx.add(ch);
+                byte[] cb = new byte[B]; ler(off + ch * B, cb, 0, B);
+                extArvore(cb, 0, B, ext, idx, off);
+            }
+        }
+    }
+
+    /** Monta a arvore de extents (raiz de 60 bytes no inode) para as faixas; blocos de indice novos vao em out {bloco, bytes}. */
+    private byte[] extMonta(ExtCtx c, java.util.List<long[]> ext, int iseed, java.util.List<Object[]> out) throws Exception {
+        int B = c.B, cap = (B - 12) / 12;
+        var ents = new java.util.ArrayList<byte[]>(); var prim = new java.util.ArrayList<Long>();
+        for (long[] x : ext) {
+            byte[] e = new byte[12];
+            put32(e, 0, (int) x[0]); put16(e, 4, (int) (x[2] + (x[3] != 0 ? 32768 : 0))); put16(e, 6, (int) (x[1] >>> 32)); put32(e, 8, (int) x[1]);
+            ents.add(e); prim.add(x[0]);
+        }
+        int depth = 0;
+        while (ents.size() > 4) {
+            var ne = new java.util.ArrayList<byte[]>(); var np = new java.util.ArrayList<Long>();
+            for (int s = 0; s < ents.size(); s += cap) {
+                int m = Math.min(cap, ents.size() - s);
+                long blk = extAloca(c, 1)[0];
+                byte[] b = new byte[B];
+                put16(b, 0, 0xF30A); put16(b, 2, m); put16(b, 4, cap); put16(b, 6, depth);
+                for (int k = 0; k < m; k++) System.arraycopy(ents.get(s + k), 0, b, 12 + 12 * k, 12);
+                if (c.csum) put32(b, 12 + 12 * cap, crc32cRaw(iseed, b, 0, 12 + 12 * cap));
+                out.add(new Object[]{blk, b});
+                byte[] ie = new byte[12];
+                put32(ie, 0, (int) (long) prim.get(s)); put32(ie, 4, (int) blk); put16(ie, 8, (int) (blk >>> 32));
+                ne.add(ie); np.add(prim.get(s));
+            }
+            ents = ne; prim = np; depth++;
+        }
+        byte[] r = new byte[60];
+        put16(r, 0, 0xF30A); put16(r, 2, ents.size()); put16(r, 4, 4); put16(r, 6, depth);
+        for (int k = 0; k < ents.size(); k++) System.arraycopy(ents.get(k), 0, r, 12 + 12 * k, 12);
+        return r;
+    }
+
+    /** Algum bloco (dado ou indireto) do inode com blocos indiretos esta em >= nb? */
+    private boolean extIndAcima(byte[] ino, int B, long off, long nb) throws Exception {
+        for (int k = 0; k < 15; k++) {
+            long b = u32(ino, 40 + 4 * k);
+            if (b == 0) continue;
+            if (b >= nb) return true;
+            if (k >= 12 && extIndAcimaN(b, k - 11, B, off, nb)) return true;
+        }
+        return false;
+    }
+    private boolean extIndAcimaN(long blk, int nivel, int B, long off, long nb) throws Exception {
+        byte[] x = new byte[B]; ler(off + blk * B, x, 0, B);
+        for (int k = 0; k < B / 4; k++) {
+            long b = u32(x, 4 * k);
+            if (b == 0) continue;
+            if (b >= nb) return true;
+            if (nivel > 1 && extIndAcimaN(b, nivel - 1, B, off, nb)) return true;
+        }
+        return false;
+    }
+
+    /** Semente de csum do inode (metadata_csum): crc32c(seed do FS, numero, geracao). */
+    private int extSemente(byte[] ino, long num, int seed) {
+        byte[] n = new byte[4]; put32(n, 0, (int) num);
+        return crc32cRaw(crc32cRaw(seed, n, 0, 4), ino, 100, 4);
+    }
+
+    /** Blocos fisicos do diretorio, na ordem logica (0 = buraco). */
+    private java.util.List<Long> extBlocosDir(byte[] ino, int B, long off) throws Exception {
+        var out = new java.util.ArrayList<Long>();
+        long nblk = Math.ceilDiv(u32(ino, 4) | (u32(ino, 108) << 32), B);
+        if ((u32(ino, 32) & 0x80000L) != 0) {
+            var ext = new java.util.ArrayList<long[]>(); var idx = new java.util.ArrayList<Long>();
+            extArvore(java.util.Arrays.copyOfRange(ino, 40, 100), 0, B, ext, idx, off);
+            ext.sort((a, b) -> Long.compare(a[0], b[0]));
+            for (long[] x : ext) { while (out.size() < x[0]) out.add(0L); for (long d = 0; d < x[2]; d++) out.add(x[1] + d); }
+        } else {
+            for (int k = 0; k < 12; k++) out.add(u32(ino, 40 + 4 * k));
+            for (int k = 12; k < 15 && out.size() < nblk; k++) extIndLista(u32(ino, 40 + 4 * k), k - 11, B, off, out, nblk);
+        }
+        while (out.size() > nblk) out.remove(out.size() - 1);
+        return out;
+    }
+    private void extIndLista(long blk, int nivel, int B, long off, java.util.List<Long> out, long max) throws Exception {
+        if (blk == 0 || out.size() >= max) return;
+        byte[] x = new byte[B]; ler(off + blk * B, x, 0, B);
+        for (int k = 0; k < B / 4 && out.size() < max; k++) {
+            long b = u32(x, 4 * k);
+            if (nivel == 1) out.add(b); else extIndLista(b, nivel - 1, B, off, out, max);
+        }
+    }
+
+    /** Refaz o csum do bloco de diretorio: folha (dirent de cauda 0xDE) ou no htree (dx_root no bloco 0 / dx_node). */
+    private void extDirCsum(byte[] b, int B, int iseed, boolean htree, int logico) {
+        if (le32(b, B - 12) == 0 && le16(b, B - 8) == 12 && b[B - 6] == 0 && (b[B - 5] & 0xFF) == 0xDE) {
+            put32(b, B - 4, crc32cRaw(iseed, b, 0, B - 12));
+            return;
+        }
+        if (!htree) return;
+        int co = -1, rl0 = le16(b, 4); if (rl0 == 0 || rl0 == 65535) rl0 = 65536;
+        if (rl0 == B) co = 8;
+        else if (logico == 0 && rl0 == 12 && le16(b, 16) == B - 12 && le32(b, 24) == 0 && (b[29] & 0xFF) == 8) co = 32;
+        if (co < 0) return;
+        int limit = le16(b, co), count = le16(b, co + 2), to = co + limit * 8;
+        if (to + 8 > B || count > limit) return;
+        put32(b, to + 4, 0);                                            // a cauda inteira (8 bytes) entra, com o csum zerado
+        int c = crc32cRaw(iseed, b, 0, co + count * 8);
+        c = crc32cRaw(c, b, to, 8);
+        put32(b, to + 4, c);
+    }
+
+    /** A particao N de arq e ext2/3/4 e o pedido (max MB) e uma reducao? (o shrink e em Java; o crescer ja existe) */
+    private boolean ehExtReduz(String arq, int num, long max) {
+        try {
+            var d = dispositivo(arq, false);
+            try { return d.temGpt && d.ext4Info(d.particao(num)) != null && max >= 0 && max * MiB < pTam(d.particao(num)); }
+            finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /** Reduz a particao ext2/3/4 #N para max MB, em Java (extEncolher, sem resize2fs), e encolhe a entrada da GPT. */
+    private void reduzirExt(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            Object[] fi = v.ext4Info(p);
+            if (fi == null) throw new Exception("a particao #" + num + " nao e ext2/3/4.");
+            String fsNome = (String) fi[0];
+            long tam = pTam(p);
+            long[] r = v.extEncolher(pOff(p), max * MiB, fsNome, () -> {});
+            if (r == null) throw new Exception("a particao #" + num + " ja tem " + mb(tam) + " ou nada a remover.");
+            long nbBytes = r[1] * r[2];
+            put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + nbBytes) / v.setor - 1);
+            v.escreverGpt();
+            System.out.println(rotulo + ": " + fsNome + " " + mb(tam) + " -> " + mb(nbBytes) + " (em Java, sem resize2fs)");
+        } finally { v.fechar(); }
+    }
+    // ---- resize de exFAT (cresce e encolhe), em Java: sem diskpart e sem format do Windows
+
+    /** A particao N de arq e exFAT? (o resize dela e em Java, sem diskpart) */
+    private boolean ehExfat(String arq, int num) {
+        try {
+            var d = dispositivo(arq, false);
+            try { Object[] fs; return d.temGpt && (fs = d.fsInfo(d.particao(num))) != null && fs[0].equals("exFAT"); }
+            finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /**
+     * resize a.vhd#N MB|max com exFAT: cresce e encolhe, em Java (sem diskpart). Aumentar usa o espaco livre logo depois
+     * da particao; diminuir realoca o que estiver acima do novo fim (falha se nao couber).
+     */
+    private void resizeExfat(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            Object[] fs = v.fsInfo(p);
+            if (fs == null || !fs[0].equals("exFAT")) throw new Exception("a particao #" + num + " nao e exFAT.");
+            long tam = pTam(p), fimP = pOff(p) + tam, limite = (v.gptUltimo + 1) * v.setor;
+            boolean outraDepois = false;
+            for (Object[] q : v.particoes())
+                if (pOff(q) >= fimP && pOff(q) < limite) { limite = pOff(q); outraDepois = true; }
+            long livre = Math.max(0, limite - fimP);
+            long novo = (max < 0 ? tam + livre : max * MiB) / v.setor * v.setor;
+            if (novo == tam) throw new Exception("a particao #" + num + " ja tem " + mb(tam) + ".");
+            if (novo > tam && novo - tam > livre)
+                throw new Exception(livre < MiB
+                        ? "nao ha espaco livre logo depois da particao #" + num + (outraDepois ? " (ha outra particao depois dela)."
+                            : v.fisico ? " (fim do disco)." : "; aumente o disco antes (resize " + new java.io.File(caminho).getName() + " MB).")
+                        : "nao cabe: " + max + " MB, mas a particao #" + num + " so pode ir ate " + (tam + livre) / MiB + " MB.");
+            long[] r = v.exfatResize(pOff(p), novo, () -> {
+                put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novo) / v.setor - 1);
+                v.escreverGpt();
+            });
+            System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", exFAT " + r[0] + " -> " + r[1]
+                    + " clusters (em Java, sem diskpart)");
+        } finally { v.fechar(); }
+    }
+
+    /** Objeto do exFAT que ocupa clusters: raiz (0), bitmap (1), upcase (2), arquivo (3) ou pasta (4). */
+    private static final class ExfObj { int tipo, pai = -1, ent; long tam; long[] cl, novo; boolean semCadeia, mud, sujo; byte[] dados; }
+
+    /**
+     * resize exFAT em off para novoBytes, em Java: cresce e encolhe. Crescer: se os clusters novos nao cabem na FAT, a FAT
+     * aumenta e o heap e deslocado (numeros de cluster iguais); o bitmap de alocacao ganha os clusters que faltarem.
+     * Encolher: mantem FAT e heap; os clusters usados acima do novo fim (arquivos, pastas, raiz, upcase e o proprio bitmap)
+     * vao para clusters livres antes dele; arquivo contiguo (NoFatChain) que mexe vira cadeia na FAT, com o SetChecksum do
+     * conjunto refeito. Cluster usado no fim sem dono: recusa. antes.rodar() (a GPT) vem antes da 1a gravacao.
+     * Retorna {clusters antes, clusters depois}.
+     */
+    private long[] exfatResize(long off, long novoBytes, Passo antes) throws Exception {
+        byte[] b0 = new byte[512]; ler(off, b0, 0, 512);
+        if (!ascii(b0, 3, 8).equals("EXFAT   ")) throw new Exception("nao e exFAT.");
+        int bps = 1 << (b0[108] & 0xFF), spc = 1 << (b0[109] & 0xFF);
+        long clB = (long) bps * spc;
+        byte[] br = new byte[12 * bps]; ler(off, br, 0, br.length);
+        long volLen = le64(br, 72), fatOff = u32(br, 80), fatLen = u32(br, 84), heap = u32(br, 88), cc = u32(br, 92), raizCl = u32(br, 96);
+        if ((br[110] & 0xFF) != 1) throw new Exception("exFAT com 2 FATs (TexFAT) nao suportado.");
+        if ((le16(br, 106) & 0x2) != 0) throw new Exception("o exFAT esta sujo (nao foi desmontado limpo): rode chkdsk/fsck.exfat antes.");
+        long volNovo = novoBytes / bps;
+        if (volNovo == volLen) throw new Exception("o exFAT ja ocupa a particao toda.");
+        byte[] fat = new byte[Math.toIntExact(fatLen * bps)]; ler(off + fatOff * bps, fat, 0, fat.length);
+        final long heap0 = heap, cc0 = cc;
+        java.util.function.LongUnaryOperator clOff = c -> off + (heap0 + (c - 2) * spc) * bps;
+
+        // ---- objetos (raiz, bitmap, upcase, arquivos e pastas), percorrendo a arvore ----
+        var objs = new java.util.ArrayList<ExfObj>();
+        ExfObj raiz = new ExfObj(); raiz.tipo = 0; raiz.cl = exfCadeia(fat, raizCl, -1, false, cc0);
+        raiz.dados = exfLer(raiz.cl, clB, clOff); objs.add(raiz);
+        var fila = new java.util.ArrayDeque<Integer>(); fila.add(0);
+        int iBm = -1;
+        while (!fila.isEmpty()) {
+            int di = fila.poll(); byte[] b = objs.get(di).dados;
+            for (int o = 0; o + 32 <= b.length; o += 32) {
+                int t = b[o] & 0xFF;
+                if (t == 0) break;
+                if ((t & 0x80) == 0) continue;
+                if ((t == 0x81 || t == 0x82) && di == 0) {
+                    ExfObj x = new ExfObj(); x.tipo = t == 0x81 ? 1 : 2; x.pai = di; x.ent = o; x.tam = le64(b, o + 24);
+                    x.cl = exfCadeia(fat, u32(b, o + 20), Math.ceilDiv(x.tam, clB), false, cc0);
+                    if (t == 0x81) iBm = objs.size();
+                    objs.add(x);
+                } else if (t == 0x85) {
+                    int sec = b[o + 1] & 0xFF, st = o + 32;
+                    if (sec < 1 || o + 32 * (sec + 1) > b.length || (b[st] & 0xFF) != 0xC0) throw new Exception("exFAT: conjunto de entradas invalido: rode fsck.exfat.");
+                    for (int k = 2; k <= sec; k++) if ((b[o + 32 * k] & 0xFF) == 0xE1) throw new Exception("exFAT com vendor allocation entry: nao suportado.");
+                    ExfObj x = new ExfObj(); x.pai = di; x.ent = o; x.tam = le64(b, st + 24);
+                    x.semCadeia = (b[st + 1] & 0x2) != 0;
+                    x.tipo = (le16(b, o + 4) & 0x10) != 0 ? 4 : 3;
+                    long first = u32(b, st + 20);
+                    x.cl = first >= 2 && x.tam > 0 ? exfCadeia(fat, first, Math.ceilDiv(x.tam, clB), x.semCadeia, cc0) : new long[0];
+                    objs.add(x);
+                    if (x.tipo == 4 && x.cl.length > 0) { x.dados = exfLer(x.cl, clB, clOff); fila.add(objs.size() - 1); }
+                    o += 32 * sec;
+                }
+            }
+        }
+        if (iBm < 0) throw new Exception("exFAT sem bitmap de alocacao.");
+        ExfObj bmO = objs.get(iBm);
+        byte[] bm = java.util.Arrays.copyOf(exfLer(bmO.cl, clB, clOff), (int) Math.ceilDiv(cc0, 8));
+        java.util.function.LongPredicate usado = c -> (bm[(int) ((c - 2) / 8)] >> ((c - 2) % 8) & 1) != 0;
+
+        if (volNovo > volLen) {
+            // ================= CRESCER =================
+            long align = Math.min(heap & -heap, Math.max(spc, 2048)), fatLenN = fatLen, heapN = heap, ccN = cc;
+            for (int i = 0; i < 12; i++) {
+                ccN = Math.min((volNovo - heapN) / spc, 0xFFFFFFF5L);
+                long need = Math.ceilDiv((ccN + 2) * 4, bps);
+                if (need > fatLenN) { fatLenN = need; heapN = Math.ceilDiv(fatOff + fatLenN, align) * align; }
+            }
+            ccN = Math.min((volNovo - heapN) / spc, 0xFFFFFFF5L);
+            if (ccN < cc) throw new Exception("o exFAT nao cresce com tao pouco espaco (a FAT maior come o que sobra).");
+            if (Math.ceilDiv(Math.ceilDiv(ccN, 8), clB) > bmO.cl.length && cc + 1 + Math.ceilDiv(Math.ceilDiv(ccN, 8), clB) > ccN + 1)
+                throw new Exception("o exFAT nao cresce com tao pouco espaco (nao cabe o bitmap maior).");
+            long bmBytes = Math.ceilDiv(ccN, 8), bmCl = Math.ceilDiv(bmBytes, clB);
+            // o bitmap tem que ser contiguo (o kernel e o fsck leem em sequencia): se precisar de mais clusters, vai inteiro
+            // para uma faixa nova logo depois dos clusters antigos e os clusters velhos dele ficam livres
+            boolean bmMove = bmCl > bmO.cl.length;
+            long[] bmNovo = bmO.cl;
+            if (bmMove) { bmNovo = new long[(int) bmCl]; for (int i = 0; i < bmCl; i++) bmNovo[i] = cc + 2 + i; }
+            antes.rodar();
+            long desloca = (heapN - heap) * bps;
+            if (desloca > 0) {                                          // move o heap para frente, do fim para o inicio
+                byte[] buf = new byte[BLOCO];
+                long orig = off + heap * bps;
+                for (long pp = cc * clB; pp > 0; ) {
+                    int n = (int) Math.min(BLOCO, pp); pp -= n;
+                    ler(orig + pp, buf, 0, n); gravar(orig + desloca + pp, buf, 0, n);
+                }
+            }
+            final long hN = heapN;
+            java.util.function.LongUnaryOperator clOffN = c -> off + (hN + (c - 2) * spc) * bps;
+            byte[] fatN = java.util.Arrays.copyOf(fat, Math.toIntExact(fatLenN * bps));
+            byte[] bmN = java.util.Arrays.copyOf(bm, (int) bmBytes);
+            if (bmMove) {
+                for (long c : bmO.cl) { put32(fatN, (int) (4 * c), 0); bmN[(int) ((c - 2) / 8)] &= (byte) ~(1 << ((c - 2) % 8)); }
+                for (int i = 0; i < bmNovo.length; i++) {
+                    put32(fatN, (int) (4 * bmNovo[i]), i + 1 < bmNovo.length ? (int) bmNovo[i + 1] : -1);
+                    long c = bmNovo[i] - 2; bmN[(int) (c / 8)] |= (byte) (1 << (c % 8));
+                }
+                put32(raiz.dados, bmO.ent + 20, (int) bmNovo[0]);
+            }
+            byte[] bmCls = java.util.Arrays.copyOf(bmN, (int) (bmNovo.length * clB));
+            for (int i = 0; i < bmNovo.length; i++) gravar(clOffN.applyAsLong(bmNovo[i]), bmCls, (int) (i * clB), (int) clB);
+            put64(raiz.dados, bmO.ent + 24, bmBytes);                   // DataLength do bitmap na raiz
+            for (int i = 0; i < raiz.cl.length; i++) gravar(clOffN.applyAsLong(raiz.cl[i]), raiz.dados, (int) (i * clB), (int) clB);
+            gravar(off + fatOff * bps, fatN, 0, fatN.length);
+            put32(br, 84, (int) fatLenN); put32(br, 88, (int) heapN); put32(br, 92, (int) ccN);
+            exfBoot(off, br, bps, volNovo);
+            return new long[]{cc, ccN};
+        }
+
+        // ================= ENCOLHER =================
+        long ccN = Math.min((volNovo - heap) / spc, 0xFFFFFFF5L);
+        if (ccN < 16 || volNovo <= heap) throw new Exception("tamanho pequeno demais para o exFAT.");
+        long ultimo = ccN + 1;
+        var dono = new java.util.BitSet();
+        for (ExfObj x : objs) for (long c : x.cl) dono.set((int) c);
+        for (long c = ultimo + 1; c <= cc + 1; c++)
+            if (usado.test(c) && !dono.get((int) c)) throw new Exception("exFAT: cluster " + c + " em uso no fim sem dono (rode fsck.exfat).");
+        long bmBytes = Math.ceilDiv(ccN, 8), bmCl = Math.ceilDiv(bmBytes, clB);
+        java.util.function.LongConsumer limpa = c -> bm[(int) ((c - 2) / 8)] &= (byte) ~(1 << ((c - 2) % 8));
+        java.util.function.LongConsumer marca = c -> bm[(int) ((c - 2) / 8)] |= (byte) (1 << ((c - 2) % 8));
+        if (bmO.cl.length > bmCl) {                                     // o bitmap encolhe: devolve os clusters a mais
+            for (int i = (int) bmCl; i < bmO.cl.length; i++) { long c = bmO.cl[i]; if (c <= ultimo) limpa.accept(c); }
+            bmO.cl = java.util.Arrays.copyOf(bmO.cl, (int) bmCl); bmO.mud = true;
+        }
+        long precisa = 0, livres = 0;
+        for (ExfObj x : objs) for (long c : x.cl) if (c > ultimo) precisa++;
+        for (long c = 2; c <= ultimo; c++) if (!usado.test(c) && u32(fat, (int) (4 * c)) != 0xFFFFFFF7L) livres++;
+        if (precisa > livres) throw new Exception("nao cabe: o exFAT tem " + mb(precisa * clB) + " acima de " + mb(ccN * clB) + " e so " + mb(livres * clB) + " livres abaixo.");
+        long[] cur = {2};
+        var copias = new java.util.ArrayList<long[]>();
+        for (ExfObj x : objs) {                                         // bitmap e upcase: inteiros numa faixa contigua
+            if (x.tipo != 1 && x.tipo != 2) continue;
+            x.novo = x.cl.clone();
+            boolean acima = false;
+            for (long c : x.cl) if (c > ultimo) acima = true;
+            if (!acima) continue;
+            long n = x.cl.length, ini = -1, run = 0;
+            for (long c = 2; c <= ultimo && ini < 0; c++) {
+                boolean livre = !usado.test(c) && u32(fat, (int) (4 * c)) != 0xFFFFFFF7L;
+                run = livre ? run + 1 : 0;
+                if (run == n) ini = c - n + 1;
+            }
+            if (ini < 0) throw new Exception("nao cabe: o " + (x.tipo == 1 ? "bitmap" : "upcase") + " do exFAT precisa de " + n + " clusters seguidos livres abaixo do novo fim.");
+            for (int i = 0; i < n; i++) {
+                if (x.cl[i] <= ultimo) limpa.accept(x.cl[i]);
+                marca.accept(ini + i);
+                x.novo[i] = ini + i; copias.add(new long[]{x.cl[i], ini + i});
+            }
+            x.mud = true;
+        }
+        for (ExfObj x : objs) {
+            if (x.tipo == 1 || x.tipo == 2) continue;
+            x.novo = x.cl.clone();
+            for (int i = 0; i < x.cl.length; i++) {
+                if (x.cl[i] <= ultimo) continue;
+                while (usado.test(cur[0]) || u32(fat, (int) (4 * cur[0])) == 0xFFFFFFF7L) cur[0]++;
+                marca.accept(cur[0]);
+                x.novo[i] = cur[0]; copias.add(new long[]{x.cl[i], cur[0]}); cur[0]++;
+                x.mud = true;
+            }
+        }
+        antes.rodar();
+        byte[] cl = new byte[(int) clB];
+        for (long[] c : copias) { ler(clOff.applyAsLong(c[0]), cl, 0, (int) clB); gravar(clOff.applyAsLong(c[1]), cl, 0, (int) clB); }
+        // FAT: cadeias dos objetos que mudaram (contiguo que mexeu vira cadeia); entradas alem do novo fim zeradas
+        for (ExfObj x : objs) {
+            if (!x.mud || x.novo.length == 0) continue;
+            for (int i = 0; i < x.novo.length; i++) put32(fat, (int) (4 * x.novo[i]), i + 1 < x.novo.length ? (int) x.novo[i + 1] : -1);
+        }
+        for (long c = ultimo + 1; c <= cc + 1 && 4 * c + 4 <= fat.length; c++) put32(fat, (int) (4 * c), 0);
+        // entradas de diretorio
+        for (ExfObj x : objs) {
+            if (!x.mud) continue;
+            if (x.tipo == 0) { put32(br, 96, (int) x.novo[0]); continue; }
+            byte[] pb = objs.get(x.pai).dados;
+            objs.get(x.pai).sujo = true;
+            if (x.tipo == 1) { put32(pb, x.ent + 20, (int) x.novo[0]); continue; }
+            if (x.tipo == 2) { put32(pb, x.ent + 20, (int) x.novo[0]); continue; }
+            int st = x.ent + 32;
+            if (x.novo.length > 0) put32(pb, st + 20, (int) x.novo[0]);
+            pb[st + 1] &= (byte) ~0x2;                                   // agora com cadeia na FAT
+            exfSetChecksum(pb, x.ent);
+        }
+        put64(objs.get(0).dados, bmO.ent + 24, bmBytes);              // DataLength do bitmap
+        objs.get(0).sujo = true;
+        for (ExfObj x : objs) {
+            if (x.dados == null || !(x.sujo || x.mud)) continue;
+            for (int i = 0; i < x.novo.length; i++) gravar(clOff.applyAsLong(x.novo[i]), x.dados, (int) (i * clB), (int) clB);
+        }
+        byte[] bmN = java.util.Arrays.copyOf(bm, (int) bmBytes);
+        if (ccN % 8 != 0) bmN[(int) (bmBytes - 1)] &= (byte) ((1 << (ccN % 8)) - 1);
+        byte[] bmCls = java.util.Arrays.copyOf(bmN, (int) (bmO.novo.length * clB));
+        for (int i = 0; i < bmO.novo.length; i++) gravar(clOff.applyAsLong(bmO.novo[i]), bmCls, (int) (i * clB), (int) clB);
+        gravar(off + fatOff * bps, fat, 0, fat.length);
+        put32(br, 92, (int) ccN);
+        exfBoot(off, br, bps, volNovo);
+        return new long[]{cc, ccN};
+    }
+
+    /** Clusters do objeto: contiguo (NoFatChain) ou pela FAT (n < 0 = ate o fim da cadeia). */
+    private long[] exfCadeia(byte[] fat, long first, long n, boolean semCadeia, long cc) throws Exception {
+        if (first < 2) return new long[0];
+        if (semCadeia) { long[] r = new long[(int) n]; for (int i = 0; i < n; i++) r[i] = first + i; return r; }
+        var l = new java.util.ArrayList<Long>();
+        for (long c = first; c >= 2 && c <= cc + 1 && (n < 0 || l.size() < n); c = u32(fat, (int) (4 * c))) {
+            l.add(c);
+            if (l.size() > cc) throw new Exception("exFAT: cadeia em laco na FAT (rode fsck.exfat).");
+        }
+        if (n >= 0 && l.size() < n) throw new Exception("exFAT: cadeia curta na FAT (rode fsck.exfat).");
+        long[] r = new long[l.size()]; for (int i = 0; i < r.length; i++) r[i] = l.get(i); return r;
+    }
+
+    private byte[] exfLer(long[] cl, long clB, java.util.function.LongUnaryOperator clOff) throws java.io.IOException {
+        byte[] b = new byte[(int) (cl.length * clB)];
+        for (int i = 0; i < cl.length; i++) ler(clOff.applyAsLong(cl[i]), b, (int) (i * clB), (int) clB);
+        return b;
+    }
+
+    /** SetChecksum do conjunto de entradas que comeca em b[o] (pula os bytes 2 e 3 da 1a entrada). */
+    private void exfSetChecksum(byte[] b, int o) {
+        int n = 32 * ((b[o + 1] & 0xFF) + 1), cs = 0;
+        for (int i = 0; i < n; i++) if (i != 2 && i != 3) cs = (((cs & 1) != 0 ? 0x8000 : 0) + (cs >>> 1) + (b[o + i] & 0xFF)) & 0xFFFF;
+        put16(b, o + 2, cs);
+    }
+
+    /** Regiao de boot com VolumeLength novo e PercentInUse desconhecido; checksum (setor 11) e copia nos setores 12-23. */
+    private void exfBoot(long off, byte[] br, int bps, long volNovo) throws java.io.IOException {
+        put64(br, 72, volNovo);
+        br[112] = (byte) 0xFF;
+        int cs = 0;
+        for (int i = 0; i < 11 * bps; i++)
+            if (i != 106 && i != 107 && i != 112) cs = (((cs & 1) != 0 ? 0x80000000 : 0) + (cs >>> 1) + (br[i] & 0xFF));
+        for (int i = 11 * bps; i < 12 * bps; i += 4) put32(br, i, cs);
+        gravar(off, br, 0, br.length);
+        gravar(off + 12L * bps, br, 0, br.length);
+    }
+
+    /** Confere, so lendo, se estenderRefs vai achar o que precisa (faixas de 64 MB, container livre e do fim, faixa do fim
+     *  no medium allocator, arvore de containers de 1 nivel); senao recusa antes de gravar qualquer coisa. */
+    private void refsConfereEstender() throws Exception {
+        byte[] vbr = refsLer(0, 4096);
+        long velho = le64(vbr, 24) / le32(vbr, 36);
+        if ((long) le32(vbr, 0x20) * le32(vbr, 0x24) != 4096) throw new Exception("ReFS: so cluster de 4 KB e suportado.");
+        if (velho % REFS_BANDA != 0) throw new Exception("ReFS com tamanho fora das faixas de 64 MB: crescer em Java nao suportado.");
+        byte[] sb = refsLer(30, 4096);
+        if (!ascii(sb, 0, 4).equals("SUPB")) throw new Exception("ReFS: superbloco nao encontrado.");
+        int co = le32(sb, 80 + 32);
+        byte[] ck0 = refsLer(le64(sb, co), 4096), ck1 = refsLer(le64(sb, co + 8), 4096);
+        byte[] c = Long.compareUnsigned(le64(ck1, 96), le64(ck0, 96)) > 0 ? ck1 : ck0;
+        int arr = le32(c, 148);
+        byte[] p7 = refsPag(c, le32(c, arr + 4 * 7), false);
+        if (p7[noRefs(p7) + 12] != 0) throw new Exception("ReFS: arvore de containers com mais de um nivel: crescer em Java nao suportado.");
+        boolean fim = false, livre = false;
+        for (byte[][] r : registrosRefs(p7)) {
+            refsCont.put(le64(r[1], 0), le64(r[1], 144));
+            if (le64(r[1], 144) == velho - REFS_BANDA) fim = true;
+            if (le32(r[1], 20) == 0x2000) livre = true;
+        }
+        if (!fim || !livre) throw new Exception("ReFS: containers diferentes do esperado: crescer em Java nao suportado.");
+        byte[] pg = refsPag(c, le32(c, arr + 4), true);
+        while (pg[noRefs(pg) + 12] > 0) {
+            int h = noRefs(pg), ks = le32(pg, h + 16), n = le32(pg, h + 20);
+            int rr = h + (le32(pg, h + ks + 4 * (n - 1)) & 0xFFFF);
+            pg = refsPag(pg, rr + le16(pg, rr + 10), true);
+        }
+        boolean fv = false;
+        for (byte[][] r : registrosRefs(pg)) if (le64(r[0], 0) == velho - REFS_BANDA) fv = true;
+        if (!fv) throw new Exception("ReFS: faixa do fim nao esta no medium allocator: crescer em Java nao suportado.");
+    }
+
+    /** A particao N de arq e ReFS e o pedido (max MB, ou max) e um aumento? */
+    private boolean ehRefsCresce(String arq, int num, long max) {
+        try {
+            var d = dispositivo(arq, false);
+            try { Object[] p; Object[] fs; return d.temGpt && (fs = d.fsInfo(p = d.particao(num))) != null && fs[0].equals("ReFS") && (max < 0 || max * MiB > pTam(p)); }
+            finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /** Aumenta a particao ReFS #N para max MB (ou max), em Java (estenderRefs, sem diskpart), em faixas de 64 MB. */
+    private void crescerRefs(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            Object[] fs = v.fsInfo(p);
+            if (fs == null || !fs[0].equals("ReFS")) throw new Exception("a particao #" + num + " nao e ReFS.");
+            long tam = pTam(p), fimP = pOff(p) + tam, limite = (v.gptUltimo + 1) * v.setor;
+            boolean outraDepois = false;
+            for (Object[] q : v.particoes())
+                if (pOff(q) >= fimP && pOff(q) < limite) { limite = pOff(q); outraDepois = true; }
+            long livre = Math.max(0, limite - fimP), banda = REFS_BANDA * 4096;
+            long alvo = max < 0 ? tam + livre : max * MiB;
+            if (alvo - tam > livre)
+                throw new Exception(livre < MiB
+                        ? "nao ha espaco livre logo depois da particao #" + num + (outraDepois ? " (ha outra particao depois dela)."
+                            : v.fisico ? " (fim do disco)." : "; aumente o disco antes (resize " + new java.io.File(caminho).getName() + " MB).")
+                        : "nao cabe: " + max + " MB, mas a particao #" + num + " so pode ir ate " + (tam + livre) / MiB + " MB.");
+            long novoBytes = alvo / banda * banda, fsBytes = (Long) fs[1];
+            if (novoBytes <= fsBytes) throw new Exception("o ReFS cresce em faixas de 64 MB: precisa de pelo menos " + mb(fsBytes + banda) + " (tem " + mb(fsBytes) + ").");
+            v.refsBase = pOff(p);
+            v.refsConfereEstender();                                     // so leitura: recusa antes de gravar
+            long novaPart = Math.max(tam, novoBytes);
+            put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novaPart) / v.setor - 1);
+            v.escreverGpt();
+            v.estenderRefs(novoBytes / 4096);
+            System.out.println(rotulo + ": ReFS " + mb(fsBytes) + " -> " + mb(novoBytes) + " (em Java, sem diskpart)");
+        } finally { v.fechar(); }
+    }
+    // ---- resize de NTFS (cresce e encolhe), em Java: sem diskpart
+
+    /** A particao N de arq e NTFS? (o resize dela e em Java, sem diskpart) */
+    private boolean ehNtfs(String arq, int num) {
+        try {
+            var d = dispositivo(arq, false);
+            try { Object[] fs; return d.temGpt && (fs = d.fsInfo(d.particao(num))) != null && fs[0].equals("NTFS"); }
+            finally { d.fechar(); }
+        } catch (Exception e) { return false; }
+    }
+
+    /** resize a.vhd#N MB|max com NTFS: cresce e encolhe, em Java (sem diskpart). Diminuir realoca o que estiver no fim. */
+    private void resizeNtfs(String caminho, int num, long max, String rotulo) throws Exception {
+        var v = dispositivo(caminho, true);
+        try {
+            if (!v.temGpt) throw new Exception(caminho + " nao tem GPT.");
+            Object[] p = v.particao(num);
+            Object[] fs = v.fsInfo(p);
+            if (fs == null || !fs[0].equals("NTFS")) throw new Exception("a particao #" + num + " nao e NTFS.");
+            long tam = pTam(p), fimP = pOff(p) + tam, limite = (v.gptUltimo + 1) * v.setor;
+            boolean outraDepois = false;
+            for (Object[] q : v.particoes())
+                if (pOff(q) >= fimP && pOff(q) < limite) { limite = pOff(q); outraDepois = true; }
+            long livre = Math.max(0, limite - fimP);
+            long novo = (max < 0 ? tam + livre : max * MiB) / v.setor * v.setor;
+            if (novo == tam) throw new Exception("a particao #" + num + " ja tem " + mb(tam) + ".");
+            if (novo > tam && novo - tam > livre)
+                throw new Exception(livre < MiB
+                        ? "nao ha espaco livre logo depois da particao #" + num + (outraDepois ? " (ha outra particao depois dela)."
+                            : v.fisico ? " (fim do disco)." : "; aumente o disco antes (resize " + new java.io.File(caminho).getName() + " MB).")
+                        : "nao cabe: " + max + " MB, mas a particao #" + num + " so pode ir ate " + (tam + livre) / MiB + " MB.");
+            long[] r = v.ntfsResize(pOff(p), novo, () -> {
+                put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novo) / v.setor - 1);
+                v.escreverGpt();
+            });
+            System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", NTFS " + r[0] + " -> " + r[1]
+                    + " clusters (em Java, sem diskpart)");
+        } finally { v.fechar(); }
+    }
+
+    /** Atributo nao residente de um registro da MFT: registro, offset no registro, runs {lcn (-1 esparso), qtd}. */
+    private static final class NtAt { int rec, off; long[][] runs; boolean mud; }
+
+    /**
+     * resize NTFS em off para novoBytes (setores - 1: o ultimo e a copia do boot), em Java. Le a MFT inteira para a memoria.
+     * Crescer: $Bitmap maior (ganha clusters no fim se precisar), $BadClus:$Bad estendido, boot e copia no novo fim.
+     * Encolher: os runs de todos os atributos nao residentes que passam do novo fim vao para clusters livres antes dele
+     * (inclusive $MFT, $MFTMirr e $LogFile, com o boot apontando para o lugar novo); o registro da MFT cresce se o runlist
+     * crescer (falha se nao couber); $Bitmap e $BadClus encolhem. Recusa volume sujo, $LogFile pendente, cluster defeituoso
+     * ou cluster em uso sem dono no fim. Tudo e conferido antes; antes.rodar() (a GPT) vem antes da 1a gravacao.
+     * Retorna {clusters antes, clusters depois}.
+     */
+    private long[] ntfsResize(long off, long novoBytes, Passo antes) throws Exception {
+        byte[] bs = new byte[512]; ler(off, bs, 0, 512);
+        if (!ascii(bs, 3, 8).equals("NTFS    ")) throw new Exception("nao e NTFS.");
+        int bps = le16(bs, 0x0B), spc = bs[0x0D] & 0xFF, cr = bs[0x40];
+        if (spc > 0x80) spc = 1 << (256 - spc);
+        final long cl = (long) bps * spc;
+        final int rec = cr > 0 ? (int) (cr * cl) : 1 << -cr;
+        long tot = le64(bs, 0x28), nc = tot / spc, mftLcn = le64(bs, 0x30);
+        long totN = novoBytes / bps - 1, ncN = totN / spc;
+        if (totN == tot) throw new Exception("o NTFS ja ocupa a particao toda.");
+        byte[] boot = new byte[bps]; ler(off, boot, 0, bps);
+
+        // ---- MFT inteira para a memoria (runs do $MFT, inclusive os que estao em registros de extensao) ----
+        byte[] r0 = new byte[rec]; ler(off + mftLcn * cl, r0, 0, rec); ntDesfaz(r0, 0);
+        var ext0 = new java.util.TreeMap<Long, long[][]>();
+        long[] mftTam = {-1};
+        ntExtents(r0, 0x80, null, ext0, mftTam);
+        long[][] mftRuns = ntJunta(ext0);
+        int ia = ntAchar(r0, 0x20, null);
+        if (ia >= 0) {                                                   // $ATTRIBUTE_LIST do $MFT: extents em outros registros
+            byte[] al = ntConteudo(off, cl, r0, ia);
+            var vistos = new java.util.HashSet<Long>();
+            for (int e = 0; e + 26 <= al.length && le16(al, e + 4) > 0; e += le16(al, e + 4)) {
+                long rr = le64(al, e + 16) & 0xFFFFFFFFFFFFL;
+                if (le32(al, e) != 0x80 || rr == 0 || !vistos.add(rr)) continue;
+                byte[] x = ntLerRuns(off, cl, mftRuns, rr * rec, rec); ntDesfaz(x, rr);
+                ntExtents(x, 0x80, null, ext0, mftTam);
+            }
+            mftRuns = ntJunta(ext0);
+        }
+        if (mftTam[0] <= 0 || mftTam[0] > (1L << 30)) throw new Exception("NTFS: tamanho da MFT invalido ou grande demais.");
+        int nRec = (int) (mftTam[0] / rec);
+        byte[] mftDados = ntLerRuns(off, cl, mftRuns, 0, (int) mftTam[0]);
+        byte[][] R = new byte[nRec][];
+        for (int n = 0; n < nRec; n++) {
+            byte[] x = java.util.Arrays.copyOfRange(mftDados, n * rec, (n + 1) * rec);
+            if (!ascii(x, 0, 4).equals("FILE") || (le16(x, 0x16) & 1) == 0) {
+                if (ascii(x, 0, 4).equals("BAAD")) throw new Exception("NTFS: registro " + n + " da MFT danificado: rode chkdsk.");
+                continue;
+            }
+            ntDesfaz(x, n);
+            R[n] = x;
+        }
+        mftDados = null;
+        for (int n = 0; n < 12; n++) if (R[n] == null) throw new Exception("NTFS: registro de sistema " + n + " ausente.");
+
+        // ---- volume limpo? ($Volume sem dirty, $LogFile sem transacoes pendentes) ----
+        int iv = ntAchar(R[3], 0x70, null);
+        if (iv >= 0) { int vo = iv + le16(R[3], iv + 0x14); if ((le16(R[3], vo + 0x0A) & 1) != 0) throw new Exception("o NTFS esta sujo (dirty): rode chkdsk antes."); }
+        {
+            int il = ntAchar(R[2], 0x80, null);
+            long[][] lr = ntRunsAt(R[2], il);
+            byte[] pg = ntLerRuns(off, cl, lr, 0, 4096);
+            boolean limpo = true;
+            for (byte x : pg) if (x != (byte) 0xFF) { limpo = false; break; }
+            if (!limpo) {
+                if (!ascii(pg, 0, 4).equals("RSTR")) throw new Exception("NTFS: $LogFile invalido: monte e desmonte no Windows antes.");
+                int ra = le16(pg, 0x18);
+                if ((le16(pg, ra + 0x0E) & 0x2) == 0 && le16(pg, ra + 0x0C) != 0xFFFF)
+                    throw new Exception("NTFS: $LogFile com transacoes pendentes: monte e desmonte no Windows (ou rode chkdsk) antes.");
+            }
+        }
+
+        // ---- atributos nao residentes de todos os registros ----
+        var ats = new java.util.ArrayList<NtAt>();
+        NtAt atBm = null, atBad = null, atMft0 = null, atMir = null;
+        for (int n = 0; n < nRec; n++) {
+            byte[] x = R[n]; if (x == null) continue;
+            for (int a = le16(x, 0x14); a + 16 <= rec && le32(x, a) != -1 && le32(x, a + 4) > 0; a += le32(x, a + 4)) {
+                if (x[a + 8] == 0) continue;
+                NtAt t = new NtAt(); t.rec = n; t.off = a; t.runs = ntRunsAt(x, a);
+                ats.add(t);
+                int tipo = le32(x, a), nl = x[a + 9] & 0xFF;
+                if (n == 6 && tipo == 0x80 && nl == 0) atBm = t;
+                if (n == 8 && tipo == 0x80 && nl == 4) atBad = t;
+                if (n == 0 && tipo == 0x80 && nl == 0 && le64(x, a + 0x10) == 0) atMft0 = t;
+                if (n == 1 && tipo == 0x80 && nl == 0) atMir = t;
+            }
+        }
+        if (atBm == null || atBad == null || atMft0 == null || atMir == null) throw new Exception("NTFS: arquivos de sistema incompletos.");
+        int mirCount = (int) (le64(R[1], atMir.off + 0x30) / rec);
+        long bmTam = le64(R[6], atBm.off + 0x30);
+        byte[] bm = ntLerRuns(off, cl, atBm.runs, 0, (int) bmTam);
+        for (long[] x : atBad.runs) if (x[0] >= 0) throw new Exception("NTFS com clusters defeituosos marcados: nao suportado.");
+
+        long bmN = Math.ceilDiv(Math.ceilDiv(ncN, 8), 8) * 8;
+        var copias = new java.util.ArrayList<long[]>();               // {origem, destino, qtd}
+        if (ncN > nc) {
+            // ================= CRESCER =================
+            long aloc = le64(R[6], atBm.off + 0x28);
+            if (bmN > aloc) {                                            // o $Bitmap ganha clusters no inicio da area nova
+                long k = Math.ceilDiv(bmN - aloc, cl);
+                long[][] nr = java.util.Arrays.copyOf(atBm.runs, atBm.runs.length + 1);
+                nr[nr.length - 1] = new long[]{nc, k};
+                atBm.runs = ntMesclar(nr); atBm.mud = true;
+                ntCampo(R[6], atBm.off, 0x18, le64(R[6], atBm.off + 0x18) + k);
+                ntCampo(R[6], atBm.off, 0x28, aloc + k * cl);
+            }
+            byte[] bmNovo = java.util.Arrays.copyOf(bm, (int) bmN);
+            for (long c = nc; c < Math.min((long) bm.length * 8, ncN); c++) bmNovo[(int) (c / 8)] &= (byte) ~(1 << (c % 8));   // eram "alem do fim"
+            if (bmN > aloc) for (long c = nc; c < nc + Math.ceilDiv(bmN - aloc, cl); c++) bmNovo[(int) (c / 8)] |= (byte) (1 << (c % 8));
+            for (long c = ncN; c < bmN * 8; c++) bmNovo[(int) (c / 8)] |= (byte) (1 << (c % 8));
+            bm = bmNovo;
+        } else {
+            // ================= ENCOLHER =================
+            final byte[] bm0 = bm;
+            java.util.function.LongPredicate usado = c -> (bm0[(int) (c / 8)] >> (c % 8) & 1) != 0;
+            var dono = new java.util.BitSet();
+            for (NtAt t : ats) { if (t == atBad) continue; for (long[] x : t.runs) if (x[0] >= 0) for (long c = Math.max(x[0], ncN); c < x[0] + x[1]; c++) dono.set((int) c); }
+            for (long c = ncN; c < nc; c++) if (usado.test(c) && !dono.get((int) c)) throw new Exception("NTFS: cluster " + c + " em uso no fim sem dono: rode chkdsk.");
+            // faixas livres abaixo do novo fim
+            var livres = new java.util.ArrayList<long[]>();
+            long tot0 = 0, precisa = dono.cardinality();
+            for (long c = 0; c < ncN; ) {
+                if (usado.test(c)) { c++; continue; }
+                long s = c; while (c < ncN && !usado.test(c)) c++;
+                livres.add(new long[]{s, c - s}); tot0 += c - s;
+            }
+            if (precisa + 16 > tot0) throw new Exception("nao cabe: o NTFS tem " + mb(precisa * cl) + " acima de " + mb(ncN * cl) + " e so " + mb(tot0 * cl) + " livres abaixo.");
+            for (NtAt t : ats) {
+                if (t == atBad) continue;
+                boolean acima = false;
+                for (long[] x : t.runs) if (x[0] >= 0 && x[0] + x[1] > ncN) acima = true;
+                if (!acima) continue;
+                var nr = new java.util.ArrayList<long[]>();
+                for (long[] x : t.runs) {
+                    if (x[0] < 0 || x[0] + x[1] <= ncN) { nr.add(x.clone()); continue; }
+                    long lcn = x[0], rem = x[1];
+                    if (lcn < ncN) { nr.add(new long[]{lcn, ncN - lcn}); rem -= ncN - lcn; lcn = ncN; }
+                    while (rem > 0) {
+                        long[] f = null;
+                        for (long[] y : livres) if (y[1] >= rem) { f = y; break; }        // primeira faixa que cabe inteira
+                        if (f == null) for (long[] y : livres) if (y[1] > 0 && (f == null || y[1] > f[1])) f = y;   // senao a maior
+                        if (f == null || f[1] == 0) throw new Exception("nao cabe: acabaram os clusters livres abaixo do novo fim.");
+                        long q = Math.min(rem, f[1]);
+                        nr.add(new long[]{f[0], q}); copias.add(new long[]{lcn, f[0], q});
+                        for (long c = f[0]; c < f[0] + q; c++) bm[(int) (c / 8)] |= (byte) (1 << (c % 8));
+                        f[0] += q; f[1] -= q; lcn += q; rem -= q;
+                        if (f[1] == 0) livres.remove(f);
+                    }
+                }
+                t.runs = ntMesclar(nr.toArray(new long[0][])); t.mud = true;
+            }
+            bm = java.util.Arrays.copyOf(bm, (int) bmN);
+            for (long c = ncN; c < bmN * 8; c++) bm[(int) (c / 8)] |= (byte) (1 << (c % 8));   // alem do fim = 1
+        }
+        // $Bitmap: tamanho dos dados; $BadClus:$Bad: um run esparso do tamanho do volume
+        ntCampo(R[6], atBm.off, 0x30, bmN); ntCampo(R[6], atBm.off, 0x38, bmN);
+        atBad.runs = new long[][]{{-1, ncN}}; atBad.mud = true;
+        ntCampo(R[8], atBad.off, 0x18, ncN - 1); ntCampo(R[8], atBad.off, 0x28, ncN * cl); ntCampo(R[8], atBad.off, 0x30, ncN * cl);
+        var sujos = new java.util.TreeSet<Integer>(java.util.List.of(6, 8));
+        // grava os runlists novos nos registros (do maior offset para o menor, para os offsets valerem)
+        var porReg = new java.util.TreeMap<Integer, java.util.List<NtAt>>();
+        for (NtAt t : ats) if (t.mud) porReg.computeIfAbsent(t.rec, k -> new java.util.ArrayList<>()).add(t);
+        for (var e : porReg.entrySet()) {
+            var l = e.getValue(); l.sort((x, y) -> Integer.compare(y.off, x.off));
+            for (NtAt t : l) R[t.rec] = ntTrocarRuns(R[t.rec], t.off, t.runs, rec, t.rec);
+            sujos.add(e.getKey());
+        }
+        long[][] mftNovo = atMft0.runs;                                 // (so o extent 0 muda o lugar do registro 0; o resto
+        if (ia >= 0) {                                                  //  da MFT pelos extents de todos os registros do $MFT)
+            var ex = new java.util.TreeMap<Long, long[][]>(); long[] tm = {-1};
+            ntExtents(R[0], 0x80, null, ex, tm);
+            byte[] al = ntConteudo(off, cl, R[0], ntAchar(R[0], 0x20, null));
+            var vistos = new java.util.HashSet<Long>();
+            for (int e = 0; e + 26 <= al.length && le16(al, e + 4) > 0; e += le16(al, e + 4)) {
+                long rr = le64(al, e + 16) & 0xFFFFFFFFFFFFL;
+                if (le32(al, e) == 0x80 && rr != 0 && vistos.add(rr)) ntExtents(R[(int) rr], 0x80, null, ex, tm);
+            }
+            mftNovo = ntJunta(ex);
+        }
+        long[][] mirNovo = atMir.runs;
+
+        // ================= grava =================
+        antes.rodar();
+        byte[] buf = new byte[BLOCO];
+        for (long[] c : copias)
+            for (long d = 0; d < c[2]; ) {
+                int k = (int) Math.min(BLOCO / cl, c[2] - d);
+                ler(off + (c[0] + d) * cl, buf, 0, (int) (k * cl)); gravar(off + (c[1] + d) * cl, buf, 0, (int) (k * cl)); d += k;
+            }
+        for (int n : sujos) ntGravarRuns(off, cl, mftNovo, (long) n * rec, ntRefaz(R[n]));
+        for (int n = 0; n < mirCount && n < nRec; n++)                   // $MFTMirr = copia dos primeiros registros
+            if (R[n] != null) ntGravarRuns(off, cl, mirNovo, (long) n * rec, ntRefaz(R[n]));
+        ntGravarRuns(off, cl, atBm.runs, 0, java.util.Arrays.copyOf(bm, (int) bmN));
+        put64(boot, 0x28, totN);
+        put64(boot, 0x30, mftNovo[0][0]);
+        put64(boot, 0x38, mirNovo[0][0]);
+        gravar(off, boot, 0, bps);
+        gravar(off + totN * bps, boot, 0, bps);                          // copia do boot no ultimo setor
+        return new long[]{nc, ncN};
+    }
+
+    /** Desfaz os fixups (o registro fica com os bytes reais no fim de cada 512). */
+    private void ntDesfaz(byte[] r, long n) throws Exception {
+        int us = le16(r, 4), un = le16(r, 6);
+        for (int i = 1; i < un && i * 512 <= r.length; i++) {
+            if (r[i * 512 - 2] != r[us] || r[i * 512 - 1] != r[us + 1]) throw new Exception("NTFS: registro " + n + " da MFT com fixup errado: rode chkdsk.");
+            r[i * 512 - 2] = r[us + 2 * i]; r[i * 512 - 1] = r[us + 2 * i + 1];
+        }
+    }
+
+    /** Copia do registro com os fixups aplicados (mesmo numero de sequencia). */
+    private byte[] ntRefaz(byte[] r) {
+        byte[] x = r.clone();
+        int us = le16(x, 4), un = le16(x, 6);
+        for (int i = 1; i < un && i * 512 <= x.length; i++) {
+            x[us + 2 * i] = x[i * 512 - 2]; x[us + 2 * i + 1] = x[i * 512 - 1];
+            x[i * 512 - 2] = x[us]; x[i * 512 - 1] = x[us + 1];
+        }
+        return x;
+    }
+
+    /** Offset do 1o atributo tipo (nome null = qualquer) no registro, ou -1. */
+    private int ntAchar(byte[] r, int tipo, String nome) {
+        for (int a = le16(r, 0x14); a + 16 <= r.length && le32(r, a) != -1 && le32(r, a + 4) > 0; a += le32(r, a + 4))
+            if (le32(r, a) == tipo && (nome == null || new String(r, a + le16(r, a + 10), 2 * (r[a + 9] & 0xFF), java.nio.charset.StandardCharsets.UTF_16LE).equals(nome))) return a;
+        return -1;
+    }
+
+    /** Runs {lcn (-1 = esparso), qtd} do atributo nao residente em r[a]. */
+    private long[][] ntRunsAt(byte[] r, int a) {
+        var out = new java.util.ArrayList<long[]>();
+        long lcn = 0; int fim = a + le32(r, a + 4);
+        for (int q = a + le16(r, a + 0x20); q < fim && r[q] != 0; ) {
+            int nl = r[q] & 0x0F, no = (r[q] >> 4) & 0x0F;
+            long len = 0, d = 0;
+            for (int i = 0; i < nl; i++) len |= (long) (r[q + 1 + i] & 0xFF) << (8 * i);
+            for (int i = 0; i < no; i++) d |= (long) (r[q + 1 + nl + i] & 0xFF) << (8 * i);
+            if (no > 0 && (r[q + nl + no] & 0x80) != 0) d -= 1L << (8 * no);
+            lcn += d;
+            out.add(new long[]{no == 0 ? -1 : lcn, len});
+            q += 1 + nl + no;
+        }
+        return out.toArray(new long[0][]);
+    }
+
+    /** Extents do atributo tipo no registro: VCN inicial -> runs; tam[0] = tamanho dos dados (do extent 0). */
+    private void ntExtents(byte[] r, int tipo, String nome, java.util.Map<Long, long[][]> ext, long[] tam) {
+        for (int a = le16(r, 0x14); a + 16 <= r.length && le32(r, a) != -1 && le32(r, a + 4) > 0; a += le32(r, a + 4))
+            if (le32(r, a) == tipo && r[a + 8] != 0 && (r[a + 9] & 0xFF) == 0) {
+                long v0 = le64(r, a + 0x10);
+                ext.put(v0, ntRunsAt(r, a));
+                if (v0 == 0) tam[0] = le64(r, a + 0x30);
+            }
+    }
+
+    private long[][] ntJunta(java.util.Map<Long, long[][]> ext) {
+        var l = new java.util.ArrayList<long[]>();
+        for (long[][] x : ext.values()) for (long[] y : x) l.add(y);
+        return l.toArray(new long[0][]);
+    }
+
+    /** Junta runs vizinhos (contiguos ou ambos esparsos). */
+    private long[][] ntMesclar(long[][] runs) {
+        var l = new java.util.ArrayList<long[]>();
+        for (long[] x : runs) {
+            if (x[1] == 0) continue;
+            long[] u = l.isEmpty() ? null : l.get(l.size() - 1);
+            if (u != null && ((u[0] < 0 && x[0] < 0) || (u[0] >= 0 && x[0] >= 0 && u[0] + u[1] == x[0]))) u[1] += x[1];
+            else l.add(x.clone());
+        }
+        return l.toArray(new long[0][]);
+    }
+
+    private void ntCampo(byte[] r, int a, int campo, long v) { put64(r, a + campo, v); }
+
+    /** Registro com o runlist do atributo em r[a] trocado (o atributo e o resto do registro andam se o tamanho mudar). */
+    private byte[] ntTrocarRuns(byte[] r, int a, long[][] runs, int rec, int n) throws Exception {
+        var o = new java.io.ByteArrayOutputStream();
+        long ant = 0;
+        for (long[] x : runs) {
+            byte[] q = ntfsNum(x[1], true), d = x[0] < 0 ? new byte[0] : ntfsNum(x[0] - ant, true);
+            o.write(q.length | d.length << 4); o.writeBytes(q); o.writeBytes(d);
+            if (x[0] >= 0) ant = x[0];
+        }
+        o.write(0);
+        byte[] mp = o.toByteArray();
+        int mpOff = le16(r, a + 0x20), velho = le32(r, a + 4), novo = (mpOff + mp.length + 7) / 8 * 8, delta = novo - velho;
+        int usado = le32(r, 0x18), aloc = le32(r, 0x1C);
+        if (usado + delta > aloc) throw new Exception("NTFS: o runlist do registro " + n + " nao cabe mais nele (arquivo fragmentado demais): use um tamanho maior.");
+        byte[] x = new byte[rec];
+        System.arraycopy(r, 0, x, 0, a + mpOff);
+        System.arraycopy(mp, 0, x, a + mpOff, mp.length);
+        System.arraycopy(r, a + velho, x, a + novo, usado - (a + velho));
+        put32(x, a + 4, novo);
+        put32(x, 0x18, usado + delta);
+        return x;
+    }
+
+    /** Le n bytes do conteudo descrito pelos runs a partir de pos (esparso = zeros). */
+    private byte[] ntLerRuns(long off, long cl, long[][] runs, long pos, int n) throws Exception {
+        byte[] b = new byte[n];
+        long base = 0; int feito = 0;
+        for (long[] x : runs) {
+            long fim = base + x[1] * cl;
+            while (feito < n && pos + feito < fim) {
+                long dentro = pos + feito - base;
+                int k = (int) Math.min(Math.min(n - feito, fim - pos - feito), BLOCO);
+                if (x[0] >= 0) ler(off + x[0] * cl + dentro, b, feito, k);
+                feito += k;
+            }
+            base = fim;
+            if (feito == n) return b;
+        }
+        throw new Exception("NTFS: leitura alem do fim do atributo.");
+    }
+
+    private void ntGravarRuns(long off, long cl, long[][] runs, long pos, byte[] b) throws Exception {
+        long base = 0; int feito = 0;
+        for (long[] x : runs) {
+            long fim = base + x[1] * cl;
+            while (feito < b.length && pos + feito < fim) {
+                long dentro = pos + feito - base;
+                int k = (int) Math.min(b.length - feito, fim - pos - feito);
+                if (x[0] < 0) throw new Exception("NTFS: gravacao em trecho esparso.");
+                gravar(off + x[0] * cl + dentro, b, feito, k);
+                feito += k;
+            }
+            base = fim;
+            if (feito == b.length) return;
+        }
+        throw new Exception("NTFS: gravacao alem do fim do atributo.");
+    }
+
+    /** Conteudo (residente ou nao) do atributo em r[a]. */
+    private byte[] ntConteudo(long off, long cl, byte[] r, int a) throws Exception {
+        if (r[a + 8] == 0) return java.util.Arrays.copyOfRange(r, a + le16(r, a + 0x14), a + le16(r, a + 0x14) + le32(r, a + 0x10));
+        return ntLerRuns(off, cl, ntRunsAt(r, a), 0, (int) le64(r, a + 0x30));
+    }
     private interface Passo { void rodar() throws Exception; }
 
     /**
@@ -46513,7 +48629,13 @@ class Particao {
      * shrink querymax + shrink desired= minimum=, detach vdisk.
      */
     private void estender(String caminho, int num, long max, String rotulo) throws Exception {
+        if (max >= 0 && ehExtReduz(caminho, num, max)) { reduzirExt(caminho, num, max, rotulo); return; }  // ext shrink em Java
         if (ehExt(caminho, num)) { crescerExt(caminho, num, max, rotulo); return; }   // ext2/3/4: em Java, sem diskpart
+        if (ehFat(caminho, num)) { resizeFat(caminho, num, max, rotulo); return; }     // FAT32: em Java, cresce e encolhe
+        if (ehExfat(caminho, num)) { resizeExfat(caminho, num, max, rotulo); return; }   // exFAT: em Java, cresce e encolhe
+        if (ehNtfs(caminho, num)) { resizeNtfs(caminho, num, max, rotulo); return; }     // NTFS: em Java, cresce e encolhe
+        if (max >= 0 && ehRefsReduz(caminho, num, max)) { reduzirRefs(caminho, num, max, rotulo); return; }  // ReFS shrink em Java
+        if (ehRefsCresce(caminho, num, max)) { crescerRefs(caminho, num, max, rotulo); return; }   // ReFS: crescer em Java
         // le o VHDX desmontado (ou o disco fisico), sem gravar nada
         boolean fisico = caminho.matches("\\d+");
         var v = dispositivo(caminho, false);
@@ -48284,10 +50406,11 @@ class Particao {
         for (byte[][] r : registrosRefs(p7)) {
             long id = le64(r[1], 0), cl = le64(r[1], 144);
             refsCont.put(id, cl);
-            if (id > maxId) { maxId = id; livreC = r[1]; }
+            if (id > maxId) maxId = id;
+            if (le32(r[1], 20) == 0x2000 && (livreC == null || id > le64(livreC, 0))) livreC = r[1];   // modelo: um container livre
             if (cl == velho - REFS_BANDA) fimC = r[1];
         }
-        if (fimC == null || le32(livreC, 20) != 0x2000) throw new Exception("ReFS: containers modelo nao achados.");
+        if (fimC == null || livreC == null) throw new Exception("ReFS: containers modelo nao achados.");
         var novosC = new java.util.ArrayList<byte[][]>();
         long id = maxId;
         for (long cl = velho; cl < novo; cl += REFS_BANDA) {      // o do novo fim e como o do fim antigo (VBR/SUPB)
