@@ -45299,7 +45299,7 @@ class Particao {
         for (byte[] v : folhasRefs(base, medium, inicio)) {
             int f = v[18] & 0xFF;
             if (f == 1) livres += le16(v, 16);
-            else if (f == 2 && le16(v, 22) != 0xFFFF) livres += le64(v, 8);
+            else if (f == 2) livres += le16(v, 16) >= Math.min(le64(v, 8), 0xFFFF) ? le64(v, 8) : le16(v, 16);   // @16 = livres (satura)
         }
         return Math.max(0, livres - 69680) * cl;
     }
@@ -45943,6 +45943,11 @@ class Particao {
         if (!disco && formatoDisco(arq) == null) throw new Exception("extensao nao suportada: " + arq + "\nuse: " + uso);
         if (!disco && !new java.io.File(arq).isFile()) throw new Exception((vdisk(arq) ? "VHDX" : "disco") + " nao encontrado: " + arq);
         if (!disco) exigirDesanexado(arq);
+        if (disco) {                                                // disco fisico: recusa antes de qualquer coisa se o volume estiver montado
+            var letras = letrasMontadas();
+            var d = dispositivo(arq, true);
+            try { d.exigirGravavel(d.particao(num), num, letras); } finally { d.fechar(); }
+        }
         boolean usarMax = pos.get(1).equalsIgnoreCase("max");                  // so na particao: todo o livre logo depois dela
         if (usarMax && num == 0) throw new Exception("max so vale para particao: resize a.vhdx#N max");
         if (!usarMax && !pos.get(1).toLowerCase().matches("\\d{1,9}(mb|m)?")) throw new Exception("tamanho invalido: " + pos.get(1) + " (tamanho final em MB ou max)");
@@ -46203,7 +46208,7 @@ class Particao {
                         ? "a particao #" + num + " ja tem " + mb(tam) + " e o " + fsNome + " ja ocupa ela toda" + (livre >= MiB ? " (use um MB maior ou max)." : ".")
                         : "o " + fsNome + " nao cresce com so " + (novo - tam) / MiB + " MB a mais (o grupo novo ficaria pequeno demais): nada foi alterado.");
             System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", " + fsNome + " " + mb(r[0] * r[2]) + " -> "
-                    + mb(r[1] * r[2]) + " (em Java, sem diskpart)");
+                    + mb(r[1] * r[2]) + "");
         } finally { v.fechar(); }
     }
 
@@ -46247,7 +46252,7 @@ class Particao {
                 v.escreverGpt();
             });
             System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", FAT32 " + r[0] + " -> " + r[1]
-                    + " clusters (em Java, sem diskpart)");
+                    + " clusters");
         } finally { v.fechar(); }
     }
 
@@ -46699,6 +46704,12 @@ class Particao {
             } else if (id > maxId) maxId = id;
         }
         if (remC != bands) throw new Exception("ReFS: estado inesperado do fim (esperava " + bands + " containers no topo, achei " + remC + ").");
+        {   // o caminho rapido so desfaz um grow: os containers que saem tem que ser os ultimos da tabela e o novo fim tem que ser o fim antigo do grow
+            var rc = registrosRefs(p7); boolean fimAntigo = false;
+            for (int i = rc.size() - remC; i < rc.size(); i++) if (le64(rc.get(i)[1], 144) < novo) throw new Exception("ReFS: containers do fim fora de ordem; o caminho rapido nao serve.");
+            for (byte[][] r : rc) if (le64(r[1], 144) == novo - REFS_BANDA && le32(r[1], 20) == 0x0001) fimAntigo = true;
+            if (!fimAntigo) throw new Exception("ReFS: o novo fim nao e o fim antigo de um grow; o caminho rapido nao serve.");
+        }
         // medium allocator (1, virtual): remove as faixas anexadas na folha mais a direita
         var caminho = new java.util.ArrayList<byte[]>();
         var refs = new java.util.ArrayList<int[]>();
@@ -46823,7 +46834,8 @@ class Particao {
         var regs = new java.util.ArrayList<byte[]>();                  // valores (inicio, tamanho, ...), em ordem
         for (byte[] f : folhas) for (byte[][] r : registrosRefs(f)) regs.add(r[1].clone());
         regs.sort((a, b) -> Long.compare(le64(a, 0), le64(b, 0)));
-        java.util.function.ToLongFunction<byte[]> livreDe = v -> le16(v, 18) == 2 ? (le16(v, 22) == 0 ? le64(v, 8) : 0) : le16(v, 16);
+        java.util.function.ToLongFunction<byte[]> livreDe = v -> le16(v, 18) != 2 ? le16(v, 16)        // faixa tipo 2: @16 = livres (satura em 0xFFFF)
+                : le16(v, 16) >= Math.min(le64(v, 8), 0xFFFF) ? le64(v, 8) : le16(v, 16);
         long somaLivre = 0, pos = 0;
         for (byte[] v : regs) {
             if (le64(v, 0) != pos) throw new Exception(fora + "buraco no medium allocator em " + pos + ").");
@@ -46834,7 +46846,7 @@ class Particao {
         byte[] fimR = null;
         for (byte[] v : regs) if (le64(v, 0) == velhoFim && le64(v, 8) == BANDA && le16(v, 18) == 1) fimR = v.clone();
         if (fimR == null) throw new Exception(fora + "faixa do fim no medium allocator).");
-        java.util.function.Predicate<byte[]> livreTodo = v -> le16(v, 18) == 2 && le16(v, 22) == 0;
+        java.util.function.Predicate<byte[]> livreTodo = v -> le16(v, 18) == 2 && livreDe.applyAsLong(v) == le64(v, 8);
 
         // ---- o que mover: faixas usadas em [novoFim, velhoFim) ----
         var mover = new java.util.ArrayList<Long>();
@@ -46866,8 +46878,29 @@ class Particao {
                 if (id != null && le32(cont.get(id), 20) == 0x2000) destinos.add(b);
             }
         }
-        if (destinos.size() < mover.size())
-            throw new Exception("nao cabe: o ReFS tem " + mover.size() + " faixas de 64 MB em uso no fim e so " + destinos.size() + " faixas inteiras livres abaixo.");
+        if (destinos.size() < mover.size()) {                         // nao cabe: acha o menor tamanho que daria, com as mesmas regras
+            long minimo = -1;
+            for (long nf = novoFim + BANDA; nf < velhoFim && minimo < 0; nf += BANDA) {
+                int mv = 0, dst = 0; boolean ok = true;
+                var usada = new java.util.HashSet<Long>();
+                for (byte[] v : regs) {
+                    long ini = le64(v, 0), len = le64(v, 8);
+                    if (livreTodo.test(v)) {
+                        for (long b = Math.ceilDiv(ini, BANDA) * BANDA; b + BANDA <= Math.min(ini + len, nf); b += BANDA) { Long id = porCl.get(b); if (id != null && le32(cont.get(id), 20) == 0x2000) dst++; }
+                        continue;
+                    }
+                    if (ini < nf && ini + len > nf) { ok = false; break; }    // usada atravessando o corte
+                    if (ini < nf || ini >= velhoFim) continue;
+                    if (ini == nf && le16(v, 18) == 1 && porCl.get(ini) != null && le32(cont.get(porCl.get(ini)), 20) == 0x0001) continue;
+                    if (len != BANDA || porCl.get(ini) == null) { ok = false; break; }
+                    mv++; usada.add(ini);
+                }
+                for (var e : cont.entrySet()) { long cl = le64(e.getValue(), 144); int fl = le32(e.getValue(), 20);
+                    if (ok && cl >= nf && cl < velhoFim && !usada.contains(cl) && fl != 0x2000 && !(cl == nf && fl == 0x0001)) ok = false; }
+                if (ok && mv <= dst) minimo = nf + BANDA;
+            }
+            throw new Exception("nao da para reduzir o ReFS para " + mb(novo * 4096) + "." + (minimo > 0 ? " O menor tamanho possivel agora e " + mb(minimo * 4096) + "." : " Ele ja esta no menor tamanho possivel (" + mb(velho * 4096) + ")."));
+        }
 
         // ---- plano ----
         var trocas = new java.util.ArrayList<long[]>();                  // {origem, destino}
@@ -46932,7 +46965,7 @@ class Particao {
         }
         // folha apertada (sem folga para um grow futuro) -> redistribui por bytes e move os limites dos galhos (chave = ultimo cluster da folha)
         boolean apertada = false;
-        for (int i = 0; i < folhas.size(); i++) { int usa = noRefs(folhas.get(i)) + 40; for (Object[] x : porFolha.get(i)) usa += 20 + ((byte[]) x[6]).length; if (16384 - usa < 4400) apertada = true; }
+        for (int i = 0; i < folhas.size(); i++) { int usa = noRefs(folhas.get(i)) + 40; for (Object[] x : porFolha.get(i)) usa += 20 + ((byte[]) x[6]).length; if (usa > 16384) apertada = true; }   // so redistribui se nao couber (mexe o minimo na arvore do Windows)
         boolean chavesOk = folhas.size() > 1; for (int i = 0; i < folhas.size() - 1; i++) if (chaveFolha.get(i) < 0) chavesOk = false;
         if (apertada && chavesOk) {
             int nf = folhas.size(), tot = 0, j = 0, acum = 0;
@@ -46967,12 +47000,15 @@ class Particao {
         for (var e : cont.entrySet()) refsCont.put(e.getKey(), le64(e.getValue(), 144));   // traducao virtual ja com o lugar novo
         for (int i = 0; i < folhas.size(); i++) {
             byte[] f = folhas.get(i); int h = noRefs(f), tipo = f[h + 13], a24 = le32(f, h + 24), a28 = le32(f, h + 28);
+            var atuais = registrosRefs(f); boolean igual = atuais.size() == porFolha.get(i).size();   // folha sem mudanca: nao regrava
+            for (int k = 0; igual && k < atuais.size(); k++) igual = java.util.Arrays.equals(atuais.get(k)[1], (byte[]) porFolha.get(i).get(k)[6]);
+            if (igual) continue;
             escreverNoRefs(f, h, 0, tipo, porFolha.get(i));
             put32(f, h + 24, a24); put32(f, h + 28, a28);
             if (refFolha.get(i) >= 0) refsGravarPag(raiz, refFolha.get(i), true, f);
         }
         if (novasChaves != null) for (int i = 0; i < novasChaves.length; i++) put64(raiz, chaveFolha.get(i), novasChaves[i]);
-        put32(raiz, 112, novoRegs.size()); put64(raiz, 128, novo); put64(raiz, 136, somaN); put64(raiz, 152, novo - somaN);
+        put32(raiz, 112, novoRegs.size()); put64(raiz, 128, novo); put64(raiz, 136, somaN);   // +152 (uso fora dos containers de dados) nao muda: mover nao muda o uso
         refsGravarPag(c, ro[1], true, raiz);
         for (int t : new int[]{7, 8}) {
             byte[] pg = t == 7 ? p7 : p8; int h = noRefs(pg), tipo = pg[h + 13], a24 = le32(pg, h + 24), a28 = le32(pg, h + 28);
@@ -47019,12 +47055,17 @@ class Particao {
             long nc = novoBytes / 4096; boolean moveu = false;
             try { v.encolherRefs(nc, true); } catch (Exception rapido) {   // o fim nao e um grow livre: tenta movendo as faixas
                 v.refsCont.clear(); v.refsX.clear(); v.refsPags.clear(); v.refsV0.clear();
-                v.encolherRefsMovendo(nc); moveu = true;
+                try { v.encolherRefsMovendo(nc); } catch (Exception e) {      // mensagem com o tamanho que o usuario pediu, nao o arredondado
+                    String m = e.getMessage(), arred = "nao da para reduzir o ReFS para " + mb(novoBytes) + ".";
+                    if (m != null && m.startsWith(arred)) throw new Exception("nao da para reduzir o ReFS para " + max + " MB." + m.substring(arred.length()));
+                    throw e;
+                }
+                moveu = true;
             }
             if (!moveu) { v.refsCont.clear(); v.refsX.clear(); v.refsPags.clear(); v.refsV0.clear(); v.encolherRefs(nc, false); }
             put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novoBytes) / v.setor - 1);
             v.escreverGpt();
-            System.out.println(rotulo + ": ReFS " + mb(tam) + " -> " + mb(novoBytes) + " (em Java, sem diskpart" + (moveu ? "; faixas do fim movidas, EXPERIMENTAL" : "") + ")");
+            System.out.println(rotulo + ": ReFS " + mb(tam) + " -> " + mb(novoBytes) + "");
         } finally { v.fechar(); }
     }
 
@@ -47573,7 +47614,7 @@ class Particao {
             long nbBytes = r[1] * r[2];
             put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + nbBytes) / v.setor - 1);
             v.escreverGpt();
-            System.out.println(rotulo + ": " + fsNome + " " + mb(tam) + " -> " + mb(nbBytes) + " (em Java, sem resize2fs)");
+            System.out.println(rotulo + ": " + fsNome + " " + mb(tam) + " -> " + mb(nbBytes) + "");
         } finally { v.fechar(); }
     }
     // ---- resize de exFAT (cresce e encolhe), em Java: sem diskpart e sem format do Windows
@@ -47615,7 +47656,7 @@ class Particao {
                 v.escreverGpt();
             });
             System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", exFAT " + r[0] + " -> " + r[1]
-                    + " clusters (em Java, sem diskpart)");
+                    + " clusters");
         } finally { v.fechar(); }
     }
 
@@ -47881,7 +47922,7 @@ class Particao {
             if (le64(r[1], 144) == velho - REFS_BANDA) fim = true;
             if (le32(r[1], 20) == 0x2000) livre = true;
         }
-        if (!fim || !livre) throw new Exception("ReFS: containers diferentes do esperado: crescer em Java nao suportado.");
+        if (!fim) throw new Exception("ReFS: containers diferentes do esperado: crescer em Java nao suportado.");   // sem livre: o modelo sai do container do fim
         byte[] pg = refsPag(c, le32(c, arr + 4), true);
         while (pg[noRefs(pg) + 12] > 0) {
             int h = noRefs(pg), ks = le32(pg, h + 16), n = le32(pg, h + 20);
@@ -47929,7 +47970,7 @@ class Particao {
             put64(v.gptEnt, (num - 1) * v.gptTamEnt + 40, (pOff(p) + novaPart) / v.setor - 1);
             v.escreverGpt();
             v.estenderRefs(novoBytes / 4096);
-            System.out.println(rotulo + ": ReFS " + mb(fsBytes) + " -> " + mb(novoBytes) + " (em Java, sem diskpart)");
+            System.out.println(rotulo + ": ReFS " + mb(fsBytes) + " -> " + mb(novoBytes) + "");
         } finally { v.fechar(); }
     }
     // ---- resize de NTFS (cresce e encolhe), em Java: sem diskpart
@@ -47968,7 +48009,7 @@ class Particao {
                 v.escreverGpt();
             });
             System.out.println(rotulo + ": particao " + mb(tam) + " -> " + mb(novo) + ", NTFS " + r[0] + " -> " + r[1]
-                    + " clusters (em Java, sem diskpart)");
+                    + " clusters");
         } finally { v.fechar(); }
     }
 
@@ -50417,6 +50458,7 @@ class Particao {
             if (le32(r[1], 20) == 0x2000 && (livreC == null || id > le64(livreC, 0))) livreC = r[1];   // modelo: um container livre
             if (cl == velho - REFS_BANDA) fimC = r[1];
         }
+        if (livreC == null && fimC != null) { livreC = fimC.clone(); put32(livreC, 20, 0x2000); }   // sem livre (ex.: todos usados num shrink): o registro so muda id/flags/cluster
         if (fimC == null || livreC == null) throw new Exception("ReFS: containers modelo nao achados.");
         var novosC = new java.util.ArrayList<byte[][]>();
         long id = maxId;
