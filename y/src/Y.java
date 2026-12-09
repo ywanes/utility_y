@@ -46652,6 +46652,21 @@ class Particao {
     }
 
 
+    /** O Medium Allocator tem registro vazio (o Windows deixa assim enquanto termina de liberar um arquivo apagado)? Entao recusa. */
+    private void refsSemPendencia(byte[] c, int refMedium) throws Exception {
+        byte[] raiz = refsPag(c, refMedium, true);
+        var folhas = new java.util.ArrayList<byte[]>();
+        if (raiz[noRefs(raiz) + 12] == 0) folhas.add(raiz);
+        else { int h = noRefs(raiz), ks = le32(raiz, h + 16), n = le32(raiz, h + 20);
+            for (int i = 0; i < n; i++) { int rr = h + (le32(raiz, h + ks + 4 * i) & 0xFFFF); folhas.add(refsPag(raiz, rr + le16(raiz, rr + 10), true)); } }
+        for (byte[] f : folhas) {
+            if (f[noRefs(f) + 12] != 0) continue;
+            for (byte[][] r : registrosRefs(f)) if (r[1] == null || r[1].length < 24 || r[0] == null || r[0].length < 16)
+                throw new Exception("este ReFS tem um registro interno que o Y ainda nao sabe tratar (aparece depois de esvaziar a Lixeira do Windows)."
+                        + " Nada foi feito.");
+        }
+    }
+
     /** Inverso exato do acrescentarRefs: remove os ultimos 'rem' registros (os anexados) de um no MSB+ de 1 nivel. */
     private void removerRefs(byte[] p, int rem) throws Exception {
         int h = noRefs(p), dend = le32(p, h + 4), ks = le32(p, h + 16), n = le32(p, h + 20), nn = n - rem;
@@ -46690,6 +46705,8 @@ class Particao {
         int[] ro = new int[nref];
         for (int i = 0; i < nref; i++) ro[i] = le32(c, arr + 4 * i);
 
+        for (byte[][] r : registrosRefs(refsPag(c, ro[7], false))) refsCont.put(le64(r[1], 0), le64(r[1], 144));
+        refsSemPendencia(c, ro[1]);
         // container table (7 e 8): popula refsCont (traducao virtual), confere o fim livre e remove os anexados
         byte[] p7 = refsPag(c, ro[7], false);
         if (p7[noRefs(p7) + 12] != 0) throw new Exception("ReFS: arvore de containers multinivel: shrink nao suportado.");
@@ -46815,6 +46832,7 @@ class Particao {
         byte[] fimC = cont.get(idFim).clone();
 
         // ---- medium allocator: raiz + folhas (no maximo 1 nivel de galhos) ----
+        refsSemPendencia(c, ro[1]);
         byte[] raiz = refsPag(c, ro[1], true);
         var folhas = new java.util.ArrayList<byte[]>();
         var refFolha = new java.util.ArrayList<Integer>();             // offset, na raiz, da referencia da folha
@@ -47923,6 +47941,7 @@ class Particao {
             if (le32(r[1], 20) == 0x2000) livre = true;
         }
         if (!fim) throw new Exception("ReFS: containers diferentes do esperado: crescer em Java nao suportado.");   // sem livre: o modelo sai do container do fim
+        refsSemPendencia(c, le32(c, arr + 4));
         byte[] pg = refsPag(c, le32(c, arr + 4), true);
         while (pg[noRefs(pg) + 12] > 0) {
             int h = noRefs(pg), ks = le32(pg, h + 16), n = le32(pg, h + 20);
