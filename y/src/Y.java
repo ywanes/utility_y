@@ -56580,13 +56580,26 @@ exit 0
                 java.nio.file.Files.writeString(dest.resolve("config.txt"), "marcador=" + txt(marc) + "\r\noriginal=" + original + "\r\n");
                 var arqs = listar();
                 for (var c : arqs) {
-                    byte[] cab = cabecalho(c);
-                    if (cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f' && !ignorado(c) && u32(cab, 4) != u32(cab, 8)) throw new IllegalStateException("hive sujo: " + c);
+                    if (ignorado(c)) continue;
+                    byte[] cab;
+                    try {
+                        if (java.nio.file.Files.size(c) < 16) continue;
+                        cab = cabecalho(c);
+                    } catch (java.io.IOException e) {
+                        continue;   // sem leitura (ACL): o laco de baixo passa para o primeiro boot
+                    }
+                    if (cab[0] == 'r' && cab[1] == 'e' && cab[2] == 'g' && cab[3] == 'f' && u32(cab, 4) != u32(cab, 8)) throw new IllegalStateException("hive sujo: " + c);
                 }
                 if (!java.util.Arrays.equals(sid, marc)) System.out.println("O SID sera TIRADO. Cada copia gera o seu no primeiro boot. NAO de boot no modelo depois.");
                 for (var c : arqs) {
                     try {
                         arquivo(c);
+                    } catch (java.nio.file.AccessDeniedException e) {
+                        // o Administrador nao le (ex.: ServiceProfiles\LocalService\...\ipfsrv.lock); o primeiro boot roda
+                        // como SYSTEM e le: vai para o arquivos.txt
+                        mudados.add(c);
+                        nAdiados++;
+                        avisos.add(raiz.relativize(c) + ": acesso negado; fica para o primeiro boot");
                     } catch (Exception e) {
                         avisos.add(c + ": " + e.getMessage());
                     }
