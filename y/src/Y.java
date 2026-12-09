@@ -45978,6 +45978,13 @@ class Particao {
      * diminuir (reduzirVhdx) sao em Java, no proprio arquivo: sem diskpart e sem Administrador.
      */
     private void expandirVhdx(String caminho, long max, String rotulo) throws Exception {
+        var cru = new java.io.File(caminho);                       // .img/.raw vazio (ex.: "type nul > t.img"): so cria o disco cru
+        if ("raw".equals(formatoDisco(cru.getName())) && cru.length() < 512) {
+            if (max <= 0) throw new Exception("tamanho invalido: " + max + " MB");
+            try (var r = new java.io.RandomAccessFile(cru, "rw")) { r.setLength(max * MiB); }
+            System.out.println(rotulo + ": disco cru criado com " + max + " MB (vazio, sem tabela de particoes)");
+            return;
+        }
         var v = dispositivo(caminho, false);
         long antes;
         try { antes = v.tamanho; } finally { v.fechar(); }
@@ -56171,6 +56178,7 @@ exit 0
         if (fi == null) throw new Exception("extensao de origem nao suportada: " + orig.getName() + "\nuse: " + uso);
         if (fo == null) throw new Exception("extensao de destino nao suportada: " + dest.getName() + "\nuse: " + uso);
         if (!orig.isFile()) throw new Exception("origem nao encontrada: " + orig);
+        if (fi.equals("raw") && orig.length() < 1024 * 1024) throw new Exception("origem vazia ou pequena demais: " + orig + " (" + orig.length() + " bytes); crie o disco antes, ex.: resize " + orig.getName() + " 4096");
         boolean noLugar = dest.equals(orig);
         if (!noLugar && dest.exists()) throw new Exception("o destino ja existe: " + dest + " (apague antes ou escolha outro nome)");
         var saida = noLugar ? temporario(orig, ".convert_tmp") : dest;
