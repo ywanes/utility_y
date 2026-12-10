@@ -201,6 +201,7 @@ bind 'set enable-bracketed-paste off'
 #setxkbmap -model abnt2 -layout br
 alias c='cd /home/base/claude && claude --effort max'
 alias cc='sudo npm install -g @anthropic-ai/claude-code'
+alias cc='sudo npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code'
 alias limpa='sudo fstrim -av' # limpa hd
 alias limpaportas='sudo pkill -f "ssh -L.*-N -f"' # limpa varias portas abertas
 # alias porteiro='echo para editar: /opt/serverrouter_porteiro.cfg; echo; sudo -u base2 python3 /opt/porteiro.py localhost 9000 localhost 3500 porteiro'
