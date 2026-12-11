@@ -44602,6 +44602,7 @@ class Particao {
             else if (args.length > 0 && args[0].equalsIgnoreCase("empacotar")) Empacotar.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("gpt")) app.gpt(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("convert")) app.converter(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].equalsIgnoreCase("journal")) app.journalPar(java.util.Arrays.copyOfRange(args, 1, args.length));
             else app.clonar(args);
         } catch (Exception e) {
             System.err.println();
@@ -44700,7 +44701,7 @@ class Particao {
                         y par resize a.vhdx 3000
                         obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
                         obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N) NTFS/ReFS, que usa o diskpart
-                        obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; so aumenta (diminuir da erro); o FS tem que estar limpo (e2fsck -f)
+                        obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; aumenta e diminui; o FS tem que estar limpo (e2fsck -f); journal pendente e reaplicado antes, como o e2fsck
                               ext4 sem resize_inode que passa do limite da GDT (16 GB com bloco de 4 KB e sem 64bit) vira meta_bg, como no resize online do kernel
                         obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
                         # detalhe: refs nao aceita diminuicao de particao,
@@ -44751,6 +44752,9 @@ class Particao {
                         obs: tudo em Java, sem qemu-img; a origem nao e alterada; o destino nao pode existir (menos a propria origem)
                         obs2: origem aceita tambem qcow2 compactado (deflate) e vmdk twoGbMaxExtentSparse/Flat
                         obs3: recusa diferenciais (vhd, vhdx, vdi, qcow2 com backing, vmdk com pai), qcow2 criptografado/zstd e vmdk streamOptimized
+                    # journal - reaplica o journal pendente do ext3/ext4 (como o e2fsck)
+                        y par journal a.vhdx#2
+                        obs: sem fast_commit e sem inodes orfaos (esses: e2fsck -f ou ligar a VM e desligar normal)
                     # detalhe use sempre GPT nos discos
                     # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
                     """);
@@ -47091,6 +47095,226 @@ class Particao {
         } finally { v.fechar(); }
     }
 
+    // ================= ext3/4: reaplica o journal (jbd2) pendente, como o e2fsck (sem fast_commit e sem orfaos) ===========
+
+    private static final long JBD2_MAGIC = 0xC03B3998L;
+    private static long jBe32(byte[] b, int o) { return ((b[o] & 0xFFL) << 24) | ((b[o + 1] & 0xFFL) << 16) | ((b[o + 2] & 0xFFL) << 8) | (b[o + 3] & 0xFFL); }
+    private static void jPutBe32(byte[] b, int o, long v) { b[o] = (byte) (v >>> 24); b[o + 1] = (byte) (v >>> 16); b[o + 2] = (byte) (v >>> 8); b[o + 3] = (byte) v; }
+
+    /** bloco pos do journal (mapa: posicao no journal -> bloco do FS) */
+    private byte[] jLer(long off, long[] mapa, long pos, int B) throws Exception {
+        if (pos < 0 || pos >= mapa.length || mapa[(int) pos] == 0) throw new Exception("journal: bloco " + pos + " fora do inode do journal (rode e2fsck -f).");
+        byte[] b = new byte[B];
+        ler(off + mapa[(int) pos] * B, b, 0, B);
+        return b;
+    }
+
+    /** csum v2/v3 de bloco de descritor/revoke (cauda nos ultimos 4 bytes) ou de commit (h_chksum[0] em 16): o campo vale 0 no calculo */
+    private boolean jCsumOk(byte[] b, int campo, int seed) {
+        long dado = jBe32(b, campo);
+        byte[] c = b.clone();
+        jPutBe32(c, campo, 0);
+        return (crc32cRaw(seed, c, 0, c.length) & 0xFFFFFFFFL) == dado;
+    }
+
+    /**
+     * Se o ext3/4 em off tem needs_recovery, reaplica o journal interno como o jbd2_journal_recover (e o e2fsck): 1a passada
+     * acha o fim (a ultima transacao com commit valido), 2a junta os revokes, 3a junta os blocos (o mais novo de cada bloco
+     * vence; revogado nao entra) conferindo os checksums. So entao grava: os blocos, o superbloco do journal (s_start = 0,
+     * s_sequence = fim + 1) e o superbloco do FS sem o needs_recovery. Recusa, sem gravar nada: journal externo, fast_commit,
+     * checksum v1, journal com erro, inode do journal sem extents, checksum errado dentro de transacao confirmada e o FS
+     * que, depois do journal, ainda teria inodes orfaos (esses precisam do e2fsck ou do boot).
+     * Retorna null se nao havia journal pendente, senao {transacoes, blocos gravados}.
+     */
+    private long[] extJournalReaplicar(long off, String fsNome) throws Exception {
+        byte[] sb = new byte[1024];
+        ler(off + 1024, sb, 0, 1024);
+        if (le16(sb, 56) != 0xEF53) throw new Exception("superbloco do " + fsNome + " invalido.");
+        long compat = u32(sb, 92), incompat = u32(sb, 96), ro = u32(sb, 100);
+        if ((incompat & 0x4) == 0) return null;
+        String pre = "o " + fsNome + " tem journal pendente";
+        String fim = ": rode e2fsck -f nele (ou ligue a VM e desligue normal) antes; nada foi alterado.";
+        long jIno = u32(sb, 0xE0);
+        if ((compat & 0x4) == 0 || (incompat & 0x8) != 0 || jIno == 0) throw new Exception(pre + " em journal externo (ou sem journal)" + fim);
+        int log = le32(sb, 24);
+        if (log < 0 || log > 6) throw new Exception("tamanho de bloco do " + fsNome + " invalido.");
+        final int B = 1024 << log;
+        boolean b64 = (incompat & 0x80) != 0, csum = (ro & 0x400) != 0;
+        long first = u32(sb, 20), ipg = u32(sb, 40);
+        int isz = le32(sb, 76) >= 1 ? le16(sb, 88) : 128;
+        int ds = b64 ? le16(sb, 0xFE) : 32;
+        long blocos = u32(sb, 4) | (b64 ? u32(sb, 0x150) << 32 : 0);
+        if (jIno > ipg) throw new Exception(pre + " num inode fora do grupo 0" + fim);
+
+        // ---- inode do journal (grupo 0) -> mapa posicao -> bloco
+        byte[] gd = new byte[ds];
+        ler(off + (first + 1) * B, gd, 0, ds);
+        long it = d32(gd, 0, 8, 0x28, b64);
+        byte[] ino = new byte[isz];
+        ler(off + it * B + (jIno - 1) * isz, ino, 0, isz);
+        if ((u32(ino, 32) & 0x80000L) == 0) throw new Exception(pre + " e o inode do journal nao usa extents" + fim);
+        var ext = new java.util.ArrayList<long[]>();
+        extArvore(java.util.Arrays.copyOfRange(ino, 40, 100), 0, B, ext, new java.util.ArrayList<Long>(), off);
+        long jTam = (u32(ino, 4) | (u32(ino, 108) << 32)) / B;
+        if (jTam < 2 || jTam > Integer.MAX_VALUE) throw new Exception(pre + " com tamanho invalido" + fim);
+        long[] mapa = new long[(int) jTam];
+        for (long[] x : ext) for (long k = 0; k < x[2]; k++) if (x[0] + k < jTam) mapa[(int) (x[0] + k)] = x[1] + k;
+
+        // ---- superbloco do journal (big-endian)
+        byte[] js = jLer(off, mapa, 0, B);
+        long jtipo = jBe32(js, 4);
+        if (jBe32(js, 0) != JBD2_MAGIC || (jtipo != 3 && jtipo != 4)) throw new Exception(pre + " e o superbloco do journal e invalido" + fim);
+        if (jBe32(js, 0xC) != B) throw new Exception(pre + " com bloco do journal diferente do FS" + fim);
+        long maxlen = jBe32(js, 0x10), jFirst = jBe32(js, 0x14), seq0 = jBe32(js, 0x18), start = jBe32(js, 0x1C);
+        if (maxlen > jTam || jFirst < 1 || jFirst >= maxlen) throw new Exception(pre + " com o superbloco do journal inconsistente" + fim);
+        if (jBe32(js, 0x20) != 0) throw new Exception(pre + " que registrou erro (journal abortado)" + fim);
+        long jCompat = jtipo == 4 ? jBe32(js, 0x24) : 0, jIncompat = jtipo == 4 ? jBe32(js, 0x28) : 0;
+        if ((jIncompat & 0x20) != 0) throw new Exception(pre + " com fast_commit" + fim);
+        if ((jIncompat & ~0x1FL) != 0) throw new Exception(pre + String.format(" com recurso desconhecido no journal (0x%X)", jIncompat) + fim);
+        if ((jCompat & 0x1) != 0) throw new Exception(pre + " com checksum v1 no journal" + fim);
+        boolean j64 = (jIncompat & 0x2) != 0, csum3 = (jIncompat & 0x10) != 0, cs = csum3 || (jIncompat & 0x8) != 0;
+        if (cs && (js[0x50] & 0xFF) != 4) throw new Exception(pre + " com checksum do journal que nao e crc32c" + fim);
+        if (cs && !jCsumOk(java.util.Arrays.copyOf(js, 1024), 0xFC, -1)) throw new Exception(pre + " e o checksum do superbloco do journal nao confere" + fim);
+        final int seed = cs ? crc32cRaw(-1, js, 0x30, 16) : 0;
+        final int tagSz = csum3 ? 16 : 12 + (cs ? 2 : 0) - (j64 ? 0 : 4);
+        final int util = B - (cs ? 4 : 0);                              // fim da area de tags/revokes (cauda do csum)
+        final long mlen = maxlen, jf = jFirst;
+        java.util.function.LongUnaryOperator wrap = p -> p >= mlen ? p - (mlen - jf) : p;
+
+        long transacoes = 0, fimSeq = seq0;
+        var blocosNovos = new java.util.LinkedHashMap<Long, long[]>();   // bloco do FS -> {posicao no journal, escape}
+        if (start != 0) {
+            if (start < jFirst || start >= maxlen) throw new Exception(pre + " com s_start fora do journal" + fim);
+            // ---- passada 1: o fim (primeira transacao sem commit valido)
+            long seq = seq0, pos = start;
+            for (long volta = 0; volta <= maxlen; volta++) {
+                byte[] b = jLer(off, mapa, pos, B);
+                if (jBe32(b, 0) != JBD2_MAGIC || jBe32(b, 8) != (seq & 0xFFFFFFFFL)) break;
+                long tipo = jBe32(b, 4);
+                if (tipo == 1) {
+                    if (cs && !jCsumOk(b, B - 4, seed)) break;               // bloco velho (journal reaproveitado): fim
+                    int n = 0;
+                    for (int o = 12; o + tagSz <= util; ) {
+                        int fl = ((b[o + 6] & 0xFF) << 8) | (b[o + 7] & 0xFF);
+                        n++; o += tagSz;
+                        if ((fl & 0x2) == 0) o += 16;
+                        if ((fl & 0x8) != 0) break;
+                    }
+                    pos = wrap.applyAsLong(pos + 1 + n);
+                } else if (tipo == 2) {
+                    if (cs && !jCsumOk(b, 16, seed)) break;                  // commit incompleto: a transacao nao vale
+                    seq++; transacoes++;
+                    pos = wrap.applyAsLong(pos + 1);
+                } else if (tipo == 5) pos = wrap.applyAsLong(pos + 1);
+                else break;
+            }
+            fimSeq = seq;
+
+            // ---- passadas 2 (revokes) e 3 (blocos): so as transacoes confirmadas
+            var revogado = new java.util.HashMap<Long, Long>();               // bloco -> maior sequencia que o revogou
+            for (int passada = 2; passada <= 3; passada++) {
+                seq = seq0; pos = start;
+                while (seq < fimSeq) {
+                    byte[] b = jLer(off, mapa, pos, B);
+                    if (jBe32(b, 0) != JBD2_MAGIC || jBe32(b, 8) != (seq & 0xFFFFFFFFL)) throw new Exception(pre + " e o journal mudou entre as passadas" + fim);
+                    long tipo = jBe32(b, 4);
+                    pos = wrap.applyAsLong(pos + 1);
+                    if (tipo == 2) { seq++; continue; }
+                    if (tipo == 5) {
+                        if (passada == 3) continue;
+                        if (cs && !jCsumOk(b, B - 4, seed)) throw new Exception(pre + " e o checksum de um bloco de revoke nao confere" + fim);
+                        long rc = jBe32(b, 12);
+                        int rs = j64 ? 8 : 4;
+                        if (rc > util) throw new Exception(pre + " com bloco de revoke invalido" + fim);
+                        for (int o = 16; o + rs <= rc; o += rs) {
+                            long r = j64 ? (jBe32(b, o) << 32) | jBe32(b, o + 4) : jBe32(b, o);
+                            final long s = seq;
+                            revogado.merge(r, s, Math::max);
+                        }
+                        continue;
+                    }
+                    if (tipo != 1) throw new Exception(pre + String.format(" com bloco de tipo %d no journal", tipo) + fim);
+                    for (int o = 12; o + tagSz <= util; ) {
+                        int fl = ((b[o + 6] & 0xFF) << 8) | (b[o + 7] & 0xFF);
+                        long blk = jBe32(b, o) | (j64 ? jBe32(b, o + 8) << 32 : 0);
+                        long dpos = pos;
+                        pos = wrap.applyAsLong(pos + 1);
+                        if (passada == 3) {
+                            Long rv = revogado.get(blk);
+                            if (rv == null || seq > rv) {
+                                if (blk >= blocos) throw new Exception(pre + " com bloco " + blk + " fora do FS" + fim);
+                                if (cs) {
+                                    byte[] d = jLer(off, mapa, dpos, B);
+                                    byte[] sq = new byte[4]; jPutBe32(sq, 0, seq);
+                                    long c = crc32cRaw(crc32cRaw(seed, sq, 0, 4), d, 0, B) & 0xFFFFFFFFL;
+                                    boolean ok = csum3 ? c == jBe32(b, o + 12) : (c & 0xFFFF) == (((b[o + 4] & 0xFF) << 8) | (b[o + 5] & 0xFF));
+                                    if (!ok) throw new Exception(pre + " e o checksum do bloco " + blk + " no journal nao confere" + fim);
+                                }
+                                blocosNovos.remove(blk);
+                                blocosNovos.put(blk, new long[]{dpos, fl & 0x1});
+                            }
+                        }
+                        o += tagSz;
+                        if ((fl & 0x2) == 0) o += 16;
+                        if ((fl & 0x8) != 0) break;
+                    }
+                }
+            }
+        }
+
+        // ---- o superbloco do FS como fica depois do journal: inodes orfaos -> recusa (nada foi gravado ainda)
+        long sbBlk = B == 1024 ? 1 : 0;
+        byte[] sbDepois = sb;
+        long[] sbJ = blocosNovos.get(sbBlk);
+        if (sbJ != null) {
+            byte[] d = jLer(off, mapa, sbJ[0], B);
+            if (sbJ[1] != 0) jPutBe32(d, 0, JBD2_MAGIC);
+            sbDepois = java.util.Arrays.copyOfRange(d, B == 1024 ? 0 : 1024, (B == 1024 ? 0 : 1024) + 1024);
+            if (le16(sbDepois, 56) != 0xEF53) throw new Exception(pre + " que traz um superbloco invalido" + fim);
+        }
+        if (u32(sbDepois, 0xE8) != 0 || (u32(sbDepois, 100) & 0x10000) != 0)
+            throw new Exception(pre + " com inodes orfaos (arquivos apagados ainda abertos)" + fim);
+
+        // ---- grava: blocos, superbloco do journal, superbloco do FS
+        for (var e : blocosNovos.entrySet()) {
+            byte[] d = jLer(off, mapa, e.getValue()[0], B);
+            if (e.getValue()[1] != 0) jPutBe32(d, 0, JBD2_MAGIC);       // bloco "escapado": o comeco era o magic do journal
+            gravar(off + e.getKey() * B, d, 0, B);
+        }
+        if (start != 0) {
+            jPutBe32(js, 0x18, (fimSeq + 1) & 0xFFFFFFFFL);
+            jPutBe32(js, 0x1C, 0);
+            if (cs) { jPutBe32(js, 0xFC, 0); jPutBe32(js, 0xFC, crc32cRaw(-1, js, 0, 1024) & 0xFFFFFFFFL); }
+            gravar(off + mapa[0] * B, js, 0, B);
+        }
+        ler(off + 1024, sb, 0, 1024);                                   // o journal pode ter trazido o superbloco
+        put32(sb, 96, le32(sb, 96) & ~0x4);
+        if ((u32(sb, 100) & 0x400) != 0) put32(sb, 0x3FC, crc32cRaw(-1, sb, 0, 0x3FC));
+        gravar(off + 1024, sb, 0, 1024);
+        return new long[]{transacoes, blocosNovos.size()};
+    }
+
+    /** journal a.vhdx#N: so reaplica o journal pendente do ext3/4 (o mesmo passo que o resize faz antes) */
+    private void journalPar(String[] args) throws Exception {
+        String uso = "use: journal a.vhdx#N   (.vhdx .vhd .qcow2 .vdi .vmdk .raw .img)";
+        if (args.length != 1) throw new Exception(uso);
+        int h = args[0].lastIndexOf('#');
+        if (h <= 0 || !args[0].substring(h + 1).matches("\\d+")) throw new Exception(uso);
+        int num = Integer.parseInt(args[0].substring(h + 1));
+        String arq = args[0].substring(0, h);
+        if (!new java.io.File(arq).isFile()) throw new Exception("arquivo nao encontrado: " + arq);
+        exigirDesanexado(arq);
+        var v = dispositivo(arq, true);
+        try {
+            Object[] p = v.particao(num);
+            Object[] fi = v.ext4Info(p);
+            if (fi == null) throw new Exception("a particao #" + num + " nao e ext2/3/4.");
+            long[] r = v.extJournalReaplicar(pOff(p), (String) fi[0]);
+            System.out.println(args[0] + ": " + fi[0] + (r == null ? " sem journal pendente: nada a fazer."
+                    : " journal reaplicado (" + r[0] + " transacoes, " + r[1] + " blocos)."));
+        } finally { v.fechar(); }
+    }
+
     // ================= ext4 shrink (remove grupos no fim, realocando os blocos de arquivos; flex_bg/resize_inode/backups) =======
 
     /**
@@ -47106,6 +47330,8 @@ class Particao {
      * Retorna {blocos antes, blocos depois, tamanho do bloco} ou null se nao houver o que remover.
      */
     private long[] extEncolher(long off, long bytes, String fsNome, Passo antes) throws Exception {
+        long[] jr = extJournalReaplicar(off, fsNome);
+        if (jr != null) System.out.println(fsNome + ": journal pendente reaplicado (" + jr[0] + " transacoes, " + jr[1] + " blocos)");
         byte[] sb = new byte[1024];
         ler(off + 1024, sb, 0, 1024);
         if (le16(sb, 56) != 0xEF53) throw new Exception("superbloco do " + fsNome + " invalido.");
@@ -47115,6 +47341,10 @@ class Particao {
         long compat = u32(sb, 92), incompat = u32(sb, 96), ro = u32(sb, 100);
         int estado = le16(sb, 58);
         if ((estado & 1) == 0 || (estado & 2) != 0) throw new Exception("o " + fsNome + " nao foi desmontado limpo: rode e2fsck -f antes.");
+        // com journal o kernel deixa o estado "limpo" montado: o sujo e o needs_recovery (journal a reaplicar) e os orfaos
+        if ((incompat & 0x4) != 0 || u32(sb, 0xE8) != 0 || (ro & 0x10000) != 0)
+            throw new Exception("o " + fsNome + " nao foi desmontado limpo (journal com transacoes pendentes ou inodes orfaos): "
+                    + "ligue a VM e desligue normal (ou rode e2fsck -f) antes; nada foi alterado.");
         boolean b64 = (incompat & 0x80) != 0, csum = (ro & 0x400) != 0, gdtCsum = !csum && (ro & 0x10) != 0;
         boolean sparse = (ro & 0x1) != 0, resizeIno = (compat & 0x10) != 0, metaBg = (incompat & 0x10) != 0;
         if (metaBg) throw new Exception("o " + fsNome + " usa meta_bg: shrink nao suportado.");
@@ -47625,15 +47855,18 @@ class Particao {
 
     /** Refaz o csum do bloco de diretorio: folha (dirent de cauda 0xDE) ou no htree (dx_root no bloco 0 / dx_node). */
     private void extDirCsum(byte[] b, int B, int iseed, boolean htree, int logico) {
-        if (le32(b, B - 12) == 0 && le16(b, B - 8) == 12 && b[B - 6] == 0 && (b[B - 5] & 0xFF) == 0xDE) {
-            put32(b, B - 4, crc32cRaw(iseed, b, 0, B - 12));
+        // no htree primeiro: o bloco 0 de um diretorio que virou htree guarda, no fim, a cauda 0xDE de quando era folha
+        // (o kernel nao limpa), e o teste de folha abaixo acertaria nela e gravaria o csum errado (EBADMSG no lookup)
+        int co = -1, rl0 = le16(b, 4); if (rl0 == 0 || rl0 == 65535) rl0 = 65536;
+        if (htree) {
+            if (le32(b, 0) == 0 && rl0 == B) co = 8;                      // dx_node: dirent falso (inode 0) do bloco inteiro
+            else if (logico == 0 && rl0 == 12 && le16(b, 16) == B - 12 && le32(b, 24) == 0 && (b[29] & 0xFF) == 8) co = 32;
+        }
+        if (co < 0) {
+            if (le32(b, B - 12) == 0 && le16(b, B - 8) == 12 && b[B - 6] == 0 && (b[B - 5] & 0xFF) == 0xDE)
+                put32(b, B - 4, crc32cRaw(iseed, b, 0, B - 12));
             return;
         }
-        if (!htree) return;
-        int co = -1, rl0 = le16(b, 4); if (rl0 == 0 || rl0 == 65535) rl0 = 65536;
-        if (rl0 == B) co = 8;
-        else if (logico == 0 && rl0 == 12 && le16(b, 16) == B - 12 && le32(b, 24) == 0 && (b[29] & 0xFF) == 8) co = 32;
-        if (co < 0) return;
         int limit = le16(b, co), count = le16(b, co + 2), to = co + limit * 8;
         if (to + 8 > B || count > limit) return;
         put32(b, to + 4, 0);                                            // a cauda inteira (8 bytes) entra, com o csum zerado
@@ -48424,6 +48657,8 @@ class Particao {
      * Retorna {blocos antes, blocos depois, tamanho do bloco} ou null se o FS nao cresce (nada gravado).
      */
     private long[] extCrescer(long off, long bytes, String fsNome, Passo antes) throws Exception {
+        long[] jr = extJournalReaplicar(off, fsNome);
+        if (jr != null) System.out.println(fsNome + ": journal pendente reaplicado (" + jr[0] + " transacoes, " + jr[1] + " blocos)");
         byte[] sb = new byte[1024];
         ler(off + 1024, sb, 0, 1024);
         if (le16(sb, 56) != 0xEF53) throw new Exception("superbloco do " + fsNome + " invalido.");
@@ -63766,7 +64001,7 @@ Exemplos...
             y par resize a.vhdx 3000
             obs: suportados: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk
             obs2: tudo em Java (sem diskpart e sem qemu-img), menos a particao (#N) NTFS/ReFS, que usa o diskpart
-            obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; so aumenta (diminuir da erro); o FS tem que estar limpo (e2fsck -f)
+            obs4: particao ext2/ext3/ext4 (#N): em Java, sem diskpart; aumenta e diminui; o FS tem que estar limpo (e2fsck -f); journal pendente e reaplicado antes, como o e2fsck
                   ext4 sem resize_inode que passa do limite da GDT (16 GB com bloco de 4 KB e sem 64bit) vira meta_bg, como no resize online do kernel
             obs3: .qcow2 .vdi .vmdk e .vhd dinamico passam por um .vhdx temporario ao lado (precisa de espaco)
             # detalhe: refs nao aceita diminuicao de particao,
@@ -63817,6 +64052,9 @@ Exemplos...
             obs: tudo em Java, sem qemu-img; a origem nao e alterada; o destino nao pode existir (menos a propria origem)
             obs2: origem aceita tambem qcow2 compactado (deflate) e vmdk twoGbMaxExtentSparse/Flat
             obs3: recusa diferenciais (vhd, vhdx, vdi, qcow2 com backing, vmdk com pai), qcow2 criptografado/zstd e vmdk streamOptimized
+        # journal - reaplica o journal pendente do ext3/ext4 (como o e2fsck)
+            y par journal a.vhdx#2
+            obs: sem fast_commit e sem inodes orfaos (esses: e2fsck -f ou ligar a VM e desligar normal)
         # detalhe use sempre GPT nos discos
         # detalhe2: onde vale a.vhdx vale tambem a.vhd (sempre VHD fixo), menos no create_by_template, no -test e no sandbox/-modoVhdx
 [y qemu]
