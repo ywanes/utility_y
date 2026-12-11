@@ -47100,7 +47100,8 @@ class Particao {
      * grupos removidos ganham numero novo nos grupos que ficam, e todas as entradas de diretorio (e "."/"..") sao trocadas,
      * com os csums de inode, indices de extents e blocos de diretorio (folha e htree) refeitos. Blocos indiretos (ext2/3)
      * acima do fim: recusa. Libera os metadados flex_bg
-     * dos grupos removidos (que ficam no grupo lider), ajusta o resize_inode (backups esparsos), o superbloco, a GDT, os
+     * dos grupos removidos (que ficam no grupo lider), ajusta o resize_inode (backups esparsos; se a GDT encolher, os blocos
+     * que sobram dela viram reservados, como o resize2fs), o superbloco, a GDT, os
      * bitmaps e todos os checksums (metadata_csum/gdt_csum), e reescreve as copias nos grupos esparsos.
      * Retorna {blocos antes, blocos depois, tamanho do bloco} ou null se nao houver o que remover.
      */
@@ -47135,11 +47136,18 @@ class Particao {
         if (ngNew < 1) throw new Exception("o " + fsNome + " ficaria pequeno demais.");
         if (nb >= blocos) return null;
         long gdtN = Math.ceilDiv(ngNew * ds, B);
-        if (gdtN != gdtA) throw new Exception("o shrink cruzaria o limite da GDT (resize_inode); use um tamanho mais perto do atual.");
+        // GDT menor: como o resize2fs (adjust_reserved_gdt_blocks), os blocos que sobram da GDT viram reservados do
+        // resize_inode (ate blocksize/4); o que passar disso (ou sem resize_inode) e liberado em cada grupo com copia
+        final long resvN = resizeIno ? Math.min(resv + (gdtA - gdtN), B / 4) : 0;
 
         // GDT (formato antigo: logo apos o superbloco do grupo 0)
         byte[] gd = new byte[Math.toIntExact(gdtA * B)];
         ler(off + (first + 1) * B, gd, 0, (int) (gdtA * B));
+        if (resizeIno && gdtN != gdtA) {                                // a GDT encolhe: o resize_inode tem que poder ser refeito
+            byte[] i7 = new byte[isz]; ler(off + d32(gd, 0, 8, 0x28, b64) * B + 6L * isz, i7, 0, isz);
+            long dind7 = u32(i7, 40 + 13 * 4);
+            if (dind7 == 0 || dind7 >= nb) throw new Exception("resize_inode do " + fsNome + " sem bloco duplo indireto valido: rode e2fsck -f nele antes.");
+        }
 
         // bitmaps dos grupos (um bloco cada) em memoria; indice pelo grupo
         byte[][] bm = new byte[(int) ng][];
@@ -47394,33 +47402,54 @@ class Particao {
             dPut16(gd, (int) (g * ds), 12, 0x2C, b64, d16(gd, (int) (g * ds), 12, 0x2C, b64) + 1);
         }
 
+        // ---- GDT encolheu: cada grupo com copia fica [sb][GDT gdtN][reservados resvN]; libera o resto do layout antigo ----
+        if (gdtN < gdtA)
+            for (long g = 0; g < ngNew; g++) {
+                if (!temSb.test(g)) continue;
+                int o = (int) (g * ds);
+                for (long i = 1 + gdtN + resvN; i < 1 + gdtA + resv; i++) {
+                    if ((bm[(int) g][(int) (i / 8)] >> (i % 8) & 1) == 0) continue;
+                    bm[(int) g][(int) (i / 8)] &= (byte) ~(1 << (i % 8));
+                    dPut16(gd, o, 12, 0x2C, b64, d16(gd, o, 12, 0x2C, b64) + 1);
+                }
+            }
+
         // ---- resize_inode: reescreve os indiretos dos blocos reservados sem os backups dos grupos removidos ----
-        if (resizeIno && gdtA > 0) {
+        // (gravacoes adiadas: com a GDT menor, os reservados novos sao blocos da GDT antiga)
+        if (resizeIno && gdtN > 0) {
             long it0 = d32(gd, 0, 8, 0x28, b64);
             long inoOff = off + it0 * B + 6L * isz;
             byte[] inoR = new byte[isz]; ler(inoOff, inoR, 0, isz);
             long dindBlk = u32(inoR, 40 + 13 * 4);
             if (dindBlk != 0 && dindBlk < nb) {
                 byte[] dind = new byte[B]; ler(off + dindBlk * B, dind, 0, B);
+                int apb = B / 4;
+                if (gdtN != gdtA) {                                      // refaz o duplo indireto como o ext2fs_create_resize_inode
+                    java.util.Arrays.fill(dind, (byte) 0);
+                    for (long k = 0; k < resvN; k++) put32(dind, (int) ((gdtN + k) % apb) * 4, (int) (first + 1 + gdtN + k));
+                    pend.add(new Object[]{off + dindBlk * B, dind});
+                }
                 var backups = new java.util.ArrayList<Long>();
                 for (long g = 1; g < ngNew; g++) if (temSb.test(g)) backups.add(g);
                 long qtd = 1;
-                int apb = B / 4;
-                for (long k = 0; k < resv; k++) {
-                    int idx = (int) ((gdtA + k) % apb);
+                for (long k = 0; k < resvN; k++) {
+                    int idx = (int) ((gdtN + k) % apb);
                     long blk = le32(dind, idx * 4) & 0xFFFFFFFFL;
                     if (blk == 0) continue;
                     byte[] ind = new byte[B];
                     for (int j = 0; j < backups.size(); j++) put32(ind, j * 4, (int) (blk + backups.get(j) * bpg));
-                    gravar(off + blk * B, ind, 0, B);
+                    pend.add(new Object[]{off + blk * B, ind});
                     qtd += 1 + backups.size();
                 }
                 long iblocks = (le32(inoR, 32) & 0x40000) != 0 && (ro & 0x8) != 0 ? qtd : qtd * (B / 512);
                 put32(inoR, 28, (int) iblocks); put16(inoR, 116, (int) (iblocks >>> 32));
                 if (csum) extInodeCsumGrava(inoR, 7, isz, seed);
-                gravar(inoOff, inoR, 0, isz);
+                pend.add(new Object[]{inoOff, inoR});
             }
         }
+
+        // ---- o novo ultimo grupo nao pode ficar com BLOCK_UNINIT (o e2fsck reclama): o bitmap dele passa a ser gravado ----
+        { int o = (int) ((ngNew - 1) * ds); put16(gd, o + 18, le16(gd, o + 18) & ~0x2); }
 
         // ---- zera os descritores removidos; recalcula csums dos bitmaps e descritores que mudaram ----
         var bmPend = new java.util.ArrayList<Long>();
@@ -47441,6 +47470,7 @@ class Particao {
         if (b64) { put32(sb, 0x150, (int) (nb >>> 32)); put32(sb, 0x154, (int) (nr >>> 32)); put32(sb, 0x158, (int) (livresB >>> 32)); }
         put32(sb, 0, (int) (ngNew * ipg));
         put32(sb, 16, (int) livresI);
+        if (resizeIno) put16(sb, 0xCE, (int) resvN);
 
         // ---- descritores: recalcula o csum de todos os grupos mantidos ----
         if (csum || gdtCsum)
@@ -47452,11 +47482,11 @@ class Particao {
         for (long g : bmPend) gravar(off + bmap.applyAsLong(g) * B, bm[(int) g], 0, B);
         for (long g : ibmPend) gravar(off + d32(gd, (int) (g * ds), 4, 0x24, b64) * B, ibm[(int) g], 0, B);
         java.util.function.LongFunction<byte[]> sbG = g -> { byte[] c = sb.clone(); put16(c, 0x5A, (int) g); if (csum) put32(c, 0x3FC, crc32cRaw(-1, c, 0, 0x3FC)); return c; };
-        gravar(off + (first + 1) * B, gd, 0, (int) (gdtA * B));          // GDT primaria
+        gravar(off + (first + 1) * B, gd, 0, (int) (gdtN * B));          // GDT primaria
         gravar(off + 1024, sbG.apply(0), 0, 1024);                      // superbloco primario
         for (long g = 1; g < ngNew; g++) if (temSb.test(g)) {           // copias nos grupos esparsos mantidos
             gravar(off + (first + g * bpg) * B, sbG.apply(g), 0, 1024);
-            gravar(off + (first + g * bpg + 1) * B, gd, 0, (int) (gdtA * B));
+            gravar(off + (first + g * bpg + 1) * B, gd, 0, (int) (gdtN * B));
         }
         return new long[]{blocos, nb, B};
     }
