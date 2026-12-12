@@ -45112,12 +45112,20 @@ class Particao {
     /** Le o 1o bloco de cada volume com letra; comparado ao inicio das particoes, revela a letra. */
     private java.util.Map<Character, byte[]> letrasMontadas() {
         var m = new java.util.TreeMap<Character, byte[]>();
-        for (char c = 'A'; c <= 'Z'; c++) {
+        for (char c0 = 'A'; c0 <= 'Z'; c0++) {
+            final char c = c0;
             byte[] v = new byte[4096];
-            try (var r = new java.io.RandomAccessFile("\\\\.\\" + c + ":", "r")) {
-                r.readFully(v);
-                m.put(c, v);
-            } catch (Exception ignorado) { }
+            // removivel sem midia: o \\.\X: abre mas a leitura pode demorar/travar; thread daemon com timeout
+            var t = new Thread(() -> {
+                try (var r = new java.io.RandomAccessFile("\\\\.\\" + c + ":", "r")) {
+                    r.readFully(v);
+                    synchronized (m) { m.put(c, v); }
+                } catch (Exception ignorado) { }
+            }, "letra-" + c);
+            t.setDaemon(true);
+            t.start();
+            try { t.join(3000); } catch (InterruptedException ignorado) { }
+            if (t.isAlive()) synchronized (m) { m.remove(c); }
         }
         return m;
     }
@@ -45402,11 +45410,19 @@ class Particao {
         long len;
         try { len = raf.length(); } catch (java.io.IOException e) { len = 0; }   // disco fisico nao informa
         byte[] b = new byte[8192];
-        boolean ok = lerBruto(0, b, 8192);
+        // disco fisico: a 1a leitura com timeout; removivel sem midia (leitor de cartao vazio) abre mas nao le
+        // (cada leitura demora ou trava) e sem ela a busca binaria abaixo faria ~50 leituras: recusa logo
+        boolean ok = fisico ? lerBrutoTimeout(0, b, 8192, 4000) : lerBruto(0, b, 8192);
+        if (fisico && !ok) throw new Exception(nome + ": sem midia ou nao responde (removivel?)");
         if (ok && ascii(b, 512, 8).equals("EFI PART")) setor = 512;
         else if (ok && ascii(b, 4096, 8).equals("EFI PART")) setor = 4096;
         else if (len == 0) setor = lerBruto(512, new byte[512], 512) ? 512 : 4096;
         long alt = ok && ascii(b, setor, 8).equals("EFI PART") ? le64(b, setor + 32) : -1;
+        // disco fisico: tamanho exato pelo MSFT_Disk (sem Administrador), conferido com 1 leitura no ultimo setor.
+        // Sem isso, um pendrive MBR (sem GPT de backup) cairia na busca binaria: ~40 leituras alem do fim, e em USB
+        // cada uma pode levar segundos (reset do dispositivo) -- era o "trava" do list com pendrive
+        long wmi = fisico && len == 0 ? tamanhoWmi(c.substring(c.indexOf("PhysicalDrive") + 13)) : 0;
+        if (wmi > 0 && wmi % setor == 0 && lerBruto(wmi - setor, new byte[setor], setor)) len = wmi;
         if (len > 0) {
             tamanho = len / setor * setor;
         } else if (alt > 0 && lerBruto(alt * setor, new byte[setor], setor) && !lerBruto((alt + 1) * setor, new byte[setor], setor)) {
@@ -45426,6 +45442,42 @@ class Particao {
     private boolean lerBruto(long off, byte[] b, int n) {
         try { raf.seek(off); raf.readFully(b, 0, n); return true; }
         catch (java.io.IOException e) { return false; }
+    }
+
+    /** Tamanho (bytes) dos discos fisicos pelo MSFT_Disk (exato; o Win32_DiskDrive subestima). Uma chamada por processo. */
+    private static java.util.Map<String, Long> tamanhosWmi;
+
+    private static long tamanhoWmi(String numero) {
+        if (tamanhosWmi == null) {
+            var m = new java.util.HashMap<String, Long>();
+            try {
+                var p = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        "Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Disk | ForEach-Object { \"$($_.Number) $($_.Size)\" }")
+                        .redirectErrorStream(true).start();
+                p.getOutputStream().close();
+                String s = new String(p.getInputStream().readAllBytes());
+                if (!p.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly();
+                for (String l : s.split("\\R")) {
+                    String[] c = l.trim().split("\\s+");
+                    if (c.length == 2 && c[0].matches("\\d+") && c[1].matches("\\d+")) m.put(c[0], Long.parseLong(c[1]));
+                }
+            } catch (Exception ignorado) { }
+            tamanhosWmi = m;
+        }
+        Long v = tamanhosWmi.get(numero);
+        return v == null ? 0 : v;
+    }
+
+    /** lerBruto em thread daemon com timeout (ms); se travar, abandona o handle (fechar() travaria junto) e devolve false. */
+    private boolean lerBrutoTimeout(long off, byte[] b, int n, int ms) {
+        var ok = new boolean[1];
+        var raf0 = raf;
+        var t = new Thread(() -> ok[0] = lerBruto(off, b, n), "lerBruto-timeout");
+        t.setDaemon(true);
+        t.start();
+        try { t.join(ms); } catch (InterruptedException ignorado) { }
+        if (t.isAlive()) { if (raf == raf0) raf = null; return false; }
+        return ok[0];
     }
 
     private void fechar() {
