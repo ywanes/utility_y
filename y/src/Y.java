@@ -43168,6 +43168,14 @@ class TelaBloqueio {
         "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PushNotifications";
     private static final String LOCK11 =
         "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Lock Screen";
+    // politicas de notificacao (bloqueio total, inclusive central de notificacoes)
+    private static final String POL_PUSH =
+        "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\PushNotifications";
+    private static final String POL_EXPLORER =
+        "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer";
+    // avisos da Seguranca do Windows (ex.: "Ativar o Firewall do Windows")
+    private static final String SEG_NOTIF =
+        "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender Security Center\\Notifications";
     private static final String ADV =
         "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
     private static final String MENU_CLASSICO =
@@ -43261,6 +43269,18 @@ class TelaBloqueio {
         // 0 = desliga o interruptor mestre de Notificacoes (Sistema > Notificacoes)
         definirDword(NOTIF, "NOC_GLOBAL_SETTING_TOASTS_ENABLED", 0);
         definirDword(PUSH, "ToastEnabled", 0);
+        // 1 = nenhum app pode gerar notificacao (nem aparece na central)
+        definirDword(POL_PUSH, "NoToastApplicationNotification", 1);
+        definirDword(POL_PUSH, "NoToastApplicationNotificationOnLockScreen", 1);
+        definirDword(POL_PUSH, "NoTileApplicationNotification", 1);
+        // 1 = remove a central de notificacoes
+        definirDword(POL_EXPLORER, "DisableNotificationCenter", 1);
+        // 1 = Seguranca do Windows sem avisos (firewall/antivirus desligado etc.)
+        definirDword(SEG_NOTIF, "DisableNotifications", 1);
+        definirDword(SEG_NOTIF, "DisableEnhancedNotifications", 1);
+        // 0 = desliga por app: Seguranca e Manutencao, Seguranca do Windows
+        definirDword(NOTIF + "\\Windows.SystemToast.SecurityAndMaintenance", "Enabled", 0);
+        definirDword(NOTIF + "\\Windows.Defender.SecurityCenter", "Enabled", 0);
         System.out.println();
         System.out.println("[5/21] Removendo o relogio...");
         definirDword(PERS, "NoLockScreen", 1);
@@ -43441,6 +43461,16 @@ class TelaBloqueio {
         remover(SYS, "DisableLockScreenAppNotifications");
         definirDword(NOTIF, "NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK", 1);
         remover(LOCK11, "LockScreenWidgetsEnabled");
+        definirDword(NOTIF, "NOC_GLOBAL_SETTING_TOASTS_ENABLED", 1);
+        definirDword(PUSH, "ToastEnabled", 1);
+        remover(POL_PUSH, "NoToastApplicationNotification");
+        remover(POL_PUSH, "NoToastApplicationNotificationOnLockScreen");
+        remover(POL_PUSH, "NoTileApplicationNotification");
+        remover(POL_EXPLORER, "DisableNotificationCenter");
+        remover(SEG_NOTIF, "DisableNotifications");
+        remover(SEG_NOTIF, "DisableEnhancedNotifications");
+        remover(NOTIF + "\\Windows.SystemToast.SecurityAndMaintenance", "Enabled");
+        remover(NOTIF + "\\Windows.Defender.SecurityCenter", "Enabled");
         //System.out.println();
         //System.out.println("[5/5] Exibindo o nome do usuario novamente...");
         //definirDword(POL_SYS, "dontdisplaylastusername", 0);
