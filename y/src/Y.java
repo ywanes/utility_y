@@ -2611,6 +2611,15 @@ cat buffer.log
             winget(args);
             return;
         }
+        if ( args[0].equals("delta") ){
+            args=removeParm(0, args);
+            try{
+                new Delta().main(args);
+            }catch(Exception e){
+                erroFatal(e);
+            }
+            return;
+        }
         if ( args[0].equals("vnc") ){
             args=removeParm(0, args);
             try{
@@ -60435,6 +60444,261 @@ FLAGS  (todas opcionais; default entre colchetes)
 }
 //</editor-fold>
 
+class Delta{
+    final long P = 0x100000001B3L;
+    final int MAGIC = 0x4A444C54;
+    final int CAP_MIN = 16 << 20;
+    final int MAX_LIT = 4 << 20;
+    int B;
+    long POW;
+    int bits;
+    long[] keys;
+    int[] vals;
+    java.io.RandomAccessFile oldRaf;
+    byte[] oldBlk;
+    java.io.InputStream nin;
+    byte[] buf;
+    long bufStart;
+    int bufLen;
+    boolean eof;
+    long pos, litStart;
+    long copyOff = -1, copyLen;
+    java.io.DataOutputStream out;
+    java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+    long statCopy, statLit;
+
+    public static void main(String[] a) throws Exception {
+        new Delta().run(a);
+    }
+
+    void run(String[] a) throws Exception {
+        if (a.length >= 4 && a[0].equals("encode")) {
+            int kb = a.length >= 5 ? Integer.parseInt(a[4]) : 16;
+            encode(a[1], a[2], a[3], kb * 1024);
+        } else if (a.length == 4 && a[0].equals("decode")) {
+            decode(a[1], a[2], a[3]);
+        } else {
+            System.out.println("""
+uso:
+    y delta encode fileA.txt fileB.txt fileA.path
+    y delta encode fileA.txt fileB.txt fileA.path 16
+    y delta decode filaA.txt fileA.path novo_fileB.txt
+    obs: blocos internos 16kb(somente 1 arquivos de saida
+            """);
+            System.exit(0);
+        }
+    }
+
+    void encode(String oldPath, String newPath, String patchPath, int blockSize) throws Exception {
+        long t0 = System.currentTimeMillis();
+        B = blockSize;
+        POW = 1;
+        for (int i = 0; i < B - 1; i++) POW *= P;
+        oldRaf = new java.io.RandomAccessFile(oldPath, "r");
+        long oldSize = oldRaf.length();
+        long nb = oldSize / B;
+        if (nb > (1L << 29)) throw new RuntimeException("bloco pequeno demais para esse arquivo, aumente blocoKB");
+        bits = 4;
+        while ((1L << bits) < nb * 2) bits++;
+        keys = new long[1 << bits];
+        vals = new int[1 << bits];
+        java.io.InputStream oin = new java.io.BufferedInputStream(new java.io.FileInputStream(oldPath), 8 << 20);
+        byte[] blk = new byte[B];
+        for (long i = 0; i < nb; i++) {
+            int got = 0;
+            while (got < B) {
+                int r = oin.read(blk, got, B - got);
+                if (r < 0) throw new java.io.EOFException();
+                got += r;
+            }
+            long h = 0;
+            for (int j = 0; j < B; j++) h = h * P + (blk[j] & 0xff) + 1;
+            insert(h, (int) i + 1);
+        }
+        oin.close();
+
+        java.util.zip.Deflater def = new java.util.zip.Deflater(1);
+        out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
+                new java.util.zip.DeflaterOutputStream(new java.io.FileOutputStream(patchPath), def, 1 << 16), 1 << 20));
+        out.writeInt(MAGIC);
+        out.writeLong(oldSize);
+        out.writeLong(new java.io.File(newPath).length());
+        out.writeInt(B);
+        //System.out.println("comparando novo...");
+        nin = new java.io.FileInputStream(newPath);
+        buf = new byte[Math.max(CAP_MIN, B * 4)];
+        oldBlk = new byte[B];
+        long h = 0;
+        boolean hv = false;
+        while (true) {
+            if (!ensure(pos + B)) break;
+            int o = (int) (pos - bufStart);
+            if (!hv) {
+                h = 0;
+                for (int j = 0; j < B; j++) h = h * P + (buf[o + j] & 0xff) + 1;
+                hv = true;
+            }
+            long ob = find(h);
+            if (ob >= 0 && same(ob, o)) {
+                flushLit();
+                crc.update(buf, o, B);
+                copy(ob * B, B);
+                pos += B;
+                litStart = pos;
+                hv = false;
+                continue;
+            }
+            if (pos - litStart >= MAX_LIT) flushLit();
+            if (!ensure(pos + B + 1)) break;
+            o = (int) (pos - bufStart);
+            h = (h - ((buf[o] & 0xff) + 1) * POW) * P + (buf[o + B] & 0xff) + 1;
+            pos++;
+        }
+        pos = bufStart + bufLen;
+        flushLit();
+        flushCopy();
+        out.writeByte(0);
+        out.writeLong(crc.getValue());
+        out.close();
+        def.end();
+        nin.close();
+        oldRaf.close();
+    }
+
+    boolean ensure(long need) throws Exception {
+        if (need <= bufStart + bufLen) return true;
+        if (eof) return false;
+        flushLit();
+        int keep = (int) (bufStart + bufLen - pos);
+        System.arraycopy(buf, (int) (pos - bufStart), buf, 0, keep);
+        bufStart = pos;
+        bufLen = keep;
+        while (bufLen < buf.length) {
+            int r = nin.read(buf, bufLen, buf.length - bufLen);
+            if (r < 0) { eof = true; break; }
+            bufLen += r;
+        }
+        return need <= bufStart + bufLen;
+    }
+
+    void insert(long h, int v) {
+        int m = (1 << bits) - 1;
+        int s = slot(h);
+        while (vals[s] != 0) {
+            if (keys[s] == h) return;
+            s = (s + 1) & m;
+        }
+        keys[s] = h;
+        vals[s] = v;
+    }
+
+    long find(long h) {
+        int m = (1 << bits) - 1;
+        int s = slot(h);
+        while (vals[s] != 0) {
+            if (keys[s] == h) return vals[s] - 1;
+            s = (s + 1) & m;
+        }
+        return -1;
+    }
+
+    int slot(long h) {
+        return (int) ((h * 0x9E3779B97F4A7C15L) >>> (64 - bits));
+    }
+
+    boolean same(long ob, int o) throws Exception {
+        oldRaf.seek(ob * B);
+        oldRaf.readFully(oldBlk);
+        return java.util.Arrays.equals(oldBlk, 0, B, buf, o, o + B);
+    }
+
+    void copy(long off, long len) throws Exception {
+        if (copyOff >= 0 && copyOff + copyLen == off) {
+            copyLen += len;
+        } else {
+            flushCopy();
+            copyOff = off;
+            copyLen = len;
+        }
+        statCopy += len;
+    }
+
+    void flushCopy() throws Exception {
+        if (copyOff < 0) return;
+        out.writeByte(1);
+        out.writeLong(copyOff);
+        out.writeLong(copyLen);
+        copyOff = -1;
+    }
+
+    void flushLit() throws Exception {
+        int len = (int) (pos - litStart);
+        if (len <= 0) return;
+        flushCopy();
+        int o = (int) (litStart - bufStart);
+        out.writeByte(2);
+        out.writeInt(len);
+        out.write(buf, o, len);
+        crc.update(buf, o, len);
+        statLit += len;
+        litStart = pos;
+    }
+    void decode(String oldPath, String patchPath, String outPath) throws Exception {
+        long t0 = System.currentTimeMillis();
+        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(oldPath, "r");
+        java.util.zip.Inflater inf = new java.util.zip.Inflater();
+        java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(
+                new java.util.zip.InflaterInputStream(new java.io.FileInputStream(patchPath), inf, 1 << 16), 1 << 20));
+        if (in.readInt() != MAGIC) throw new RuntimeException("patch invalido");
+        long oldSize = in.readLong();
+        long newSize = in.readLong();
+        in.readInt();
+        if (raf.length() != oldSize) throw new RuntimeException("arquivo antigo nao e o mesmo usado no patch");
+        java.io.OutputStream o = new java.io.BufferedOutputStream(new java.io.FileOutputStream(outPath), 8 << 20);
+        java.util.zip.CRC32 c = new java.util.zip.CRC32();
+        byte[] b = new byte[8 << 20];
+        long written = 0;
+        while (true) {
+            int op = in.readByte();
+            if (op == 0) break;
+            if (op == 1) {
+                long off = in.readLong();
+                long len = in.readLong();
+                raf.seek(off);
+                while (len > 0) {
+                    int n = (int) Math.min(len, b.length);
+                    raf.readFully(b, 0, n);
+                    o.write(b, 0, n);
+                    c.update(b, 0, n);
+                    len -= n;
+                    written += n;
+                }
+            } else if (op == 2) {
+                int len = in.readInt();
+                while (len > 0) {
+                    int n = Math.min(len, b.length);
+                    in.readFully(b, 0, n);
+                    o.write(b, 0, n);
+                    c.update(b, 0, n);
+                    len -= n;
+                    written += n;
+                }
+            } else {
+                throw new RuntimeException("patch corrompido");
+            }
+        }
+        long crcPatch = in.readLong();
+        o.close();
+        in.close();
+        inf.end();
+        raf.close();
+        if (written != newSize || c.getValue() != crcPatch)
+            throw new RuntimeException("CRC ou tamanho nao confere, saida corrompida");
+        long s = (System.currentTimeMillis() - t0) / 1000;
+        System.out.println("ok. " + written + " bytes restaurados, CRC confere, " + s + "s");
+    }
+}
+
 /* class BannerFiglet */ class BannerFiglet { private static final int WIDTH = 80; private static final char HB = '$'; private static final int H = 6; private static final int RULES = 15; private static final String[][] FONT = { { " ", " $", " $", " $", " $", " $", " $" }, { "!", "  _ ", " | |", " | |", " |_|", " (_)", "    " }, { "\"", "  _ _ ", " ( | )", "  V V ", "   $  ", "   $  ", "      " }, { "#", "    _  _   ", "  _| || |_ ", " |_  ..  _|", " |_      _|", "   |_||_|  ", "           " }, { "$", "   _  ", "  | | ", " / __)", " \\__ \\", " (   /", "  |_| " }, { "%", "  _  __", " (_)/ /", "   / / ", "  / /_ ", " /_/(_)", "       " }, { "&", "   ___   ", "  ( _ )  ", "  / _ \\/\\", " | (_>  <", "  \\___/\\/", "         " }, { "'", "  _ ", " ( )", " |/ ", "  $ ", "  $ ", "    " }, { "(", "   __", "  / /", " | | ", " | | ", " | | ", "  \\_\\" }, { ")", " __  ", " \\ \\ ", "  | |", "  | |", "  | |", " /_/ " }, { "*", "       ", " __/\\__", " \\    /", " /_  _\\", "   \\/  ", "       " }, { "+", "        ", "    _   ", "  _| |_ ", " |_   _|", "   |_|  ", "        " }, { ",", "    ", "    ", "    ", "  _ ", " ( )", " |/ " }, { "-", "        ", "        ", "  _____ ", " |_____|", "    $   ", "        " }, { ".", "    ", "    ", "    ", "  _ ", " (_)", "    " }, { "/", "     __", "    / /", "   / / ", "  / /  ", " /_/   ", "       " }, { "0", "   ___  ", "  / _ \\ ", " | | | |", " | |_| |", "  \\___/ ", "        " }, { "1", "  _ ", " / |", " | |", " | |", " |_|", "    " }, { "2", "  ____  ", " |___ \\ ", "   __) |", "  / __/ ", " |_____|", "        " }, { "3", "  _____ ", " |___ / ", "   |_ \\ ", "  ___) |", " |____/ ", "        " }, { "4", "  _  _   ", " | || |  ", " | || |_ ", " |__   _|", "    |_|  ", "         " }, { "5", "  ____  ", " | ___| ", " |___ \\ ", "  ___) |", " |____/ ", "        " }, { "6", "   __   ", "  / /_  ", " | '_ \\ ", " | (_) |", "  \\___/ ", "        " }, { "7", "  _____ ", " |___  |", "    / / ", "   / /  ", "  /_/   ", "        " }, { "8", "   ___  ", "  ( _ ) ", "  / _ \\ ", " | (_) |", "  \\___/ ", "        " }, { "9", "   ___  ", "  / _ \\ ", " | (_) |", "  \\__, |", "    /_/ ", "        " }, { ":", "    ", "  _ ", " (_)", "  _ ", " (_)", "    " }, { ";", "    ", "  _ ", " (_)", "  _ ", " ( )", " |/ " }, { "<", "   __", "  / /", " / / ", " \\ \\ ", "  \\_\\", "     " }, { "=", "        ", "  _____ ", " |_____|", " |_____|", "    $   ", "        " }, { ">", " __  ", " \\ \\ ", "  \\ \\", "  / /", " /_/ ", "     " }, { "?", "  ___ ", " |__ \\", "   / /", "  |_| ", "  (_) ", "      " }, { "@", "    ____  ", "   / __ \\ ", "  / / _` |", " | | (_| |", "  \\ \\__,_|", "   \\____/ " }, { "A", "     _    ", "    / \\   ", "   / _ \\  ", "  / ___ \\ ", " /_/   \\_\\", "          " }, { "B", "  ____  ", " | __ ) ", " |  _ \\ ", " | |_) |", " |____/ ", "        " }, { "C", "   ____ ", "  / ___|", " | |    ", " | |___ ", "  \\____|", "        " }, { "D", "  ____  ", " |  _ \\ ", " | | | |", " | |_| |", " |____/ ", "        " }, { "E", "  _____ ", " | ____|", " |  _|  ", " | |___ ", " |_____|", "        " }, { "F", "  _____ ", " |  ___|", " | |_   ", " |  _|  ", " |_|    ", "        " }, { "G", "   ____ ", "  / ___|", " | |  _ ", " | |_| |", "  \\____|", "        " }, { "H", "  _   _ ", " | | | |", " | |_| |", " |  _  |", " |_| |_|", "        " }, { "I", "  ___ ", " |_ _|", "  | | ", "  | | ", " |___|", "      " }, { "J", "      _ ", "     | |", "  _  | |", " | |_| |", "  \\___/ ", "        " }, { "K", "  _  __", " | |/ /", " | ' / ", " | . \\ ", " |_|\\_\\", "       " }, { "L", "  _     ", " | |    ", " | |    ", " | |___ ", " |_____|", "        " }, { "M", "  __  __ ", " |  \\/  |", " | |\\/| |", " | |  | |", " |_|  |_|", "         " }, { "N", "  _   _ ", " | \\ | |", " |  \\| |", " | |\\  |",
 /* class BannerFiglet */ " |_| \\_|", "        " }, { "O", "   ___  ", "  / _ \\ ", " | | | |", " | |_| |", "  \\___/ ", "        " }, { "P", "  ____  ", " |  _ \\ ", " | |_) |", " |  __/ ", " |_|    ", "        " }, { "Q", "   ___  ", "  / _ \\ ", " | | | |", " | |_| |", "  \\__\\_\\", "        " }, { "R", "  ____  ", " |  _ \\ ", " | |_) |", " |  _ < ", " |_| \\_\\", "        " }, { "S", "  ____  ", " / ___| ", " \\___ \\ ", "  ___) |", " |____/ ", "        " }, { "T", "  _____ ", " |_   _|", "   | |  ", "   | |  ", "   |_|  ", "        " }, { "U", "  _   _ ", " | | | |", " | | | |", " | |_| |", "  \\___/ ", "        " }, { "V", " __     __", " \\ \\   / /", "  \\ \\ / / ", "   \\ V /  ", "    \\_/   ", "          " }, { "W", " __        __", " \\ \\      / /", "  \\ \\ /\\ / / ", "   \\ V  V /  ", "    \\_/\\_/   ", "             " }, { "X", " __  __", " \\ \\/ /", "  \\  / ", "  /  \\ ", " /_/\\_\\", "       " }, { "Y", " __   __", " \\ \\ / /", "  \\ V / ", "   | |  ", "   |_|  ", "        " }, { "Z", "  _____", " |__  /", "   / / ", "  / /_ ", " /____|", "       " }, { "[", "  __ ", " | _|", " | | ", " | | ", " | | ", " |__|" }, { "\\", " __    ", " \\ \\   ", "  \\ \\  ", "   \\ \\ ", "    \\_\\", "       " }, { "]", "  __ ", " |_ |", "  | |", "  | |", "  | |", " |__|" }, { "^", "  /\\ ", " |/\\|", "   $ ", "   $ ", "   $ ", "     " }, { "_", "        ", "        ", "        ", "        ", "  _____ ", " |_____|" }, { "`", "  _ ", " ( )", "  \\|", "  $ ", "  $ ", "    " }, { "a", "        ", "   __ _ ", "  / _` |", " | (_| |", "  \\__,_|", "        " }, { "b", "  _     ", " | |__  ", " | '_ \\ ", " | |_) |", " |_.__/ ", "        " }, { "c", "       ", "   ___ ", "  / __|", " | (__ ", "  \\___|", "       " }, { "d", "      _ ", "   __| |", "  / _` |", " | (_| |", "  \\__,_|", "        " }, { "e", "       ", "   ___ ", "  / _ \\", " |  __/", "  \\___|", "       " }, { "f", "   __ ", "  / _|", " | |_ ", " |  _|", " |_|  ", "      " }, { "g", "        ", "   __ _ ", "  / _` |", " | (_| |", "  \\__, |", "  |___/ " }, { "h", "  _     ", " | |__  ", " | '_ \\ ", " | | | |", " |_| |_|", "        " }, { "i", "  _ ", " (_)", " | |", " | |", " |_|", "    " }, { "j", "    _ ", "   (_)", "   | |", "   | |", "  _/ |", " |__/ " }, { "k", "  _    ", " | | __", " | |/ /", " |   < ", " |_|\\_\\", "       " }, { "l", "  _ ", " | |", " | |", " | |", " |_|", "    " }, { "m", "            ", "  _ __ ___  ", " | '_ ` _ \\ ", " | | | | | |", " |_| |_| |_|", "            " }, { "n", "        ", "  _ __  ", " | '_ \\ ", " | | | |", " |_| |_|", "        " }, { "o", "        ", "   ___  ", "  / _ \\ ", " | (_) |", "  \\___/ ", "        " }, { "p", "        ", "  _ __  ", " | '_ \\ ", " | |_) |", " | .__/ ", " |_|    " }, { "q", "        ", "   __ _ ", "  / _` |", " | (_| |", "  \\__, |", "     |_|" }, { "r", "       ", "  _ __ ", " | '__|", " | |   ", " |_|   ", "       " }, { "s", "      ", "  ___ ", " / __|", " \\__ \\", " |___/", "      " }, { "t", "  _   ", " | |_ ", " | __|", " | |_ ", "  \\__|", "      " }, { "u", "        ", "  _   _ ", " | | | |", " | |_| |", "  \\__,_|", "        " }, { "v", "        ", " __   __", " \\ \\ / /", "  \\ V / ", "   \\_/  ", "        " }, { "w", "           ", " __      __", " \\ \\ /\\ / /", "  \\ V  V / ", "   \\_/\\_/  ", "           " }, { "x", "       ", " __  __", " \\ \\/ /", "  >  < ", " /_/\\_\\", "       " }, { "y", "        ", "  _   _ ", " | | | |", " | |_| |", "  \\__, |", "  |___/ " }, { "z", "      ", "  ____", " |_  /", "  / / ", " /___|", "      " }, { "{", "    __", "   / /", "  | | ", " < <  ", "  | | ", "   \\_\\" }, { "|", "  _ ", " | |", " | |", " | |", " | |", " |_|" }, { "}", " __   ", " \\ \\  ", "  | | ", "   > >", "  | | ", " /_/  " }, { "~", "  /\\/|", " |/\\/ ", "   $  ", "   $  ",
 /* class BannerFiglet */ "   $  ", "      " }, { "\u00a0", " $", " $", " $", " $", " $", " $" }, { "\u00a1", "  _ ", " (_)", " | |", " | |", " |_|", "    " }, { "\u00a2", "    _  ", "   | | ", "  / __)", " | (__ ", "  \\   )", "   |_| " }, { "\u00a3", "    ___  ", "   / ,_\\ ", " _| |_   ", "  | |___ ", " (_,____|", "         " }, { "\u00a4", " /\\___/\\", " \\  _  /", " | (_) |", " / ___ \\", " \\/   \\/", "        " }, { "\u00a5", "  __ __ ", "  \\ V / ", " |__ __|", " |__ __|", "   |_|  ", "        " }, { "\u00a6", "  _ ", " | |", " |_|", "  _ ", " | |", " |_|" }, { "\u00a7", "    __ ", "  _/ _)", " / \\ \\ ", " \\ \\\\ \\", "  \\ \\_/", " (__/  " }, { "\u00a8", "  _   _ ", " (_) (_)", "  $   $ ", "  $   $ ", "  $   $ ", "        " }, { "\u00a9", "    _____   ", "   / ___ \\  ", "  / / __| \\ ", " | | (__   |", "  \\ \\___| / ", "   \\_____/  " }, { "\u00aa", "  __ _ ", " / _` |", " \\__,_|", " |____|", "    $  ", "       " }, { "\u00ab", "   ____", "  / / /", " / / / ", " \\ \\ \\ ", "  \\_\\_\\", "       " }, { "\u00ac", "        ", "  _____ ", " |___  |", "     |_|", "    $   ", "        " }, { "\u00ad", "       ", "       ", "  ____ ", " |____|", "    $  ", "       " }, { "\u00ae", "    _____   ", "   / ___ \\  ", "  / | _ \\ \\ ", " |  |   /  |", "  \\ |_|_\\ / ", "   \\_____/  " }, { "\u00af", "  _____ ", " |_____|", "    $   ", "    $   ", "    $   ", "        " }, { "\u00b0", "   __  ", "  /  \\ ", " | () |", "  \\__/ ", "    $  ", "       " }, { "\u00b1", "    _   ", "  _| |_ ", " |_   _|", "  _|_|_ ", " |_____|", "        " }, { "\u00b2", "  ___ ", " |_  )", "  / / ", " /___|", "   $  ", "      " }, { "\u00b3", "  ____", " |__ /", "  |_ \\", " |___/", "   $  ", "      " }, { "\u00b4", "  __", " /_/", "  $ ", "  $ ", "  $ ", "    " }, { "\u00b5", "        ", "  _   _ ", " | | | |", " | |_| |", " | ._,_|", " |_|    " }, { "\u00b6", "   _____ ", "  /     |", " | (| | |", "  \\__ | |", "    |_|_|", "         " }, { "\u00b7", "    ", "  _ ", " (_)", "  $ ", "  $ ", "    " }, { "\u00b8", "    ", "    ", "    ", "    ", "  _ ", " )_)" }, { "\u00b9", "  _ ", " / |", " | |", " |_|", "  $ ", "    " }, { "\u00ba", "  ___ ", " / _ \\", " \\___/", " |___|", "   $  ", "      " }, { "\u00bb", " ____  ", " \\ \\ \\ ", "  \\ \\ \\", "  / / /", " /_/_/ ", "       " }, { "\u00bc", "  _   __    ", " / | / / _  ", " | |/ / | | ", " |_/ /|_  _|", "  /_/   |_| ", "            " }, { "\u00bd", "  _   __   ", " / | / /__ ", " | |/ /_  )", " |_/ / / / ", "  /_/ /___|", "           " }, { "\u00be", "  ____  __    ", " |__ / / / _  ", "  |_ \\/ / | | ", " |___/ /|_  _|", "    /_/   |_| ", "              " }, { "\u00bf", "   _  ", "  (_) ", "  | | ", " / /_ ", " \\___|", "      " }, { "\u00c0", "   __   ", "   \\_\\  ", "   /_\\  ", "  / _ \\ ", " /_/ \\_\\", "        " }, { "\u00c1", "    __  ", "   /_/  ", "   /_\\  ", "  / _ \\ ", " /_/ \\_\\", "        " }, { "\u00c2", "   //\\  ", "  |/_\\| ", "   /_\\  ", "  / _ \\ ", " /_/ \\_\\", "        " }, { "\u00c3", "   /\\/| ", "  |/\\/  ", "   /_\\  ", "  / _ \\ ", " /_/ \\_\\", "        " }, { "\u00c4", "  _   _ ", " (_)_(_)", "   /_\\  ", "  / _ \\ ", " /_/ \\_\\", "        " }, { "\u00c5", "    _   ", "   (o)  ", "   /_\\  ", "  / _ \\ ", " /_/ \\_\\", "        " }, { "\u00c6", "     ______ ", "    /  ____|", "   / _  _|  ", "  / __ |___ ", " /_/ |_____|", "            " }, { "\u00c7", "   ____ ", "  / ___|", " | |    ", " | |___ ", "  \\____|", "    )_) " }, { "\u00c8", "   __   ", "  _\\_\\_ ", " | ____|", " |  _|_ ", " |_____|", "        " }, { "\u00c9", "    __  ", "  _/_/_ ", " | ____|", " |  _|_ ", " |_____|", "        " }, { "\u00ca", "   //\\  ", "  |/_\\| ", " | ____|", " |  _|_ ", " |_____|", "        " }, { "\u00cb", "  _   _ ", " (_)_(_)", " | ____|", " |  _|_ ", " |_____|",
@@ -63747,8 +64011,9 @@ usage:
   [y cotacao]
   [y pdf]
   [y winget]
+  [y delta]
   [y vnc]
-  [y services]
+  [y services]    
   [y [update|u]]
   [y help]
 
@@ -65223,6 +65488,11 @@ Exemplos...
         powershell adm -> irm https://get.activated.win | iex
     ativar sudo no windows(cmd admin - para desligar é 0)
         reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Sudo" /v Enabled /t REG_DWORD /d 3 /f
+[y delta]
+    y delta encode fileA.txt fileB.txt fileA.path
+    y delta encode fileA.txt fileB.txt fileA.path 16
+    y delta decode filaA.txt fileA.path novo_fileB.txt
+    obs: blocos internos 16kb(somente 1 arquivos de saida
 [y vnc]
     Uso:
         y vnc 127.0.0.1:5901
