@@ -32,6 +32,8 @@
 #            APPS=0|1 (1 = inclui apps da Store; 0 = sem apps, ISO menor)
 #            CHROME=0|1 (1 = Google Chrome instala no 1º boot, padrão 1)
 #            WINGET=0|1 (1 = winget/App Installer provisionado no 1º boot, padrão 1)
+#            VIRTIO=0|1 (1 = virtio-win-gt-x64.msi offline instalado no 1º boot: viostor/netkvm/... p/ rodar
+#              no QEMU com -device virtio-blk-pci / virtio-net-pci; padrão 1)
 #            VERSION_OFICIAL=25H2 / VERSION_RC=26H2 (forçam a versão; vazio = automático)
 #            IGNORE_VERSIONS="26H1" (versões a pular na escolha automática)
 #            BOOTWIM_ALL_SOURCES=auto|1|0 (completa o Setup do boot.wim com tudo de sources/;
@@ -75,6 +77,10 @@ CHROME="${CHROME:-1}"                  # 1 = inclui Google Chrome (MSI enterpris
 WINGET="${WINGET:-1}"                  # 1 = inclui winget/App Installer (provisionado via DISM)
 WINGET_REPO="${WINGET_REPO:-microsoft/winget-cli}"   # release de onde sai o App Installer
 CHROME_URL="${CHROME_URL:-https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi}"
+# virtio-win (drivers assinados WHQL p/ QEMU/KVM). O MSI instala viostor (boot-start), netkvm, vioscsi,
+# balloon etc. Validado 17/12/2026 num Win11 26100: apos instalar, o disco passa a bootar em virtio-blk.
+VIRTIO="${VIRTIO:-1}"
+VIRTIO_URL="${VIRTIO_URL:-https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-gt-x64.msi}"
 # Canal: oficial (Retail, estável) | RC (Release Preview) | DEV (Insider Dev, mesma base
 # do RC) | CANARY (Experimental/vNext, rs_prerelease — build mais alto de todos).
 # NOTA CANARY (2026-09, build 29648): sem correção, a ISO gerada pelo convert.sh (Linux)
@@ -670,6 +676,13 @@ if exist "%SRC%\chrome.msi" (
   msiexec /i "%SRC%\chrome.msi" /qn /norestart>>"%LOG%" 2>&1
 )
 
+rem ---- virtio-win (viostor/netkvm/...): permite bootar em virtio-blk no QEMU ----
+if exist "%SRC%\virtio-win-gt-x64.msi" (
+  echo [buildiso] Instalando virtio-win drivers...>>"%LOG%"
+  msiexec /i "%SRC%\virtio-win-gt-x64.msi" /qn /norestart>>"%LOG%" 2>&1
+  sc qc viostor>>"%LOG%" 2>&1
+)
+
 rem ---- winget / App Installer ----
 rem  O SetupComplete roda DEPOIS do OOBE, quando o 1o usuario JA existe. Provisionar
 rem  (DISM) so registra p/ usuarios criados DEPOIS disso -> nao pega o 1o usuario.
@@ -793,7 +806,7 @@ NOPF_EOF
 # UI.Xaml / WindowsAppRuntime) extraídas do DesktopAppInstaller_Dependencies.zip da
 # release oficial. Falhas são NÃO-fatais: apenas pula o app que não baixou.
 fetch_payloads() {
-  [ "$CHROME" = "1" ] || [ "$WINGET" = "1" ] || { echo ">> Chrome e winget desativados; sem payloads."; return 0; }
+  [ "$CHROME" = "1" ] || [ "$WINGET" = "1" ] || [ "$VIRTIO" = "1" ] || { echo ">> Chrome, winget e virtio desativados; sem payloads."; return 0; }
   mkdir -p "$PAYLOAD_DIR"
   mkdir -p "$PAYLOAD_CACHE" 2>/dev/null || true   # cache é best-effort (pode ser read-only)
   # baixa url -> cache/<nome> (se faltar) e copia p/ destino. Sem cache, baixa direto.
@@ -814,6 +827,11 @@ fetch_payloads() {
   if [ "$CHROME" = "1" ]; then
     _dl_cached "$CHROME_URL" "chrome.msi" "$PAYLOAD_DIR/chrome.msi" \
       || { echo ">> AVISO: falha ao baixar o Chrome; seguindo SEM ele."; rm -f "$PAYLOAD_DIR/chrome.msi"; }
+  fi
+
+  if [ "$VIRTIO" = "1" ]; then
+    _dl_cached "$VIRTIO_URL" "virtio-win-gt-x64.msi" "$PAYLOAD_DIR/virtio-win-gt-x64.msi" \
+      || { echo ">> AVISO: falha ao baixar o virtio-win; seguindo SEM ele."; rm -f "$PAYLOAD_DIR/virtio-win-gt-x64.msi"; }
   fi
 
   if [ "$WINGET" = "1" ]; then
@@ -967,6 +985,7 @@ if [ -f "$__wim" ] && [ -f "$__EX/SetupComplete.cmd" ]; then
     echo "add \"$__EX/tira_sid.bat\"         /Windows/tira_sid.bat"
     echo "add \"$__EX/olha_sid.bat\"          /Windows/olha_sid.bat"
     [ -f "$__PL/chrome.msi" ] && echo "add \"$__PL/chrome.msi\" /Windows/Setup/Files/chrome.msi"
+    [ -f "$__PL/virtio-win-gt-x64.msi" ] && echo "add \"$__PL/virtio-win-gt-x64.msi\" /Windows/Setup/Files/virtio-win-gt-x64.msi"
     if [ -f "$__PL/winget/AppInstaller.msixbundle" ]; then
       echo "add \"$__PL/winget/AppInstaller.msixbundle\" /Windows/Setup/Files/winget/AppInstaller.msixbundle"
       [ -f "$__PL/winget/License.xml" ] && echo "add \"$__PL/winget/License.xml\" /Windows/Setup/Files/winget/License.xml"
@@ -978,7 +997,7 @@ if [ -f "$__wim" ] && [ -f "$__EX/SetupComplete.cmd" ]; then
   __i=1
   while [ "$__i" -le "${indexesExported:-1}" ]; do
     if wimlib-imagex update "$__wim" "$__i" < "$__u" >/dev/null 2>&1; then
-      echo "  [extra] SetupComplete.cmd (WinRE) + Chrome/winget -> install.$type (índice $__i)"
+      echo "  [extra] SetupComplete.cmd (WinRE) + Chrome/winget/virtio -> install.$type (índice $__i)"
     else
       echo "  [extra] AVISO: falhou enxertar SetupComplete/payloads no índice $__i de install.$type"
     fi
