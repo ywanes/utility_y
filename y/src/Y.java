@@ -60444,260 +60444,400 @@ FLAGS  (todas opcionais; default entre colchetes)
 }
 //</editor-fold>
 
-class Delta{
-    final long P = 0x100000001B3L;
-    final int MAGIC = 0x4A444C54;
-    final int CAP_MIN = 16 << 20;
-    final int MAX_LIT = 4 << 20;
-    int B;
-    long POW;
-    int bits;
-    long[] keys;
-    int[] vals;
-    java.io.RandomAccessFile oldRaf;
-    byte[] oldBlk;
-    java.io.InputStream nin;
-    byte[] buf;
-    long bufStart;
-    int bufLen;
-    boolean eof;
-    long pos, litStart;
-    long copyOff = -1, copyLen;
-    java.io.DataOutputStream out;
-    java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-    long statCopy, statLit;
-
+//<editor-fold desc="Delta">
+class Delta {
     public static void main(String[] a) throws Exception {
-        new Delta().run(a);
-    }
-
-    void run(String[] a) throws Exception {
-        if (a.length >= 4 && a[0].equals("encode")) {
-            int kb = a.length >= 5 ? Integer.parseInt(a[4]) : 16;
-            encode(a[1], a[2], a[3], kb * 1024);
-        } else if (a.length == 4 && a[0].equals("decode")) {
-            decode(a[1], a[2], a[3]);
-        } else {
-            System.out.println("""
+        final java.nio.charset.Charset L1 = java.nio.charset.StandardCharsets.ISO_8859_1, U8 = java.nio.charset.StandardCharsets.UTF_8;
+        final String Z40 = "0000000000000000000000000000000000000000";
+        final String B85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+        final String uso = """
 uso:
     y delta encode fileA.txt fileB.txt fileA.path
-    y delta encode fileA.txt fileB.txt fileA.path 16
-    y delta decode filaA.txt fileA.path novo_fileB.txt
-    obs: blocos internos 16kb(somente 1 arquivos de saida
-            """);
-            System.exit(0);
-        }
-    }
-
-    void encode(String oldPath, String newPath, String patchPath, int blockSize) throws Exception {
-        long t0 = System.currentTimeMillis();
-        B = blockSize;
-        POW = 1;
-        for (int i = 0; i < B - 1; i++) POW *= P;
-        oldRaf = new java.io.RandomAccessFile(oldPath, "r");
-        long oldSize = oldRaf.length();
-        long nb = oldSize / B;
-        if (nb > (1L << 29)) throw new RuntimeException("bloco pequeno demais para esse arquivo, aumente blocoKB");
-        bits = 4;
-        while ((1L << bits) < nb * 2) bits++;
-        keys = new long[1 << bits];
-        vals = new int[1 << bits];
-        java.io.InputStream oin = new java.io.BufferedInputStream(new java.io.FileInputStream(oldPath), 8 << 20);
-        byte[] blk = new byte[B];
-        for (long i = 0; i < nb; i++) {
-            int got = 0;
-            while (got < B) {
-                int r = oin.read(blk, got, B - got);
-                if (r < 0) throw new java.io.EOFException();
-                got += r;
-            }
-            long h = 0;
-            for (int j = 0; j < B; j++) h = h * P + (blk[j] & 0xff) + 1;
-            insert(h, (int) i + 1);
-        }
-        oin.close();
-
-        java.util.zip.Deflater def = new java.util.zip.Deflater(1);
-        out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
-                new java.util.zip.DeflaterOutputStream(new java.io.FileOutputStream(patchPath), def, 1 << 16), 1 << 20));
-        out.writeInt(MAGIC);
-        out.writeLong(oldSize);
-        out.writeLong(new java.io.File(newPath).length());
-        out.writeInt(B);
-        //System.out.println("comparando novo...");
-        nin = new java.io.FileInputStream(newPath);
-        buf = new byte[Math.max(CAP_MIN, B * 4)];
-        oldBlk = new byte[B];
-        long h = 0;
-        boolean hv = false;
-        while (true) {
-            if (!ensure(pos + B)) break;
-            int o = (int) (pos - bufStart);
-            if (!hv) {
-                h = 0;
-                for (int j = 0; j < B; j++) h = h * P + (buf[o + j] & 0xff) + 1;
-                hv = true;
-            }
-            long ob = find(h);
-            if (ob >= 0 && same(ob, o)) {
-                flushLit();
-                crc.update(buf, o, B);
-                copy(ob * B, B);
-                pos += B;
-                litStart = pos;
-                hv = false;
-                continue;
-            }
-            if (pos - litStart >= MAX_LIT) flushLit();
-            if (!ensure(pos + B + 1)) break;
-            o = (int) (pos - bufStart);
-            h = (h - ((buf[o] & 0xff) + 1) * POW) * P + (buf[o + B] & 0xff) + 1;
-            pos++;
-        }
-        pos = bufStart + bufLen;
-        flushLit();
-        flushCopy();
-        out.writeByte(0);
-        out.writeLong(crc.getValue());
-        out.close();
-        def.end();
-        nin.close();
-        oldRaf.close();
-    }
-
-    boolean ensure(long need) throws Exception {
-        if (need <= bufStart + bufLen) return true;
-        if (eof) return false;
-        flushLit();
-        int keep = (int) (bufStart + bufLen - pos);
-        System.arraycopy(buf, (int) (pos - bufStart), buf, 0, keep);
-        bufStart = pos;
-        bufLen = keep;
-        while (bufLen < buf.length) {
-            int r = nin.read(buf, bufLen, buf.length - bufLen);
-            if (r < 0) { eof = true; break; }
-            bufLen += r;
-        }
-        return need <= bufStart + bufLen;
-    }
-
-    void insert(long h, int v) {
-        int m = (1 << bits) - 1;
-        int s = slot(h);
-        while (vals[s] != 0) {
-            if (keys[s] == h) return;
-            s = (s + 1) & m;
-        }
-        keys[s] = h;
-        vals[s] = v;
-    }
-
-    long find(long h) {
-        int m = (1 << bits) - 1;
-        int s = slot(h);
-        while (vals[s] != 0) {
-            if (keys[s] == h) return vals[s] - 1;
-            s = (s + 1) & m;
-        }
-        return -1;
-    }
-
-    int slot(long h) {
-        return (int) ((h * 0x9E3779B97F4A7C15L) >>> (64 - bits));
-    }
-
-    boolean same(long ob, int o) throws Exception {
-        oldRaf.seek(ob * B);
-        oldRaf.readFully(oldBlk);
-        return java.util.Arrays.equals(oldBlk, 0, B, buf, o, o + B);
-    }
-
-    void copy(long off, long len) throws Exception {
-        if (copyOff >= 0 && copyOff + copyLen == off) {
-            copyLen += len;
-        } else {
-            flushCopy();
-            copyOff = off;
-            copyLen = len;
-        }
-        statCopy += len;
-    }
-
-    void flushCopy() throws Exception {
-        if (copyOff < 0) return;
-        out.writeByte(1);
-        out.writeLong(copyOff);
-        out.writeLong(copyLen);
-        copyOff = -1;
-    }
-
-    void flushLit() throws Exception {
-        int len = (int) (pos - litStart);
-        if (len <= 0) return;
-        flushCopy();
-        int o = (int) (litStart - bufStart);
-        out.writeByte(2);
-        out.writeInt(len);
-        out.write(buf, o, len);
-        crc.update(buf, o, len);
-        statLit += len;
-        litStart = pos;
-    }
-    void decode(String oldPath, String patchPath, String outPath) throws Exception {
-        long t0 = System.currentTimeMillis();
-        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(oldPath, "r");
-        java.util.zip.Inflater inf = new java.util.zip.Inflater();
-        java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(
-                new java.util.zip.InflaterInputStream(new java.io.FileInputStream(patchPath), inf, 1 << 16), 1 << 20));
-        if (in.readInt() != MAGIC) throw new RuntimeException("patch invalido");
-        long oldSize = in.readLong();
-        long newSize = in.readLong();
-        in.readInt();
-        if (raf.length() != oldSize) throw new RuntimeException("arquivo antigo nao e o mesmo usado no patch");
-        java.io.OutputStream o = new java.io.BufferedOutputStream(new java.io.FileOutputStream(outPath), 8 << 20);
-        java.util.zip.CRC32 c = new java.util.zip.CRC32();
-        byte[] b = new byte[8 << 20];
-        long written = 0;
-        while (true) {
-            int op = in.readByte();
-            if (op == 0) break;
-            if (op == 1) {
-                long off = in.readLong();
-                long len = in.readLong();
-                raf.seek(off);
-                while (len > 0) {
-                    int n = (int) Math.min(len, b.length);
-                    raf.readFully(b, 0, n);
-                    o.write(b, 0, n);
-                    c.update(b, 0, n);
-                    len -= n;
-                    written += n;
+    y delta decode fileA.txt fileA.path novo_fileB.txt
+    y delta encode pasta1 pasta2 pasta1.path
+    y delta decode pasta1 pasta1.path pasta2_nova
+    obs: decode nao altera a origem; a saida nao pode existir no decode de pasta (no de arquivo e sobrescrita)
+    # extras (pasta alterada no lugar):
+    y delta gerar c:\\tmp pasta1 pasta2 c:\\tmp\\pasta1.path
+    y delta checar c:\\tmp\\pasta1 c:\\tmp\\pasta1.path
+    y delta aplicarNaPropriaPasta c:\\tmp\\pasta1 c:\\tmp\\pasta1.path
+    # equivalente git do encode/decode de pasta (rodar na pasta que contem pasta1 e pasta2, fora de repositorio git):
+    git diff --no-index --binary --no-renames --output=pasta1.path pasta1 pasta2
+    xcopy /e /i /h pasta1 pasta2_nova
+    cd pasta2_nova
+    git apply -p2 ..\\pasta1.path
+    obs: o git diff retorna codigo 1 quando ha diferencas (nao e erro); patch do Delta tambem aplica com git apply -p2
+    obs2: para uma diferença simples com texto simplies, procure y help sdiff
+            """;
+        java.util.function.Function<byte[], String> sha = b -> {
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+                md.update(("blob " + b.length + "\0").getBytes(L1));
+                StringBuilder sb = new StringBuilder();
+                for (byte x : md.digest(b)) sb.append(String.format("%02x", x & 255));
+                return sb.toString();
+            } catch (Exception e) { throw new RuntimeException(e); }
+        };
+        java.util.function.Function<byte[], String[]> lines = b -> {
+            String s = new String(b, L1);
+            java.util.ArrayList<String> r = new java.util.ArrayList<String>();
+            int i = 0;
+            while (i < s.length()) { int j = s.indexOf('\n', i); if (j < 0) j = s.length() - 1; r.add(s.substring(i, j + 1)); i = j + 1; }
+            return r.toArray(new String[0]);
+        };
+        java.util.function.Function<String, String> chomp = s -> s.endsWith("\n") ? s.substring(0, s.length() - 1) : s;
+        java.util.function.BiFunction<String, Integer, String> strip = (s, p) -> {
+            for (int k = 0; k < p; k++) { int x = s.indexOf('/'); if (x < 0) return null; s = s.substring(x + 1); }
+            return s;
+        };
+        java.util.function.Function<byte[], String> enc = b -> {
+            java.util.zip.Deflater d = new java.util.zip.Deflater();
+            d.setInput(b);
+            d.finish();
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            while (!d.finished()) { int n = d.deflate(buf); o.write(buf, 0, n); }
+            d.end();
+            byte[] z = o.toByteArray();
+            StringBuilder sb = new StringBuilder();
+            for (int p = 0; p < z.length; p += 52) {
+                int n = Math.min(52, z.length - p);
+                sb.append(n <= 26 ? (char) ('A' + n - 1) : (char) ('a' + n - 27));
+                for (int q = 0; q < n; q += 4) {
+                    long v = 0;
+                    for (int k = 0; k < 4; k++) v = (v << 8) | (q + k < n ? z[p + q + k] & 255 : 0);
+                    char[] c = new char[5];
+                    for (int k = 4; k >= 0; k--) { c[k] = B85.charAt((int) (v % 85)); v /= 85; }
+                    sb.append(c);
                 }
-            } else if (op == 2) {
-                int len = in.readInt();
-                while (len > 0) {
-                    int n = Math.min(len, b.length);
-                    in.readFully(b, 0, n);
-                    o.write(b, 0, n);
-                    c.update(b, 0, n);
-                    len -= n;
-                    written += n;
+                sb.append('\n');
+            }
+            return sb.toString();
+        };
+        java.util.function.BiFunction<java.util.List<String>, Integer, byte[]> dec = (ls, size) -> {
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+            for (String l : ls) {
+                char c0 = l.charAt(0);
+                int n = c0 >= 'A' && c0 <= 'Z' ? c0 - 'A' + 1 : c0 >= 'a' && c0 <= 'z' ? c0 - 'a' + 27 : -1;
+                if (n < 1 || l.length() != 1 + (n + 3) / 4 * 5) throw new RuntimeException("linha base85 invalida");
+                for (int q = 0, w = 0; w < n; q += 5, w += 4) {
+                    long v = 0;
+                    for (int k = 0; k < 5; k++) { int x = B85.indexOf(l.charAt(1 + q + k)); if (x < 0) throw new RuntimeException("caractere base85 invalido"); v = v * 85 + x; }
+                    for (int k = 0; k < 4 && w + k < n; k++) o.write((int) (v >>> (24 - 8 * k)) & 255);
                 }
+            }
+            java.util.zip.Inflater f = new java.util.zip.Inflater();
+            f.setInput(o.toByteArray());
+            java.io.ByteArrayOutputStream r = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            try {
+                while (!f.finished()) { int n = f.inflate(buf); if (n == 0 && !f.finished() && (f.needsInput() || f.needsDictionary())) throw new RuntimeException("dados binarios truncados"); r.write(buf, 0, n); }
+            } catch (java.util.zip.DataFormatException e) { throw new RuntimeException("dados binarios corrompidos"); }
+            f.end();
+            if (r.size() != size) throw new RuntimeException("tamanho binario nao confere");
+            return r.toByteArray();
+        };
+        boolean gravando = false;
+        try {
+            boolean enc1 = (a.length == 4 || a.length == 5) && a[0].equals("encode");
+            if ((a.length >= 5 && a[0].equals("gerar")) || enc1) {
+                java.util.ArrayList<String> rels = new java.util.ArrayList<String>();
+                java.util.ArrayList<java.nio.file.Path[]> pares = new java.util.ArrayList<java.nio.file.Path[]>();
+                String na, nb, patchArq;
+                java.nio.file.Path pa, pb;
+                if (enc1 && java.nio.file.Files.isRegularFile(java.nio.file.Paths.get(a[1])) && java.nio.file.Files.isRegularFile(java.nio.file.Paths.get(a[2]))) {
+                    if (a.length == 5) Integer.parseInt(a[4]);
+                    java.nio.file.Path fa0 = java.nio.file.Paths.get(a[1]), fb0 = java.nio.file.Paths.get(a[2]);
+                    na = "a";
+                    nb = "b";
+                    patchArq = a[3];
+                    rels.add(fa0.getFileName().toString());
+                    pares.add(new java.nio.file.Path[] { fa0, fb0 });
+                } else {
+                    if (enc1) {
+                        if (a.length == 5) Integer.parseInt(a[4]);
+                        pa = java.nio.file.Paths.get(a[1]);
+                        pb = java.nio.file.Paths.get(a[2]);
+                        if (!java.nio.file.Files.isDirectory(pa) || !java.nio.file.Files.isDirectory(pb)) throw new RuntimeException("encode precisa de dois arquivos ou duas pastas existentes");
+                        na = "a";
+                        nb = "b";
+                        patchArq = a[3];
+                    } else {
+                        java.nio.file.Path base = java.nio.file.Paths.get(a[1]);
+                        pa = base.resolve(a[2]);
+                        pb = base.resolve(a[3]);
+                        if (!java.nio.file.Files.isDirectory(pa) || !java.nio.file.Files.isDirectory(pb)) throw new RuntimeException("pasta nao existe: " + (java.nio.file.Files.isDirectory(pa) ? pb : pa));
+                        na = new String(a[2].replace('\\', '/').getBytes(U8), L1);
+                        nb = new String(a[3].replace('\\', '/').getBytes(U8), L1);
+                        patchArq = a[4];
+                    }
+                    java.util.TreeSet<String> all = new java.util.TreeSet<String>();
+                    for (java.nio.file.Path root : new java.nio.file.Path[] { pa, pb }) {
+                        try (java.util.stream.Stream<java.nio.file.Path> st = java.nio.file.Files.walk(root)) {
+                            java.util.Iterator<java.nio.file.Path> it = st.iterator();
+                            while (it.hasNext()) { java.nio.file.Path f = it.next(); if (java.nio.file.Files.isRegularFile(f)) all.add(root.relativize(f).toString().replace('\\', '/')); }
+                        }
+                    }
+                    for (String rel : all) { rels.add(rel); pares.add(new java.nio.file.Path[] { pa.resolve(rel), pb.resolve(rel) }); }
+                }
+                StringBuilder out = new StringBuilder();
+                int cnt = 0;
+                for (int pi = 0; pi < rels.size(); pi++) {
+                    String rel = rels.get(pi);
+                    java.nio.file.Path fa = pares.get(pi)[0], fb = pares.get(pi)[1];
+                    boolean ea = java.nio.file.Files.isRegularFile(fa), eb = java.nio.file.Files.isRegularFile(fb);
+                    byte[] ba = ea ? java.nio.file.Files.readAllBytes(fa) : new byte[0], bb = eb ? java.nio.file.Files.readAllBytes(fb) : new byte[0];
+                    if (ea && eb && java.util.Arrays.equals(ba, bb)) continue;
+                    cnt++;
+                    System.out.println((!ea ? "A " : !eb ? "D " : "M ") + rel);
+                    String ha = ea ? sha.apply(ba) : Z40, hb = eb ? sha.apply(bb) : Z40;
+                    String r8 = new String(rel.getBytes(U8), L1);
+                    String A = "a/" + na + "/" + r8, B = "b/" + nb + "/" + r8;
+                    out.append("diff --git ").append(A).append(' ').append(B).append('\n');
+                    if (!ea) out.append("new file mode 100644\nindex ").append(ha).append("..").append(hb).append('\n');
+                    else if (!eb) out.append("deleted file mode 100644\nindex ").append(ha).append("..").append(hb).append('\n');
+                    else out.append("index ").append(ha).append("..").append(hb).append(" 100644\n");
+                    boolean bin = false;
+                    for (byte[] x : new byte[][] { ba, bb }) for (int i = 0; i < Math.min(8000, x.length) && !bin; i++) if (x[i] == 0) bin = true;
+                    if (bin) {
+                        out.append("GIT binary patch\nliteral ").append(bb.length).append('\n').append(enc.apply(bb)).append("\nliteral ").append(ba.length).append('\n').append(enc.apply(ba)).append('\n');
+                        continue;
+                    }
+                    String[] x = lines.apply(ba), y = lines.apply(bb);
+                    if (x.length == 0 && y.length == 0) continue;
+                    out.append(ea ? "--- " + A : "--- /dev/null").append('\n').append(eb ? "+++ " + B : "+++ /dev/null").append('\n');
+                    int pre = 0;
+                    while (pre < x.length && pre < y.length && x[pre].equals(y[pre])) pre++;
+                    int suf = 0;
+                    while (suf < x.length - pre && suf < y.length - pre && x[x.length - 1 - suf].equals(y[y.length - 1 - suf])) suf++;
+                    int n = x.length - pre - suf, m = y.length - pre - suf, max = n + m, off = max + 1, D = -1;
+                    int[] v = new int[2 * max + 3];
+                    java.util.ArrayList<int[]> tr = new java.util.ArrayList<int[]>();
+                    for (int d = 0; d <= max && d <= 3000 && D < 0; d++) {
+                        for (int k = -d; k <= d; k += 2) {
+                            int xx = (k == -d || (k != d && v[off + k - 1] < v[off + k + 1])) ? v[off + k + 1] : v[off + k - 1] + 1;
+                            int yy = xx - k;
+                            while (xx < n && yy < m && x[pre + xx].equals(y[pre + yy])) { xx++; yy++; }
+                            v[off + k] = xx;
+                            if (xx >= n && yy >= m) { D = d; break; }
+                        }
+                        if (D < 0) tr.add(java.util.Arrays.copyOfRange(v, off - d, off + d + 1));
+                    }
+                    java.util.ArrayList<Integer> ops = new java.util.ArrayList<Integer>();
+                    if (D < 0) {
+                        for (int i = 0; i < m; i++) ops.add(2);
+                        for (int i = 0; i < n; i++) ops.add(1);
+                    } else {
+                        int cx = n, cy = m;
+                        for (int d = D; d > 0; d--) {
+                            int[] vp = tr.get(d - 1);
+                            int k = cx - cy;
+                            int pk = (k == -d || (k != d && vp[k - 1 + d - 1] < vp[k + 1 + d - 1])) ? k + 1 : k - 1;
+                            int px = vp[pk + d - 1], py = px - pk;
+                            int sx = pk == k + 1 ? px : px + 1;
+                            while (cx > sx) { ops.add(0); cx--; cy--; }
+                            ops.add(pk == k + 1 ? 2 : 1);
+                            cx = px;
+                            cy = py;
+                        }
+                        while (cx > 0) { ops.add(0); cx--; cy--; }
+                    }
+                    java.util.Collections.reverse(ops);
+                    int L = pre + ops.size() + suf;
+                    int[] t = new int[L], oa = new int[L], ob = new int[L];
+                    for (int i = 0, ia = 0, ib = 0; i < L; i++) {
+                        t[i] = i < pre || i >= pre + ops.size() ? 0 : ops.get(i - pre);
+                        oa[i] = ia;
+                        ob[i] = ib;
+                        if (t[i] != 2) ia++;
+                        if (t[i] != 1) ib++;
+                    }
+                    for (int i = 0; i < L;) {
+                        if (t[i] == 0) { i++; continue; }
+                        int s = Math.max(0, i - 3), j = i, e;
+                        while (true) {
+                            while (j < L && t[j] != 0) j++;
+                            int k = j;
+                            while (k < L && t[k] == 0) k++;
+                            if (k < L && k - j <= 6) { j = k; continue; }
+                            e = Math.min(L, j + 3);
+                            break;
+                        }
+                        int ca = 0, cb = 0;
+                        for (int q = s; q < e; q++) { if (t[q] != 2) ca++; if (t[q] != 1) cb++; }
+                        out.append("@@ -").append(ca == 0 ? oa[s] : oa[s] + 1).append(',').append(ca).append(" +").append(cb == 0 ? ob[s] : ob[s] + 1).append(',').append(cb).append(" @@\n");
+                        for (int q = s; q < e; q++) {
+                            String ln = t[q] == 2 ? y[ob[q]] : x[oa[q]];
+                            out.append(t[q] == 0 ? ' ' : t[q] == 1 ? '-' : '+').append(ln);
+                            if (!ln.endsWith("\n")) out.append("\n\\ No newline at end of file\n");
+                        }
+                        i = e;
+                    }
+                }
+                java.nio.file.Files.write(java.nio.file.Paths.get(patchArq), out.toString().getBytes(L1));
+                System.out.println(cnt == 0 ? "sem diferencas (patch vazio)" : "patch gerado: " + java.nio.file.Paths.get(patchArq).toAbsolutePath() + " (" + cnt + " arquivos)");
+                System.exit(0);
+            } else if ((a.length == 3 && (a[0].equals("checar") || a[0].equals("aplicarNaPropriaPasta"))) || (a.length == 4 && a[0].equals("decode"))) {
+                boolean decDir = a[0].equals("decode") && java.nio.file.Files.isDirectory(java.nio.file.Paths.get(a[1])), dec1 = a[0].equals("decode") && !decDir;
+                java.nio.file.Path root = java.nio.file.Paths.get(a[1]).toAbsolutePath().normalize(), um = dec1 ? java.nio.file.Paths.get(a[1]) : null;
+                if (dec1 && !java.nio.file.Files.isRegularFile(um)) throw new RuntimeException("arquivo nao existe: " + um);
+                if (!dec1 && !java.nio.file.Files.isDirectory(root)) throw new RuntimeException("pasta nao existe: " + root);
+                int p = 2;
+                java.nio.file.Path alvo = decDir ? java.nio.file.Paths.get(a[3]).toAbsolutePath().normalize() : root;
+                if (decDir && java.nio.file.Files.exists(alvo)) throw new RuntimeException("saida ja existe: " + alvo);
+                if (decDir && alvo.startsWith(root)) throw new RuntimeException("saida nao pode ficar dentro da pasta de origem");
+                String[] P = lines.apply(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(a[2])));
+                java.util.regex.Pattern hp = java.util.regex.Pattern.compile("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@");
+                java.util.LinkedHashMap<String, byte[]> res = new java.util.LinkedHashMap<String, byte[]>();
+                int i = 0;
+                while (i < P.length) {
+                    if (!P[i].startsWith("diff --git ")) { i++; continue; }
+                    String h = chomp.apply(P[i]).substring(11), rel = null;
+                    if (h.indexOf('"') >= 0) {
+                        java.util.ArrayList<String> nm = new java.util.ArrayList<String>();
+                        int q = 0;
+                        while (q < h.length()) {
+                            if (h.charAt(q) == ' ') { q++; continue; }
+                            StringBuilder t = new StringBuilder();
+                            if (h.charAt(q) == '"') {
+                                q++;
+                                while (q < h.length() && h.charAt(q) != '"') {
+                                    char c = h.charAt(q++);
+                                    if (c != '\\') { t.append(c); continue; }
+                                    char e = h.charAt(q++);
+                                    if (e >= '0' && e <= '7') { int v = e - '0'; for (int z = 0; z < 2; z++) v = v * 8 + (h.charAt(q++) - '0'); t.append((char) v); }
+                                    else t.append(e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'a' ? (char) 7 : e == 'b' ? '\b' : e == 'f' ? '\f' : e == 'v' ? (char) 11 : e);
+                                }
+                                q++;
+                            } else { int z = h.indexOf(' ', q); if (z < 0) z = h.length(); t.append(h, q, z); q = z; }
+                            nm.add(t.toString());
+                        }
+                        if (nm.size() == 2) { String r1 = strip.apply(nm.get(0), p), r2 = strip.apply(nm.get(1), p); if (r1 != null && r1.length() > 0 && r1.equals(r2)) rel = r1; }
+                    }
+                    for (int s = h.indexOf(" b/"); s >= 0 && rel == null; s = h.indexOf(" b/", s + 1)) {
+                        String r1 = strip.apply(h.substring(0, s), p), r2 = strip.apply(h.substring(s + 1), p);
+                        if (r1 != null && r1.length() > 0 && r1.equals(r2)) rel = r1;
+                    }
+                    if (rel == null) throw new RuntimeException("cabecalho nao entendido (renomeacao nao suportada): " + h);
+                    rel = new String(rel.getBytes(L1), U8);
+                    if (rel.startsWith("/") || ("/" + rel + "/").contains("/../") || rel.contains(":")) throw new RuntimeException("caminho inseguro: " + rel);
+                    if (res.containsKey(rel)) throw new RuntimeException("arquivo repetido no patch: " + rel);
+                    boolean nw = false, del = false;
+                    String ho = null, hn = null;
+                    i++;
+                    while (i < P.length && !P[i].startsWith("diff --git ") && !P[i].startsWith("@@ ") && !P[i].startsWith("GIT binary patch")) {
+                        String m = chomp.apply(P[i]);
+                        if (m.startsWith("new file mode")) nw = true;
+                        else if (m.startsWith("deleted file mode")) del = true;
+                        else if (m.startsWith("index ")) { String[] hs = m.substring(6).split(" ")[0].split("\\.\\."); ho = hs[0]; hn = hs.length > 1 ? hs[1] : null; }
+                        else if (m.startsWith("rename ") || m.startsWith("copy ")) throw new RuntimeException("renomeacao/copia nao suportada: " + rel);
+                        i++;
+                    }
+                    if (dec1 && (nw || del || !res.isEmpty())) throw new RuntimeException("patch nao e de arquivo unico (use decode com pasta)");
+                    java.nio.file.Path f = dec1 ? um : root.resolve(rel).normalize();
+                    if (!dec1 && !f.startsWith(root)) throw new RuntimeException("caminho inseguro: " + rel);
+                    if (nw && java.nio.file.Files.exists(f)) throw new RuntimeException("arquivo novo ja existe: " + rel);
+                    if (!nw && !java.nio.file.Files.isRegularFile(f)) throw new RuntimeException("arquivo nao existe: " + rel);
+                    byte[] cur = nw ? new byte[0] : java.nio.file.Files.readAllBytes(f), nwb;
+                    if (!nw && ho != null && ho.length() == 40 && !ho.equals(sha.apply(cur))) throw new RuntimeException("conteudo atual diferente do esperado: " + rel);
+                    if (i < P.length && P[i].startsWith("GIT binary patch")) {
+                        i++;
+                        String lit = i < P.length ? chomp.apply(P[i]) : "";
+                        if (!lit.startsWith("literal ")) throw new RuntimeException("binario em formato delta nao suportado: " + rel);
+                        int size = Integer.parseInt(lit.substring(8).trim());
+                        i++;
+                        java.util.ArrayList<String> dl = new java.util.ArrayList<String>();
+                        while (i < P.length && chomp.apply(P[i]).length() > 0) { dl.add(chomp.apply(P[i])); i++; }
+                        nwb = dec.apply(dl, size);
+                        while (i < P.length && !P[i].startsWith("diff --git ")) i++;
+                    } else {
+                        String[] cl = lines.apply(cur);
+                        StringBuilder sb = new StringBuilder();
+                        int pos = 0;
+                        while (i < P.length && P[i].startsWith("@@ ")) {
+                            java.util.regex.Matcher mt = hp.matcher(chomp.apply(P[i]));
+                            if (!mt.find()) throw new RuntimeException("cabecalho de hunk invalido em " + rel);
+                            int os = Integer.parseInt(mt.group(1)), oc = mt.group(2) == null ? 1 : Integer.parseInt(mt.group(2)), nc = mt.group(4) == null ? 1 : Integer.parseInt(mt.group(4));
+                            int start = oc == 0 ? os : os - 1;
+                            if (start < pos || start > cl.length) throw new RuntimeException("hunk fora de posicao em " + rel);
+                            while (pos < start) sb.append(cl[pos++]);
+                            i++;
+                            int ro = 0, rn = 0;
+                            while (ro < oc || rn < nc) {
+                                if (i >= P.length) throw new RuntimeException("patch truncado em " + rel);
+                                String c = P[i].equals("\n") ? " \n" : P[i];
+                                char k = c.charAt(0);
+                                boolean nonl = i + 1 < P.length && P[i + 1].startsWith("\\");
+                                String body = nonl ? chomp.apply(c.substring(1)) : c.substring(1);
+                                if (k == ' ' || k == '-') {
+                                    if (pos >= cl.length || !cl[pos].equals(body)) throw new RuntimeException("conteudo nao confere em " + rel + " linha " + (pos + 1));
+                                    pos++;
+                                    ro++;
+                                    if (k == ' ') { sb.append(body); rn++; }
+                                } else if (k == '+') { sb.append(body); rn++; }
+                                else throw new RuntimeException("linha invalida no hunk de " + rel);
+                                if (ro > oc || rn > nc) throw new RuntimeException("contagem de hunk errada em " + rel);
+                                i += nonl ? 2 : 1;
+                            }
+                        }
+                        while (pos < cl.length) sb.append(cl[pos++]);
+                        nwb = sb.toString().getBytes(L1);
+                    }
+                    if (del && nwb.length != 0) throw new RuntimeException("arquivo apagado nao ficou vazio: " + rel);
+                    if (!del && hn != null && hn.length() == 40 && !hn.equals(sha.apply(nwb))) throw new RuntimeException("resultado nao confere com o esperado: " + rel);
+                    res.put(rel, del ? null : nwb);
+                    System.out.println((nw ? "A " : del ? "D " : "M ") + rel);
+                }
+                if (dec1) {
+                    java.nio.file.Path saida = java.nio.file.Paths.get(a[3]);
+                    byte[] r = res.isEmpty() ? java.nio.file.Files.readAllBytes(um) : res.values().iterator().next();
+                    gravando = true;
+                    java.nio.file.Files.write(saida, r);
+                    System.out.println((res.isEmpty() ? "patch vazio, arquivos eram iguais. " : "") + "decode: ok, gerado " + saida.toAbsolutePath());
+                    System.exit(0);
+                }
+                if (decDir) {
+                    gravando = true;
+                    try (java.util.stream.Stream<java.nio.file.Path> st = java.nio.file.Files.walk(root)) {
+                        java.util.Iterator<java.nio.file.Path> it = st.iterator();
+                        while (it.hasNext()) {
+                            java.nio.file.Path f = it.next(), d = alvo.resolve(root.relativize(f).toString());
+                            if (java.nio.file.Files.isDirectory(f)) java.nio.file.Files.createDirectories(d);
+                            else java.nio.file.Files.copy(f, d);
+                        }
+                    }
+                }
+                if (res.isEmpty()) { System.out.println("patch vazio, nada a fazer" + (decDir ? " (pasta copiada sem alteracoes)" : "")); System.exit(0); }
+                if (a[0].equals("aplicarNaPropriaPasta") || decDir) {
+                    gravando = true;
+                    for (java.util.Map.Entry<String, byte[]> e : res.entrySet()) {
+                        java.nio.file.Path f = alvo.resolve(e.getKey()).normalize();
+                        if (e.getValue() == null) {
+                            java.nio.file.Files.delete(f);
+                            for (java.nio.file.Path d = f.getParent(); d != null && !d.equals(alvo) && d.startsWith(alvo); d = d.getParent()) {
+                                try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(d)) { if (s.findAny().isPresent()) break; }
+                                java.nio.file.Files.delete(d);
+                            }
+                        } else {
+                            java.nio.file.Files.createDirectories(f.getParent());
+                            java.nio.file.Files.write(f, e.getValue());
+                        }
+                    }
+                }
+                System.out.println(a[0] + ": ok (" + res.size() + " arquivos)" + (decDir ? ", gerado " + alvo : ""));
+                System.exit(0);
             } else {
-                throw new RuntimeException("patch corrompido");
+                System.out.println(uso);
+                System.exit(2);
             }
+        } catch (Exception e) {
+            System.out.println("erro: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+            System.out.println(gravando ? "ATENCAO: falha durante a gravacao, o destino pode ter ficado parcialmente alterado" : "nada foi alterado");
+            System.exit(1);
         }
-        long crcPatch = in.readLong();
-        o.close();
-        in.close();
-        inf.end();
-        raf.close();
-        if (written != newSize || c.getValue() != crcPatch)
-            throw new RuntimeException("CRC ou tamanho nao confere, saida corrompida");
-        long s = (System.currentTimeMillis() - t0) / 1000;
-        System.out.println("ok. " + written + " bytes restaurados, CRC confere, " + s + "s");
     }
 }
+//</editor-fold>
 
 /* class BannerFiglet */ class BannerFiglet { private static final int WIDTH = 80; private static final char HB = '$'; private static final int H = 6; private static final int RULES = 15; private static final String[][] FONT = { { " ", " $", " $", " $", " $", " $", " $" }, { "!", "  _ ", " | |", " | |", " |_|", " (_)", "    " }, { "\"", "  _ _ ", " ( | )", "  V V ", "   $  ", "   $  ", "      " }, { "#", "    _  _   ", "  _| || |_ ", " |_  ..  _|", " |_      _|", "   |_||_|  ", "           " }, { "$", "   _  ", "  | | ", " / __)", " \\__ \\", " (   /", "  |_| " }, { "%", "  _  __", " (_)/ /", "   / / ", "  / /_ ", " /_/(_)", "       " }, { "&", "   ___   ", "  ( _ )  ", "  / _ \\/\\", " | (_>  <", "  \\___/\\/", "         " }, { "'", "  _ ", " ( )", " |/ ", "  $ ", "  $ ", "    " }, { "(", "   __", "  / /", " | | ", " | | ", " | | ", "  \\_\\" }, { ")", " __  ", " \\ \\ ", "  | |", "  | |", "  | |", " /_/ " }, { "*", "       ", " __/\\__", " \\    /", " /_  _\\", "   \\/  ", "       " }, { "+", "        ", "    _   ", "  _| |_ ", " |_   _|", "   |_|  ", "        " }, { ",", "    ", "    ", "    ", "  _ ", " ( )", " |/ " }, { "-", "        ", "        ", "  _____ ", " |_____|", "    $   ", "        " }, { ".", "    ", "    ", "    ", "  _ ", " (_)", "    " }, { "/", "     __", "    / /", "   / / ", "  / /  ", " /_/   ", "       " }, { "0", "   ___  ", "  / _ \\ ", " | | | |", " | |_| |", "  \\___/ ", "        " }, { "1", "  _ ", " / |", " | |", " | |", " |_|", "    " }, { "2", "  ____  ", " |___ \\ ", "   __) |", "  / __/ ", " |_____|", "        " }, { "3", "  _____ ", " |___ / ", "   |_ \\ ", "  ___) |", " |____/ ", "        " }, { "4", "  _  _   ", " | || |  ", " | || |_ ", " |__   _|", "    |_|  ", "         " }, { "5", "  ____  ", " | ___| ", " |___ \\ ", "  ___) |", " |____/ ", "        " }, { "6", "   __   ", "  / /_  ", " | '_ \\ ", " | (_) |", "  \\___/ ", "        " }, { "7", "  _____ ", " |___  |", "    / / ", "   / /  ", "  /_/   ", "        " }, { "8", "   ___  ", "  ( _ ) ", "  / _ \\ ", " | (_) |", "  \\___/ ", "        " }, { "9", "   ___  ", "  / _ \\ ", " | (_) |", "  \\__, |", "    /_/ ", "        " }, { ":", "    ", "  _ ", " (_)", "  _ ", " (_)", "    " }, { ";", "    ", "  _ ", " (_)", "  _ ", " ( )", " |/ " }, { "<", "   __", "  / /", " / / ", " \\ \\ ", "  \\_\\", "     " }, { "=", "        ", "  _____ ", " |_____|", " |_____|", "    $   ", "        " }, { ">", " __  ", " \\ \\ ", "  \\ \\", "  / /", " /_/ ", "     " }, { "?", "  ___ ", " |__ \\", "   / /", "  |_| ", "  (_) ", "      " }, { "@", "    ____  ", "   / __ \\ ", "  / / _` |", " | | (_| |", "  \\ \\__,_|", "   \\____/ " }, { "A", "     _    ", "    / \\   ", "   / _ \\  ", "  / ___ \\ ", " /_/   \\_\\", "          " }, { "B", "  ____  ", " | __ ) ", " |  _ \\ ", " | |_) |", " |____/ ", "        " }, { "C", "   ____ ", "  / ___|", " | |    ", " | |___ ", "  \\____|", "        " }, { "D", "  ____  ", " |  _ \\ ", " | | | |", " | |_| |", " |____/ ", "        " }, { "E", "  _____ ", " | ____|", " |  _|  ", " | |___ ", " |_____|", "        " }, { "F", "  _____ ", " |  ___|", " | |_   ", " |  _|  ", " |_|    ", "        " }, { "G", "   ____ ", "  / ___|", " | |  _ ", " | |_| |", "  \\____|", "        " }, { "H", "  _   _ ", " | | | |", " | |_| |", " |  _  |", " |_| |_|", "        " }, { "I", "  ___ ", " |_ _|", "  | | ", "  | | ", " |___|", "      " }, { "J", "      _ ", "     | |", "  _  | |", " | |_| |", "  \\___/ ", "        " }, { "K", "  _  __", " | |/ /", " | ' / ", " | . \\ ", " |_|\\_\\", "       " }, { "L", "  _     ", " | |    ", " | |    ", " | |___ ", " |_____|", "        " }, { "M", "  __  __ ", " |  \\/  |", " | |\\/| |", " | |  | |", " |_|  |_|", "         " }, { "N", "  _   _ ", " | \\ | |", " |  \\| |", " | |\\  |",
 /* class BannerFiglet */ " |_| \\_|", "        " }, { "O", "   ___  ", "  / _ \\ ", " | | | |", " | |_| |", "  \\___/ ", "        " }, { "P", "  ____  ", " |  _ \\ ", " | |_) |", " |  __/ ", " |_|    ", "        " }, { "Q", "   ___  ", "  / _ \\ ", " | | | |", " | |_| |", "  \\__\\_\\", "        " }, { "R", "  ____  ", " |  _ \\ ", " | |_) |", " |  _ < ", " |_| \\_\\", "        " }, { "S", "  ____  ", " / ___| ", " \\___ \\ ", "  ___) |", " |____/ ", "        " }, { "T", "  _____ ", " |_   _|", "   | |  ", "   | |  ", "   |_|  ", "        " }, { "U", "  _   _ ", " | | | |", " | | | |", " | |_| |", "  \\___/ ", "        " }, { "V", " __     __", " \\ \\   / /", "  \\ \\ / / ", "   \\ V /  ", "    \\_/   ", "          " }, { "W", " __        __", " \\ \\      / /", "  \\ \\ /\\ / / ", "   \\ V  V /  ", "    \\_/\\_/   ", "             " }, { "X", " __  __", " \\ \\/ /", "  \\  / ", "  /  \\ ", " /_/\\_\\", "       " }, { "Y", " __   __", " \\ \\ / /", "  \\ V / ", "   | |  ", "   |_|  ", "        " }, { "Z", "  _____", " |__  /", "   / / ", "  / /_ ", " /____|", "       " }, { "[", "  __ ", " | _|", " | | ", " | | ", " | | ", " |__|" }, { "\\", " __    ", " \\ \\   ", "  \\ \\  ", "   \\ \\ ", "    \\_\\", "       " }, { "]", "  __ ", " |_ |", "  | |", "  | |", "  | |", " |__|" }, { "^", "  /\\ ", " |/\\|", "   $ ", "   $ ", "   $ ", "     " }, { "_", "        ", "        ", "        ", "        ", "  _____ ", " |_____|" }, { "`", "  _ ", " ( )", "  \\|", "  $ ", "  $ ", "    " }, { "a", "        ", "   __ _ ", "  / _` |", " | (_| |", "  \\__,_|", "        " }, { "b", "  _     ", " | |__  ", " | '_ \\ ", " | |_) |", " |_.__/ ", "        " }, { "c", "       ", "   ___ ", "  / __|", " | (__ ", "  \\___|", "       " }, { "d", "      _ ", "   __| |", "  / _` |", " | (_| |", "  \\__,_|", "        " }, { "e", "       ", "   ___ ", "  / _ \\", " |  __/", "  \\___|", "       " }, { "f", "   __ ", "  / _|", " | |_ ", " |  _|", " |_|  ", "      " }, { "g", "        ", "   __ _ ", "  / _` |", " | (_| |", "  \\__, |", "  |___/ " }, { "h", "  _     ", " | |__  ", " | '_ \\ ", " | | | |", " |_| |_|", "        " }, { "i", "  _ ", " (_)", " | |", " | |", " |_|", "    " }, { "j", "    _ ", "   (_)", "   | |", "   | |", "  _/ |", " |__/ " }, { "k", "  _    ", " | | __", " | |/ /", " |   < ", " |_|\\_\\", "       " }, { "l", "  _ ", " | |", " | |", " | |", " |_|", "    " }, { "m", "            ", "  _ __ ___  ", " | '_ ` _ \\ ", " | | | | | |", " |_| |_| |_|", "            " }, { "n", "        ", "  _ __  ", " | '_ \\ ", " | | | |", " |_| |_|", "        " }, { "o", "        ", "   ___  ", "  / _ \\ ", " | (_) |", "  \\___/ ", "        " }, { "p", "        ", "  _ __  ", " | '_ \\ ", " | |_) |", " | .__/ ", " |_|    " }, { "q", "        ", "   __ _ ", "  / _` |", " | (_| |", "  \\__, |", "     |_|" }, { "r", "       ", "  _ __ ", " | '__|", " | |   ", " |_|   ", "       " }, { "s", "      ", "  ___ ", " / __|", " \\__ \\", " |___/", "      " }, { "t", "  _   ", " | |_ ", " | __|", " | |_ ", "  \\__|", "      " }, { "u", "        ", "  _   _ ", " | | | |", " | |_| |", "  \\__,_|", "        " }, { "v", "        ", " __   __", " \\ \\ / /", "  \\ V / ", "   \\_/  ", "        " }, { "w", "           ", " __      __", " \\ \\ /\\ / /", "  \\ V  V / ", "   \\_/\\_/  ", "           " }, { "x", "       ", " __  __", " \\ \\/ /", "  >  < ", " /_/\\_\\", "       " }, { "y", "        ", "  _   _ ", " | | | |", " | |_| |", "  \\__, |", "  |___/ " }, { "z", "      ", "  ____", " |_  /", "  / / ", " /___|", "      " }, { "{", "    __", "   / /", "  | | ", " < <  ", "  | | ", "   \\_\\" }, { "|", "  _ ", " | |", " | |", " | |", " | |", " |_|" }, { "}", " __   ", " \\ \\  ", "  | | ", "   > >", "  | | ", " /_/  " }, { "~", "  /\\/|", " |/\\/ ", "   $  ", "   $  ",
@@ -64183,6 +64323,7 @@ Exemplos...
 [y sdiff]
     y sdiff file1.txt file2.txt
     y sdiff file1.txt file2.txt -onlyDiff
+    obs: para uma diferença mais robusta, procure y help delta
 [y progressBar]
     ( echo 1 text1; sleep 1; echo 2 text2; sleep 1; echo 1 text1 updated; sleep 1; echo done; ) | y progressBar
     ( echo 1 text1; sleep 1; echo 2 text2; sleep 1; echo 1 text1 updated; sleep 1; echo done; ) | y progressBar -uniqLine
@@ -65489,10 +65630,23 @@ Exemplos...
     ativar sudo no windows(cmd admin - para desligar é 0)
         reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Sudo" /v Enabled /t REG_DWORD /d 3 /f
 [y delta]
-    y delta encode fileA.txt fileB.txt fileA.path
-    y delta encode fileA.txt fileB.txt fileA.path 16
-    y delta decode filaA.txt fileA.path novo_fileB.txt
-    obs: blocos internos 16kb(somente 1 arquivos de saida
+    uso:
+        y delta encode fileA.txt fileB.txt fileA.path
+        y delta decode fileA.txt fileA.path novo_fileB.txt
+        y delta encode pasta1 pasta2 pasta1.path
+        y delta decode pasta1 pasta1.path pasta2_nova
+        obs: decode nao altera a origem; a saida nao pode existir no decode de pasta (no de arquivo e sobrescrita)
+        # extras (pasta alterada no lugar):
+        y delta gerar c:\\tmp pasta1 pasta2 c:\\tmp\\pasta1.path
+        y delta checar c:\\tmp\\pasta1 c:\\tmp\\pasta1.path
+        y delta aplicarNaPropriaPasta c:\\tmp\\pasta1 c:\\tmp\\pasta1.path
+        # equivalente git do encode/decode de pasta (rodar na pasta que contem pasta1 e pasta2, fora de repositorio git):
+        git diff --no-index --binary --no-renames --output=pasta1.path pasta1 pasta2
+        xcopy /e /i /h pasta1 pasta2_nova
+        cd pasta2_nova
+        git apply -p2 ..\\pasta1.path
+        obs: o git diff retorna codigo 1 quando ha diferencas (nao e erro); patch do Delta tambem aplica com git apply -p2
+        obs2: para uma diferença simples com texto simplies, procure y help sdiff
 [y vnc]
     Uso:
         y vnc 127.0.0.1:5901
