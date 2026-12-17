@@ -64387,22 +64387,26 @@ Exemplos...
     y artcraft
     y artcraft pdf
     publicacao atual:
-    Comando            Categoria                                         Implementa            Download
-    -------            ---------                                         ----------            --------
-    y artcraft photo   Edição de imagens                                 Adobe Photoshop       https://github.com/storytold/photocraft/releases/download/v0.15.1/photocraft-0.15.1-windows-x64-portable.zip
-    y artcraft vector  Ilustração vetorial                               Adobe Illustrator     https://github.com/storytold/vectorcraft/releases/download/v0.16.0/vectorcraft-0.16.0-windows-x64-portable.zip
-    y artcraft film    Edição de vídeo, cor e som                        Adobe Premiere Pro    https://github.com/storytold/filmcraft/releases/download/v0.12.0/filmcraft-0.12.0-windows-x64-portable.zip
-    y artcraft light   Biblioteca de fotos e revelação RAW               Adobe Lightroom       https://github.com/storytold/lightcraft/releases/download/v0.13.0/lightcraft-0.13.0-windows-x64-portable.zip
-    y artcraft pdf     Bancada de PDF                                    Adobe Acrobat         https://github.com/storytold/pdfcraft/releases/download/v0.13.0/pdfcraft-0.13.0-windows-x64-portable.zip
-    y artcraft effect  Motion graphics e efeitos visuais                 Adobe After Effects   https://github.com/storytold/effectcraft/releases/download/v0.16.0/effectcraft-0.16.0-windows-x64-portable.zip
-    y artcraft design  Diagramação e publicação                          Adobe InDesign        https://github.com/storytold/designcraft/releases/download/v0.12.0/designcraft-0.12.0-windows-x64-portable.zip
-    y artcraft fig     Design de interfaces e prototipagem               Figma                 https://github.com/storytold/figcraft/releases/download/v0.10.0/figcraft-0.10.0-windows-x64-portable.zip
-    y artcraft word    Escrita e design de documentos                    Microsoft Word        https://github.com/storytold/wordcraft/releases/download/v0.10.0/wordcraft-0.10.0-windows-x64-portable.zip
-    y artcraft sound   Gravação, edição e mixagem de áudio               Avid Pro Tools        https://github.com/storytold/soundcraft/releases/download/v0.12.1/soundcraft-0.12.1-windows-x64-portable.zip
-    y artcraft deck    Apresentações e slides                            Microsoft PowerPoint  https://github.com/storytold/deckcraft/releases/download/v0.10.0/deckcraft-0.10.0-windows-x64-portable.zip
-    y artcraft cad     Desenho e projeto assistido por computador (CAD)  Autodesk AutoCAD      https://github.com/storytold/cadcraft/releases/download/v0.12.0/cadcraft-0.12.0-windows-x64-portable.zip
-    y artcraft grid    Planilhas e dados                                 Microsoft Excel       https://github.com/storytold/gridcraft/releases/download/v0.11.1/gridcraft-0.11.1-windows-x64-portable.zip
-    Total: 13 aplicativos
+    Comando                    Categoria                                         Implementa                  Download
+    -------                    ---------                                         ----------                  --------
+    y artcraft photo           Edição de imagens                                 Adobe Photoshop             https://github.com/storytold/photocraft/releases/download/v0.24.6/photocraft-0.24.6-windows-x64-portable.zip
+    y artcraft vector          Ilustração vetorial                               Adobe Illustrator           https://github.com/storytold/vectorcraft/releases/download/v0.26.0/vectorcraft-0.26.0-windows-x64-portable.zip
+    y artcraft film            Edição de vídeo, cor e som                        Adobe Premiere Pro          https://github.com/storytold/filmcraft/releases/download/v0.21.1/filmcraft-0.21.1-windows-x64-portable.zip
+    y artcraft light           Biblioteca de fotos e revelação RAW               Adobe Lightroom             https://github.com/storytold/lightcraft/releases/download/v0.23.0/lightcraft-0.23.0-windows-x64-portable.zip
+    y artcraft pdf             Bancada de PDF                                    Adobe Acrobat               https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-windows-x64-portable.zip
+    y artcraft effect          Motion graphics e efeitos visuais                 Adobe After Effects         https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-0.26.0-windows-x64-portable.zip
+    y artcraft ani             2D vector animation studio                        Adobe Animate               https://github.com/storytold/anicraft/releases/download/v0.3.0/anicraft-0.3.0-windows-x64-portable.zip
+    y artcraft design          Diagramação e publicação                          Adobe InDesign              https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-0.22.0-windows-x64-portable.zip
+    y artcraft fig             Design de interfaces e prototipagem               Figma                       https://github.com/storytold/figcraft/releases/download/v0.21.0/figcraft-0.21.0-windows-x64-portable.zip
+    y artcraft texture         Pintura de texturas 3D                            Adobe Substance 3D Painter  https://github.com/storytold/texturecraft/releases/download/v0.7.3/texturecraft-0.7.3-windows-x64-portable.zip
+    y artcraft material        Materiais procedurais                             ?                           https://github.com/storytold/materialcraft/releases/download/v0.5.0/materialcraft-0.5.0-windows-x64-portable.zip
+    y artcraft sound           Gravação, edição e mixagem de áudio               Avid Pro Tools              https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-0.21.0-windows-x64-portable.zip
+    y artcraft word            Escrita e design de documentos                    Microsoft Word              https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-windows-x64-portable.zip
+    y artcraft deck            Apresentações e slides                            Microsoft PowerPoint        https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-windows-x64-portable.zip
+    y artcraft cad             Desenho e projeto assistido por computador (CAD)  Autodesk AutoCAD            https://github.com/storytold/cadcraft/releases/download/v0.22.1/cadcraft-0.22.1-windows-x64-portable.zip
+    y artcraft grid            Planilhas e dados                                 Microsoft Excel             https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-windows-x64-portable.zip
+    y artcraft craft-anything  Desenvolvimento com IA                            ?                           https://github.com/storytold/craft-anything/releases/download/v0.7.0/craft-anything-0.7.0-windows-x64-portable.zip
+    Total: 17 aplicativos
 [y posicao]
     Exemplos:
         y posicao list
