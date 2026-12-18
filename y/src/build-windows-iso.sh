@@ -691,6 +691,13 @@ if exist "%SRC%\virtio-system.reg" (
     if not exist "%SystemRoot%\System32\drivers\viostor.sys" copy /y "%SRC%\virtio\viostor.sys" "%SystemRoot%\System32\drivers\viostor.sys">>"%LOG%" 2>&1
     reg import "%SRC%\virtio-system.reg">>"%LOG%" 2>&1
   )
+  rem  Quando o PnP instala o viostor de verdade (QEMU com disco virtio, 18/12) o servico fica: Start=0, Tag=64,
+  rem  ImagePath no DriverStore (o do .reg acima aponta p/ System32\drivers e nao tem Tag). Replica isso aqui.
+  for /d %%D in ("%SystemRoot%\System32\DriverStore\FileRepository\viostor.inf_amd64_*") do (
+    echo [buildiso] viostor: ImagePath -^> DriverStore\FileRepository\%%~nxD, Tag=64>>"%LOG%"
+    reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\DriverStore\FileRepository\%%~nxD\viostor.sys" /f>>"%LOG%" 2>&1
+  )
+  reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v Tag /t REG_DWORD /d 64 /f>>"%LOG%" 2>&1
   rem  Garante boot-start mesmo se algo recriou o servico como DEMAND_START (visto 17/12: Start=3 apos reboot)
   reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v Start /t REG_DWORD /d 0 /f>>"%LOG%" 2>&1
   rem  Algo reescreve o servico como DEMAND_START depois do SetupComplete: reforco no 1o logon (RunOnce)
