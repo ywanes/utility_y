@@ -681,6 +681,16 @@ rem ---- virtio-win (viostor/netkvm/...): permite bootar em virtio-blk no QEMU -
 if exist "%SRC%\virtio-win-gt-x64.msi" (
   echo [buildiso] Instalando virtio-win drivers...>>"%LOG%"
   msiexec /i "%SRC%\virtio-win-gt-x64.msi" /qn /norestart>>"%LOG%" 2>&1
+)
+rem  O MSI so poe os drivers no DriverStore: o SERVICO viostor (boot-start) so nasce com um disco virtio
+rem  plugado, o que nao ocorre num install em AHCI/VMware. Se nao existe, cria agora (Services + CDD).
+if exist "%SRC%\virtio-system.reg" (
+  sc query viostor >nul 2>&1
+  if errorlevel 1 (
+    echo [buildiso] viostor sem servico; copiando .sys e importando servico + CriticalDeviceDatabase...>>"%LOG%"
+    if not exist "%SystemRoot%\System32\drivers\viostor.sys" copy /y "%SRC%\virtio\viostor.sys" "%SystemRoot%\System32\drivers\viostor.sys">>"%LOG%" 2>&1
+    reg import "%SRC%\virtio-system.reg">>"%LOG%" 2>&1
+  )
   sc qc viostor>>"%LOG%" 2>&1
 )
 
@@ -2217,6 +2227,7 @@ Windows Registry Editor Version 5.00
 "Service"="viostor"
 "ClassGUID"="{4D36E97B-E325-11CE-BFC1-08002BE10318}"
 VIOREG_EOF
+      sed 's/\r*$/\r/' "$EXTRAS_DIR/virtio-system.reg" > "$EXTRAS_DIR/virtio-system-win.reg"
     else
       echo ">> AVISO: sha256 do viostor.sys embutido nao confere; injecao offline do virtio pulada."
       rm -rf "$EXTRAS_DIR/virtio"
@@ -2413,6 +2424,8 @@ if [ -f "$__wim" ] && [ -f "$__EX/SetupComplete.cmd" ]; then
     echo "add \"$__EX/olha_sid.bat\"          /Windows/olha_sid.bat"
     [ -f "$__PL/chrome.msi" ] && echo "add \"$__PL/chrome.msi\" /Windows/Setup/Files/chrome.msi"
     [ -f "$__EX/virtio/viostor.sys" ] && echo "add \"$__EX/virtio/viostor.sys\" /Windows/System32/drivers/viostor.sys"
+    [ -f "$__EX/virtio/viostor.sys" ] && echo "add \"$__EX/virtio/viostor.sys\" /Windows/Setup/Files/virtio/viostor.sys"
+    [ -f "$__EX/virtio-system-win.reg" ] && echo "add \"$__EX/virtio-system-win.reg\" /Windows/Setup/Files/virtio-system.reg"
     [ -f "$__EX/virtio/viostor.cat" ] && echo "add \"$__EX/virtio/viostor.cat\" /Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/viostor.cat"
     [ -f "$__PL/virtio-win-gt-x64.msi" ] && echo "add \"$__PL/virtio-win-gt-x64.msi\" /Windows/Setup/Files/virtio-win-gt-x64.msi"
     if [ -f "$__PL/winget/AppInstaller.msixbundle" ]; then
