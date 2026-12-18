@@ -691,6 +691,8 @@ if exist "%SRC%\virtio-system.reg" (
     if not exist "%SystemRoot%\System32\drivers\viostor.sys" copy /y "%SRC%\virtio\viostor.sys" "%SystemRoot%\System32\drivers\viostor.sys">>"%LOG%" 2>&1
     reg import "%SRC%\virtio-system.reg">>"%LOG%" 2>&1
   )
+  rem  Garante boot-start mesmo se algo recriou o servico como DEMAND_START (visto 17/12: Start=3 apos reboot)
+  reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v Start /t REG_DWORD /d 0 /f>>"%LOG%" 2>&1
   sc qc viostor>>"%LOG%" 2>&1
 )
 
