@@ -693,6 +693,8 @@ if exist "%SRC%\virtio-system.reg" (
   )
   rem  Garante boot-start mesmo se algo recriou o servico como DEMAND_START (visto 17/12: Start=3 apos reboot)
   reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v Start /t REG_DWORD /d 0 /f>>"%LOG%" 2>&1
+  rem  Algo reescreve o servico como DEMAND_START depois do SetupComplete: reforco no 1o logon (RunOnce)
+  reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v "BuildisoViostor" /t REG_SZ /d "cmd /c sc config viostor start= boot ^& sc qc viostor ^>^> %SystemRoot%\Setup\Scripts\buildiso-postinstall.log" /f>>"%LOG%" 2>&1
   sc qc viostor>>"%LOG%" 2>&1
 )
 
@@ -2459,10 +2461,11 @@ if [ -f "$__wim" ]; then
     if wimlib-imagex extract "$__wim" "$__i" /Windows/System32/config/SYSTEM --dest-dir="$__hd" --no-acls >/dev/null 2>&1 \
        && hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$__hd/SYSTEM" "$__EX/nopagefile-system.reg" >/dev/null 2>&1 \
        && { if [ -f "$__EX/virtio-system.reg" ]; then
-              if hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$__hd/SYSTEM" "$__EX/virtio-system.reg" >/dev/null 2>&1; then
+              if hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$__hd/SYSTEM" "$__EX/virtio-system.reg" 2>"$__hd/vio.err" >/dev/null; then
                 echo "  [extra] viostor (boot-start + CriticalDeviceDatabase) gravado offline no SYSTEM (índice $__i)"
               else
                 echo "  [extra] AVISO: falhou gravar o viostor no SYSTEM (índice $__i); segue sem ele (fica o MSI no 1o boot)"
+                echo "  [extra] hivexregedit: $(head -c 600 "$__hd/vio.err")"
               fi
             fi; } \
        && wimlib-imagex update "$__wim" "$__i" --command "add \"$__hd/SYSTEM\" /Windows/System32/config/SYSTEM" >/dev/null 2>&1; then
