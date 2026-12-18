@@ -2699,6 +2699,76 @@ echo ">> TMPDIR do conversor -> $TMPDIR (evita estouro do /tmp tmpfs)."
 # Daqui pra frente quem trabalha é o script oficial do uupdump. Os conversores
 # já foram pré-baixados acima; o retry aqui cobre blips no download dos pacotes
 # UUP da Microsoft. aria2 usa -c (continue), então retoma de onde parou.
+# OFFLINE: o conversor oficial baixa do uupdump a lista de arquivos (aria2_script.<pid>.txt) a CADA
+# execução; com a API fora ele recebe UNSUPPORTED_COMBINATION. Um "shim" de aria2c, só neste modo:
+#  (1) ao ser pedido o aria2_script, entrega a lista mais recente VÁLIDA já existente no WORK;
+#  (2) ao ser pedido p/ baixar essa lista, confere os UUPs por sha1: se todos presentes e íntegros,
+#      pula o download (links da Microsoft podem ter expirado); senão chama o aria2c de verdade.
+# Qualquer outra chamada (converter_multi etc.) passa direto ao aria2c real.
+if [ "$OFFLINE" = "1" ]; then
+  SHIM_DIR="$WORK/_offline_bin"; mkdir -p "$SHIM_DIR"
+  export UUP_REAL_ARIA2C="$(command -v aria2c)" UUP_OFFLINE_WORK="$WORK"
+  cat > "$SHIM_DIR/aria2c" <<'SHIM_EOF'
+#!/usr/bin/env bash
+real="$UUP_REAL_ARIA2C"; work="$UUP_OFFLINE_WORK"
+args=("$@"); out=""; inp=""; dir=""; i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  a="${args[$i]}"
+  case "$a" in
+    -o) i=$((i+1)); out="${args[$i]:-}" ;;
+    --out=*) out="${a#--out=}" ;;
+    -o?*) out="${a#-o}" ;;
+    -i) i=$((i+1)); inp="${args[$i]:-}" ;;
+    --input-file=*) inp="${a#--input-file=}" ;;
+    -i?*) inp="${a#-i}" ;;
+    -d) i=$((i+1)); dir="${args[$i]:-}" ;;
+    --dir=*) dir="${a#--dir=}" ;;
+    -d?*) dir="${a#-d}" ;;
+  esac
+  i=$((i+1))
+done
+valid_list() { [ -s "$1" ] && grep -q '^http' "$1" && ! grep -q 'UUPDUMP_ERROR' "$1"; }
+case "$(basename "${out:-x}")" in
+  aria2_script.*.txt)
+    for f in $(ls -1t "$work"/aria2_script.*.txt 2>/dev/null); do
+      [ "$(basename "$f")" = "$(basename "$out")" ] && continue
+      if valid_list "$f"; then
+        cp -f "$f" "$out"
+        echo "(OFFLINE) lista de arquivos reaproveitada: $(basename "$f")"
+        exit 0
+      fi
+    done
+    echo "(OFFLINE) nenhuma lista aria2_script válida no WORK; chamando o aria2c real." >&2
+    ;;
+esac
+case "$(basename "${inp:-x}")" in
+  aria2_script.*.txt)
+    d="${dir:-UUPs}"; ok=1; n=0
+    while IFS="$(printf '\t')" read -r name sum; do
+      [ -n "$name" ] || continue
+      n=$((n+1))
+      if [ ! -f "$d/$name" ]; then echo "(OFFLINE) falta: $d/$name"; ok=0; break; fi
+      if [ -n "$sum" ] && [ "$(sha1sum "$d/$name" | cut -d' ' -f1)" != "$sum" ]; then
+        echo "(OFFLINE) checksum não confere: $d/$name"; ok=0; break
+      fi
+    done < <(awk '
+      /^https?:\/\// { if (o) print o"\t"s; o=""; s="" }
+      /^[[:space:]]*out=/ { sub(/^[[:space:]]*out=/,""); o=$0 }
+      /^[[:space:]]*checksum=sha-1=/ { sub(/^[[:space:]]*checksum=sha-1=/,""); s=$0 }
+      END { if (o) print o"\t"s }' "$inp")
+    if [ "$ok" = "1" ] && [ "$n" -gt 0 ]; then
+      echo "(OFFLINE) $n UUPs presentes e íntegros em $d; pulando o download da Microsoft."
+      exit 0
+    fi
+    echo "(OFFLINE) UUPs incompletos; tentando o aria2c real (os links da Microsoft podem ter expirado)." >&2
+    ;;
+esac
+exec "$real" "$@"
+SHIM_EOF
+  chmod +x "$SHIM_DIR/aria2c"
+  export PATH="$SHIM_DIR:$PATH"
+  echo ">> OFFLINE: shim de aria2c ativo ($SHIM_DIR): lista de arquivos do WORK + UUPs conferidos por sha1."
+fi
 MAX_TRIES="${RETRIES:-3}"
 SLEEP_BETWEEN="${SLEEP_BETWEEN:-10}"
 attempt=1
