@@ -120,7 +120,10 @@ CACHE="${CACHE:-1}"                    # 1 = cache de conversores (content-addre
 CACHE_DIR="${UUP_CACHE:-${WORK_BASE%/*}/.uup-cache}"
 API="https://api.uupdump.net"
 SITE="https://uupdump.net"
-
+# OFFLINE=1: não toca no uupdump/GitHub; usa só o que já está em cache (listid, ZIP do conversor,
+# conversores, payloads) e no WORK (UUPs já baixados). Sem OFFLINE, o cache vale como fallback
+# quando o site/API estiver fora do ar.
+OFFLINE="${OFFLINE:-0}"
 # Exige root: apt-get e algumas etapas do conversor (mount/loop) só rodam como root.
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERRO: rode como root (use: sudo $0 $*)" >&2
@@ -150,15 +153,26 @@ for c in curl jq aria2c cabextract wimlib-imagex genisoimage chntpw hivexsh hive
   command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
 done
 if [ -n "$missing" ]; then
-  echo ">> Instalando dependências ($missing )..."
-  apt-get update -y
-  # nomes de PACOTE (não de binário): wimlib-imagex vem de 'wimtools',
-  # hivexsh de 'libhivex-bin' (e chntpw cobre parte do registro).
-  apt-get install -y $need_pkgs libhivex-bin libwin-hivex-perl || {
-    echo "ERRO: não consegui instalar as dependências. Instale manualmente:"
-    echo "      $need_pkgs libhivex-bin libwin-hivex-perl"
+  # binário -> pacote apt (wimlib-imagex vem de 'wimtools'; hivexsh/hivexregedit de 'libhivex-bin')
+  miss_pkgs=""
+  for c in $missing; do
+    case "$c" in
+      aria2c) p="aria2" ;; wimlib-imagex) p="wimtools" ;; hivexsh|hivexregedit) p="libhivex-bin" ;;
+      *) p="$c" ;;
+    esac
+    case " $miss_pkgs " in *" $p "*) ;; *) miss_pkgs="$miss_pkgs $p" ;; esac
+  done
+  echo ">> FALTAM no host (binários):$missing"
+  echo ">> pacotes apt correspondentes:$miss_pkgs"
+  echo ">> Instalando dependências..."
+  # nomes de PACOTE (não de binário). Falha de rede/apt: avisa CEDO, antes de qualquer download.
+  if ! { apt-get update -y && apt-get install -y $need_pkgs libhivex-bin libwin-hivex-perl; }; then
+    echo "ERRO: não consegui instalar as dependências (apt sem rede/repositório?)."
+    echo "      Faltam:$miss_pkgs"
+    echo "      Instale com a rede no ar:  sudo apt-get install -y$miss_pkgs"
+    echo "      (o modo OFFLINE só funciona com TODAS as ferramentas já instaladas)"
     exit 1
-  }
+  fi
 fi
 
 # ----------------------------- descoberta do build --------------------------
@@ -180,7 +194,19 @@ fi
 #   hardware) são descartadas automaticamente — ver versions_table.
 # Se ainda assim errar, use IGNORE_VERSIONS="NNHN" ou force VERSION_OFICIAL/VERSION_RC.
 fetch_listid() {
-  curl -fsSL -m 30 "$API/listid.php?search=windows%2011" 2>/dev/null || true
+  # Cache do JSON: se o uupdump estiver fora do ar (ou OFFLINE=1), usa o último que deu certo.
+  local j="" cf="$CACHE_DIR/listid.json"
+  if [ "$OFFLINE" != "1" ]; then
+    j="$(curl -fsSL -m 30 "$API/listid.php?search=windows%2011" 2>/dev/null || true)"
+  fi
+  if [ -n "$j" ] && printf '%s' "$j" | jq -e '.response.builds' >/dev/null 2>&1; then
+    mkdir -p "$CACHE_DIR" 2>/dev/null \
+      && printf '%s' "$j" > "$cf.tmp.$$" 2>/dev/null && mv -f "$cf.tmp.$$" "$cf" 2>/dev/null || true
+    printf '%s' "$j"
+  elif [ -s "$cf" ]; then
+    echo ">> AVISO: uupdump indisponível; usando o listid em cache ($(date -r "$cf" +%F))." >&2
+    cat "$cf"
+  fi
 }
 # Tabela das versões NNHN presentes p/ $ARCH: v<TAB>minor<TAB>in|out<TAB>major
 #   minor = parte depois do ponto do MAIOR build daquela versão; major = antes do ponto.
@@ -237,6 +263,8 @@ version_for_channel() { # $1 = canal  $2 = json
 }
 # Normaliza o canal atual e define o rótulo do build em andamento.
 case "$CHANNEL" in RC) canal="RC" ;; DEV) canal="DEV" ;; CANARY) canal="CANARY" ;; *) canal="oficial"; CHANNEL="oficial" ;; esac
+# Registro da última execução OK (uuid/título/build) por arch+canal; vide "coletar a ISO".
+LAST_FILE="$CACHE_DIR/last/${ARCH}_${canal}_${LANG_WIN}_$(printf '%s' "$EDITION" | tr '[:lower:]' '[:upper:]').tsv"
 
 # Acha o build mais novo do canal. Arg1 opcional = canal (default: $CHANNEL).
 # Pode receber o JSON já baixado em $2 p/ evitar baixar de novo (usado no 'list').
@@ -302,6 +330,30 @@ case "${1:-}" in
     ;;
 esac
 
+# Detecta uupdump TOTALMENTE fora do ar (API e site: sem resposta ou HTTP >= 500) e PERGUNTA se continua
+# 100% offline (usa só cache + UUPs já baixados). OFFLINE=1 pula a pergunta.
+if [ "$OFFLINE" != "1" ]; then
+  _down=""; _ndown=0
+  for _u in "$API/listid.php?search=windows%2011" "$SITE/"; do
+    _c="$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null || true)"
+    case "$_c" in ""|000|5??) _down="$_down $_u($_c)"; _ndown=$((_ndown + 1)) ;; esac
+  done
+  # só pergunta se API E site estiverem fora; com só um fora, segue normal (cache vira fallback)
+  if [ "$_ndown" -ge 2 ]; then
+    echo ">> uupdump FORA DO AR:$_down"
+    echo ">> Dá p/ montar a ISO totalmente offline SE já houver cache de uma execução anterior"
+    echo ">> (listid, pacote do conversor, conversores, payloads) e os UUPs baixados em $WORK_BASE."
+    _ans=""
+    if [ -r /dev/tty ]; then
+      read -r -p ">> Digite sim para continuar montando com o site totalmente offline: " _ans </dev/tty || true
+    fi
+    case "$(printf '%s' "$_ans" | tr '[:upper:]' '[:lower:]')" in
+      sim|s) OFFLINE=1; echo ">> Modo OFFLINE ligado." ;;
+      *) echo "ERRO: abortado. (sem terminal? rode com OFFLINE=1 p/ forçar o modo offline.)"; exit 1 ;;
+    esac
+  fi
+fi
+
 # uuid: do argumento, ou descoberto automaticamente
 # BUILD = número do build (ex: 28000.2269), usado no nome da ISO. Pode ficar
 # vazio se o uuid veio por argumento — resolvemos um fallback mais adiante.
@@ -309,7 +361,15 @@ BUILD=""
 if [ -n "${1:-}" ]; then
   UUID="$1"
   echo ">> Usando uuid informado: $UUID"
+elif [ "$OFFLINE" = "1" ] && [ -s "$LAST_FILE" ]; then
+  # Offline: vale o build da ÚLTIMA execução que deu certo (tem pacote em cache e UUPs no WORK).
+  info="$(head -1 "$LAST_FILE")"
+  UUID="$(printf '%s' "$info" | cut -f1)"
+  BUILD="$(printf '%s' "$info" | cut -f3 | sed 's/^build: //')"
+  echo ">> OFFLINE: usando o build da última execução ($canal): $(printf '%s' "$info" | cut -f2-)"
+  echo ">> uuid: $UUID"
 else
+  [ "$OFFLINE" = "1" ] && echo ">> AVISO: OFFLINE sem registro de última execução ($LAST_FILE); tentando pelo listid em cache."
   echo ">> Descobrindo o build 11 ($ARCH) no uupdump (canal: $canal)..."
   info="$(discover_uuid || true)"          # validado contra a API
   [ -n "$info" ] || { echo "ERRO: API não respondeu ou nenhum build casou p/ o canal '$canal' (rode '$0 list')."; exit 1; }
@@ -363,15 +423,20 @@ echo ">> Validando idioma e edição contra a API (evita o erro 400)..."
 # fora do catálogo (precisa ser MAIÚSCULA, ex: PROFESSIONAL — não "Professional").
 # `|| true` em cada pipe: com pipefail, curl falhando aborta a cmdsub.
 # Tratamos a string vazia logo depois (validação só dispara se a API respondeu).
+_langs=""; _eds=""
+if [ "$OFFLINE" != "1" ]; then
 _langs="$(curl -fsSL -m 30 "$API/listlangs.php?id=${UUID}" 2>/dev/null \
           | jq -r '.response.langList[]?' 2>/dev/null || true)"
+fi
 if [ -n "$_langs" ] && ! printf '%s\n' "$_langs" | grep -qxF "$LANG_WIN"; then
   echo "ERRO: idioma '$LANG_WIN' não existe neste build. Disponíveis:"
   printf '%s\n' "$_langs" | paste -sd' ' -
   exit 1
 fi
+if [ "$OFFLINE" != "1" ]; then
 _eds="$(curl -fsSL -m 30 "$API/listeditions.php?id=${UUID}&lang=${LANG_WIN}" 2>/dev/null \
         | jq -r '.response.editionList[]?' 2>/dev/null || true)"
+fi
 # normaliza a edição pedida p/ MAIÚSCULA e confere contra o catálogo
 EDITION="$(printf '%s' "$EDITION" | tr '[:lower:]' '[:upper:]')"
 if [ -n "$_eds" ] && ! printf '%s\n' "$_eds" | grep -qxF "$EDITION"; then
@@ -387,10 +452,33 @@ ZIP="$WORK/uup_pack.zip"
 # (api.uupdump.net — esta só serve JSON de metadados). Parâmetros confirmados:
 #   pack=<idioma>  edition=<edição>  autodl=2  → Content-Type: archive/zip
 PACK_URL="$SITE/get.php?id=${UUID}&pack=${LANG_WIN}&edition=${EDITION}&autodl=2"
-if ! curl -fSL -m 120 -o "$ZIP" "$PACK_URL"; then
-  echo "ERRO: falha ao baixar o pacote de conversão (HTTP)."
-  echo "      URL tentada: $PACK_URL"
-  echo "      Abra no navegador p/ comparar: ${SITE}/selectlang.php?id=${UUID}"
+PACK_CACHE="$CACHE_DIR/pack/${UUID}_${LANG_WIN}_${EDITION}.zip"
+_pack_ok=0
+if [ "$OFFLINE" != "1" ]; then
+  if curl -fSL -m 120 -o "$ZIP.new" "$PACK_URL" && unzip -tq "$ZIP.new" >/dev/null 2>&1; then
+    mv -f "$ZIP.new" "$ZIP"; _pack_ok=1
+    mkdir -p "$CACHE_DIR/pack" 2>/dev/null && cp -f "$ZIP" "$PACK_CACHE.tmp.$$" 2>/dev/null \
+      && mv -f "$PACK_CACHE.tmp.$$" "$PACK_CACHE" 2>/dev/null \
+      && echo ">> cache SAVE: pacote do conversor -> $PACK_CACHE" || true
+  else
+    rm -f "$ZIP.new"
+    echo ">> AVISO: não consegui baixar o pacote do uupdump (site fora do ar?)."
+  fi
+fi
+if [ "$_pack_ok" != "1" ]; then
+  if [ -s "$PACK_CACHE" ] && unzip -tq "$PACK_CACHE" >/dev/null 2>&1; then
+    cp -f "$PACK_CACHE" "$ZIP"; _pack_ok=1
+    echo ">> usando o pacote do conversor em CACHE: $PACK_CACHE"
+  elif [ -s "$ZIP" ] && unzip -tq "$ZIP" >/dev/null 2>&1; then
+    _pack_ok=1
+    echo ">> usando o pacote já existente em $ZIP (de uma execução anterior)"
+  fi
+fi
+if [ "$_pack_ok" != "1" ]; then
+  echo "ERRO: sem o pacote de conversão (site fora do ar/OFFLINE=1 e nada em cache)."
+  echo "      URL: $PACK_URL"
+  echo "      Cache esperado: $PACK_CACHE"
+  echo "      Rode uma vez com o site no ar (mesmo UUID/LANG_WIN/EDITION) p/ popular o cache."
   exit 1
 fi
 unzip -o "$ZIP" -d "$WORK" >/dev/null
@@ -418,6 +506,11 @@ prefetch_converters() {
   while IFS="$(printf '\t')" read -r url out sum; do
     [ -n "$url" ] && [ -n "$out" ] || continue
     dst="$WORK/files/$out"
+    # já está em files/ e confere? (re-run / offline) -> não toca em nada
+    if [ -n "$sum" ] && [ -s "$dst" ] && [ "$(sha256sum "$dst" | cut -d' ' -f1)" = "$sum" ]; then
+      echo ">> já presente: '$out' (checksum confere)."
+      continue
+    fi
     # Cache content-addressed: o nome do arquivo no cache É o sha256. Se existe,
     # é íntegro por definição — copia e pula o mirror lento.
     cfile="$cdir/$sum"
@@ -2287,11 +2380,23 @@ fetch_payloads() {
     # arch do zip de deps: amd64->x64, arm64->arm64 (o uupdump é amd64 por padrão).
     local zarch; case "$ARCH" in arm64) zarch="arm64" ;; *) zarch="x64" ;; esac
     local rel burl lurl durl tag
-    rel="$(curl -fsSL -m 60 "https://api.github.com/repos/$WINGET_REPO/releases/latest" 2>/dev/null || true)"
+    rel=""
+    [ "$OFFLINE" = "1" ] || rel="$(curl -fsSL -m 60 "https://api.github.com/repos/$WINGET_REPO/releases/latest" 2>/dev/null || true)"
     burl="$(printf '%s' "$rel" | jq -r '.assets[]?|select(.name|endswith(".msixbundle"))|.browser_download_url' 2>/dev/null | head -1)"
     lurl="$(printf '%s' "$rel" | jq -r '.assets[]?|select(.name|endswith("_License1.xml"))|.browser_download_url' 2>/dev/null | head -1)"
     durl="$(printf '%s' "$rel" | jq -r '.assets[]?|select(.name=="DesktopAppInstaller_Dependencies.zip")|.browser_download_url' 2>/dev/null | head -1)"
     tag="$(printf '%s' "$rel" | jq -r '.tag_name // "latest"' 2>/dev/null)"
+    if [ -z "$burl" ] || [ "$burl" = "null" ]; then
+      # sem API (offline/GitHub fora): usa a versão mais nova do winget que já está em cache
+      local cb; cb="$(ls -1 "$PAYLOAD_CACHE"/winget_*_AppInstaller.msixbundle 2>/dev/null | sort -V | tail -1)"
+      if [ -n "$cb" ]; then
+        tag="$(basename "$cb" | sed 's/^winget_//; s/_AppInstaller\.msixbundle$//')"
+        burl="cache"; lurl=""; durl=""
+        [ -s "$PAYLOAD_CACHE/winget_${tag}_License.xml" ] && lurl="cache"
+        [ -s "$PAYLOAD_CACHE/winget_${tag}_deps.zip" ] && durl="cache"
+        echo ">> AVISO: API do GitHub indisponível; usando o winget $tag do cache."
+      fi
+    fi
     if [ -n "$burl" ] && [ "$burl" != "null" ]; then
       echo ">> winget release: $tag (deps: $zarch)"
       local ok=1
@@ -2631,6 +2736,14 @@ else
   echo ">> (não consegui montar p/ verificar; injeção é determinística, deve estar ok)"
 fi
 rmdir "$_mp" 2>/dev/null || true
+
+# Registra a ÚLTIMA execução que deu certo (por arch+canal): no modo offline o script usa este
+# uuid em vez de adivinhar um build mais novo (que não teria pacote nem UUPs baixados).
+if [ "$BUILD" != "desconhecido" ]; then
+  mkdir -p "$(dirname "$LAST_FILE")" 2>/dev/null \
+    && printf '%s\t%s\tbuild: %s\n' "$UUID" "$(printf '%s' "${info:-}" | cut -f2)" "$BUILD" > "$LAST_FILE" 2>/dev/null \
+    && echo ">> última execução registrada: $LAST_FILE" || true
+fi
 
 # ----------------------------- nomear e mover --------------------------------
 # Padrão: win11_pro_ptbr_<build>_<canal>_com_script_anti_tpm_e_refs.iso
