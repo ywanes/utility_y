@@ -333,13 +333,18 @@ esac
 # Detecta uupdump TOTALMENTE fora do ar (API e site: sem resposta ou HTTP >= 500) e PERGUNTA se continua
 # 100% offline (usa só cache + UUPs já baixados). OFFLINE=1 pula a pergunta.
 if [ "$OFFLINE" != "1" ]; then
-  _down=""; _ndown=0
-  for _u in "$API/listid.php?search=windows%2011" "$SITE/"; do
-    _c="$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null || true)"
-    case "$_c" in ""|000|5??) _down="$_down $_u($_c)"; _ndown=$((_ndown + 1)) ;; esac
-  done
-  # só pergunta se API E site estiverem fora; com só um fora, segue normal (cache vira fallback)
-  if [ "$_ndown" -ge 2 ]; then
+  _down=""; _ndown=0; _api_bad=0
+  # API "no ar" = devolve JSON de builds VÁLIDO (HTTP 200 com página de erro/bloqueio não conta)
+  _j="$(curl -s -m 15 "$API/listid.php?search=windows%2011" 2>/dev/null || true)"
+  if ! printf '%s' "$_j" | jq -e '.response.builds | length > 0' >/dev/null 2>&1; then
+    _down="$_down $API(sem JSON de builds válido)"; _ndown=$((_ndown + 1)); _api_bad=1
+  fi
+  # site "no ar" = HTTP 2xx/3xx (403/429/5xx/sem resposta = fora)
+  _c="$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$SITE/" 2>/dev/null || true)"
+  case "$_c" in 2??|3??) ;; *) _down="$_down $SITE(HTTP ${_c:-sem resposta})"; _ndown=$((_ndown + 1)) ;; esac
+  # pergunta se API E site estiverem fora, OU se a API (única fonte da descoberta do build) está
+  # inutilizável e nenhum uuid foi passado (senão o script morreria na descoberta).
+  if [ "$_ndown" -ge 2 ] || { [ "$_api_bad" = "1" ] && [ -z "${1:-}" ]; }; then
     echo ">> uupdump FORA DO AR:$_down"
     echo ">> Dá p/ montar a ISO totalmente offline SE já houver cache de uma execução anterior"
     echo ">> (listid, pacote do conversor, conversores, payloads) e os UUPs baixados em $WORK_BASE."
@@ -368,8 +373,19 @@ elif [ "$OFFLINE" = "1" ] && [ -s "$LAST_FILE" ]; then
   BUILD="$(printf '%s' "$info" | cut -f3 | sed 's/^build: //')"
   echo ">> OFFLINE: usando o build da última execução ($canal): $(printf '%s' "$info" | cut -f2-)"
   echo ">> uuid: $UUID"
+elif [ "$OFFLINE" = "1" ] && _last_dir="$(
+        ls -1dt "$WORK_BASE"/*/ 2>/dev/null | while read -r _x; do
+          if [ -f "${_x}uup_pack.zip" ] && [ -f "${_x}uup_download_linux.sh" ] && [ -d "${_x}UUPs" ]; then
+            basename "$_x"; break
+          fi
+        done)" && [ -n "$_last_dir" ]; then
+  # Offline SEM registro (execuções feitas por versões antigas do script): assume o build mais
+  # recente de $WORK_BASE que tem pacote + UUPs. Canal/idioma/edição não dá p/ conferir.
+  UUID="$_last_dir"
+  echo ">> OFFLINE: sem registro da última execução; usando a pasta mais recente com pacote e UUPs: $UUID"
+  echo ">> (confira se é o build/canal esperado; a edição/idioma são os do pacote já baixado)"
 else
-  [ "$OFFLINE" = "1" ] && echo ">> AVISO: OFFLINE sem registro de última execução ($LAST_FILE); tentando pelo listid em cache."
+  [ "$OFFLINE" = "1" ] && echo ">> AVISO: OFFLINE sem registro de última execução ($LAST_FILE) e sem pasta de build em $WORK_BASE; tentando pelo listid em cache."
   echo ">> Descobrindo o build 11 ($ARCH) no uupdump (canal: $canal)..."
   info="$(discover_uuid || true)"          # validado contra a API
   [ -n "$info" ] || { echo "ERRO: API não respondeu ou nenhum build casou p/ o canal '$canal' (rode '$0 list')."; exit 1; }
