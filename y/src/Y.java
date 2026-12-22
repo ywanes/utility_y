@@ -44008,10 +44008,8 @@ class TelaBloqueio {
         return f.isFile() ? f.getAbsolutePath() : "adb";
     }
 
-    // envia um keyevent de energia para a TV via ADB, com reconnect + retry.
-    // tentativas=1 para dormir (nao precisa insistir); varias para acordar,
-    // pois a TV some da rede por alguns instantes ao entrar/sair do sono.
-    // Qualquer falha e apenas avisada: nao interrompe o controle dos monitores.
+    // codigo intermitente por causa da tvAndroid, nao quero mais desligar só o monitor, vou para desligar a tv completa
+    /*
     private static void tvEnergia(int keyevent, String rotulo, int tentativas) {
         String adb = adbExe();
         for (int i = 1; i <= tentativas; i++) {
@@ -44038,6 +44036,54 @@ class TelaBloqueio {
         System.out.println("  [aviso]  TV nao respondeu ao " + rotulo + " (" + TV_IP
                 + ") apos " + tentativas + " tentativa(s) - verifique a depuracao e o standby de rede");
     }
+    */
+    // desligar a tv mesmo
+    private static void tvEnergia(int keyevent, String rotulo, int tentativas) {
+        if ( rotulo.endsWith("on") )
+            return;
+        rotulo="desligar";
+        keyevent=-1;
+        
+        String adb = adbExe();
+        for (int i = 1; i <= tentativas; i++) {
+            try {
+                // reconecta a cada tentativa: cobre o "error: closed" de quando
+                // a sessao cai no buraco de timeouts do standby
+                executarSilencioso(java.util.Arrays.asList(adb, "connect", TV_IP));
+                int rc;
+                if (keyevent == -1) {
+                    // confirma que a TV responde antes de mandar desligar
+                    rc = executarSilencioso(java.util.Arrays.asList(
+                        adb, "-s", TV_IP, "shell", "true"));
+                    if (rc == 0) {
+                        Process p = new ProcessBuilder(adb, "-s", TV_IP, "shell", "reboot", "-p")
+                            .redirectErrorStream(true)
+                            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                            .start();
+                        // o adb pode travar quando a TV cai; o codigo de saida nao e confiavel aqui
+                        if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly();
+                    }
+                } else {
+                    rc = executarSilencioso(java.util.Arrays.asList(
+                        adb, "-s", TV_IP, "shell", "input", "keyevent",
+                        Integer.toString(keyevent)));
+                }
+                if (rc == 0) {
+                    System.out.println("  [ok]     TV " + rotulo + " (" + TV_IP
+                            + (i > 1 ? ", tentativa " + i : "") + ")");
+                    return;
+                }
+            } catch (Exception e) {
+                // ignora e tenta de novo; so avisa no fim se esgotar
+            }
+            if (i < tentativas) {
+                try { Thread.sleep(TV_RETRY_MS); }
+                catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+            }
+        }
+        System.out.println("  [aviso]  TV nao respondeu ao " + rotulo + " (" + TV_IP
+                + ") apos " + tentativas + " tentativa(s) - verifique a depuracao e o standby de rede");
+    }    
 
     // envia WM_SYSCOMMAND/SC_MONITORPOWER por broadcast (PostMessage, nao SendMessage)
     private static void monSinal(Object[] j, long estado) throws Exception {
