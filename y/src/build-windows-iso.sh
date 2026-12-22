@@ -34,6 +34,10 @@
 #            WINGET=0|1 (1 = winget/App Installer provisionado no 1º boot, padrão 1)
 #            VIRTIO=0|1 (1 = virtio-win-gt-x64.msi offline instalado no 1º boot: viostor/netkvm/... p/ rodar
 #              no QEMU com -device virtio-blk-pci / virtio-net-pci; padrão 1)
+#              Dentro do Windows ficam C:\Windows\System32\install_virtio.cmd (instala/re-arma; o
+#              SetupComplete chama sozinho, ANTES do Chrome) e check_virtio.cmd (confere; errorlevel 0 = ok).
+#              Log: C:\Windows\Setup\Scripts\buildiso-virtio.log. Se o boot em virtio-blk ainda der
+#              INACCESSIBLE_BOOT_DEVICE: boote 1x no controlador antigo com um disco virtio extra plugado.
 #            VERSION_OFICIAL=25H2 / VERSION_RC=26H2 (forçam a versão; vazio = automático)
 #            IGNORE_VERSIONS="26H1" (versões a pular na escolha automática)
 #            BOOTWIM_ALL_SOURCES=auto|1|0 (completa o Setup do boot.wim com tudo de sources/;
@@ -780,38 +784,23 @@ rem ---- menu Novo: Documento de Texto / Bitmap / RTF ----
 echo [buildiso] Corrigindo ShellNew (Novo -^> Documento de Texto)...>>"%LOG%"
 call "%SystemRoot%\Setup\Scripts\fix-shellnew.cmd">>"%LOG%" 2>&1
 
+rem ---- virtio-win (viostor/netkvm/...): permite bootar em virtio-blk no QEMU/Yvm ----
+rem  PRIMEIRO passo pesado, de proposito: em 21/12/2026 um disco foi copiado/desligado durante o
+rem  msiexec do Chrome (que vinha antes) e o virtio nunca chegou a ser instalado.
+rem  Toda a logica mora em System32\install_virtio.cmd (pode ser rodado de novo a mao, e' idempotente);
+rem  System32\check_virtio.cmd confere o resultado. Log proprio: Setup\Scripts\buildiso-virtio.log
+if exist "%SystemRoot%\System32\install_virtio.cmd" (
+  echo [buildiso] Instalando virtio-win: install_virtio.cmd...>>"%LOG%"
+  call "%SystemRoot%\System32\install_virtio.cmd">>"%LOG%" 2>&1
+  echo [buildiso] install_virtio.cmd terminou %DATE% %TIME%>>"%LOG%"
+  if exist "%SystemRoot%\System32\check_virtio.cmd" call "%SystemRoot%\System32\check_virtio.cmd">>"%LOG%" 2>&1
+)
+
 rem ---- Google Chrome (MSI enterprise offline, instala por maquina) ----
 if exist "%SRC%\chrome.msi" (
   echo [buildiso] Instalando Google Chrome...>>"%LOG%"
   msiexec /i "%SRC%\chrome.msi" /qn /norestart>>"%LOG%" 2>&1
-)
-
-rem ---- virtio-win (viostor/netkvm/...): permite bootar em virtio-blk no QEMU ----
-if exist "%SRC%\virtio-win-gt-x64.msi" (
-  echo [buildiso] Instalando virtio-win drivers...>>"%LOG%"
-  msiexec /i "%SRC%\virtio-win-gt-x64.msi" /qn /norestart>>"%LOG%" 2>&1
-)
-rem  O MSI so poe os drivers no DriverStore: o SERVICO viostor (boot-start) so nasce com um disco virtio
-rem  plugado, o que nao ocorre num install em AHCI/VMware. Se nao existe, cria agora (Services + CDD).
-if exist "%SRC%\virtio-system.reg" (
-  sc query viostor >nul 2>&1
-  if errorlevel 1 (
-    echo [buildiso] viostor sem servico; copiando .sys e importando servico + CriticalDeviceDatabase...>>"%LOG%"
-    if not exist "%SystemRoot%\System32\drivers\viostor.sys" copy /y "%SRC%\virtio\viostor.sys" "%SystemRoot%\System32\drivers\viostor.sys">>"%LOG%" 2>&1
-    reg import "%SRC%\virtio-system.reg">>"%LOG%" 2>&1
-  )
-  rem  Quando o PnP instala o viostor de verdade (QEMU com disco virtio, 18/12) o servico fica: Start=0, Tag=64,
-  rem  ImagePath no DriverStore (o do .reg acima aponta p/ System32\drivers e nao tem Tag). Replica isso aqui.
-  for /d %%D in ("%SystemRoot%\System32\DriverStore\FileRepository\viostor.inf_amd64_*") do (
-    echo [buildiso] viostor: ImagePath -^> DriverStore\FileRepository\%%~nxD, Tag=64>>"%LOG%"
-    reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\DriverStore\FileRepository\%%~nxD\viostor.sys" /f>>"%LOG%" 2>&1
-  )
-  reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v Tag /t REG_DWORD /d 64 /f>>"%LOG%" 2>&1
-  rem  Garante boot-start mesmo se algo recriou o servico como DEMAND_START (visto 17/12: Start=3 apos reboot)
-  reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor" /v Start /t REG_DWORD /d 0 /f>>"%LOG%" 2>&1
-  rem  Algo reescreve o servico como DEMAND_START depois do SetupComplete: reforco no 1o logon (RunOnce)
-  reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v "BuildisoViostor" /t REG_SZ /d "cmd /c sc config viostor start= boot ^& sc qc viostor ^>^> %SystemRoot%\Setup\Scripts\buildiso-postinstall.log" /f>>"%LOG%" 2>&1
-  sc qc viostor>>"%LOG%" 2>&1
+  echo [buildiso] Chrome terminou %DATE% %TIME%>>"%LOG%"
 )
 
 rem ---- winget / App Installer ----
@@ -843,6 +832,141 @@ echo [buildiso] SetupComplete concluido %DATE% %TIME%>>"%LOG%"
 endlocal
 exit /b 0
 SETUPC_EOF
+
+  # install_virtio.cmd + check_virtio.cmd -> \Windows\System32 (no PATH: da p/ rodar a mao, inclusive no
+  # Shift+F10 do OOBE). O SetupComplete chama os dois ANTES do Chrome. Motivos (medidos em 22/12/2026 num
+  # Win11 26100 instalado em AHCI e depois bootado em virtio-blk):
+  #  - a gravacao OFFLINE do Services\viostor no hive SYSTEM NAO sobrevive ao Setup (o PagingFiles vazio,
+  #    gravado no mesmo passo, sobrevive; o Services\viostor some) -> o servico tem de nascer no 1o boot;
+  #  - o Windows desarma storage boot-start que nao usou (Services\<drv>\StartOverride 0=3; visto no stornvme)
+  #    -> "Start virou 3 depois do reboot": por isso a tarefa BuildisoVirtioKeep re-arma a cada boot;
+  #  - MSI no DriverStore + Services\viostor Start=0 (so reg import, ImagePath em System32\drivers) deu
+  #    INACCESSIBLE_BOOT_DEVICE no 1o boot em virtio-blk; depois de UM boot em AHCI com um disco virtio
+  #    extra visivel (PnP instalou o dispositivo) o boot em virtio-blk funcionou. O install_virtio.cmd
+  #    deixa o servico como o PnP deixa (ImagePath no DriverStore, Tag, Group, sem StartOverride), mas o
+  #    caso "nunca viu disco virtio" com este .cmd AINDA NAO FOI VALIDADO ponta a ponta.
+  if [ "$VIRTIO" = "1" ]; then
+  cat > "$EXTRAS_DIR/install_virtio.cmd" <<'INSTVIO_EOF'
+@echo off
+rem install_virtio.cmd [/keep]   (buildiso) - rodar como Administrador/SYSTEM. Idempotente.
+rem   sem argumento: instala o virtio-win (MSI offline em Setup\Files), arma viostor/vioscsi como
+rem                  boot-start e agenda a tarefa BuildisoVirtioKeep (re-arma a cada boot).
+rem   /keep        : so re-arma o boot-start (rapido; e' o que a tarefa chama).
+rem   Conferir: check_virtio.cmd     Log: %SystemRoot%\Setup\Scripts\buildiso-virtio.log
+setlocal EnableExtensions
+set "LOG=%SystemRoot%\Setup\Scripts\buildiso-virtio.log"
+set "SRC=%SystemRoot%\Setup\Files"
+set "SVC=HKLM\SYSTEM\CurrentControlSet\Services"
+set "REPO=%SystemRoot%\System32\DriverStore\FileRepository"
+if not exist "%SystemRoot%\Setup\Scripts" mkdir "%SystemRoot%\Setup\Scripts" >nul 2>&1
+net session >nul 2>&1
+if errorlevel 1 goto noadmin
+echo [virtio] ==== install_virtio %* - %DATE% %TIME%>>"%LOG%"
+if /i "%~1"=="/keep" goto keep
+
+rem ---- 1) pacotes de driver no DriverStore (MSI offline; nao precisa de rede nem de dispositivo) ----
+if exist "%REPO%\viostor.inf_amd64_*" goto staged
+if not exist "%SRC%\virtio-win-gt-x64.msi" goto nomsi
+echo [virtio] msiexec virtio-win-gt-x64.msi (log: buildiso-virtio-msi.log)...>>"%LOG%"
+start "" /wait msiexec /i "%SRC%\virtio-win-gt-x64.msi" /qn /norestart /l*v "%SystemRoot%\Setup\Scripts\buildiso-virtio-msi.log"
+echo [virtio] msiexec terminou rc=%errorlevel% - %TIME%>>"%LOG%"
+goto staged
+:nomsi
+echo [virtio] AVISO: %SRC%\virtio-win-gt-x64.msi ausente; sigo so com o viostor embutido.>>"%LOG%"
+:staged
+rem  reforco: se o MSI copiou os arquivos mas nao registrou os pacotes, registra pelo pnputil
+if exist "%REPO%\viostor.inf_amd64_*" goto task
+if not exist "%ProgramFiles%\Virtio-Win" goto task
+echo [virtio] viostor fora do DriverStore; pnputil /add-driver...>>"%LOG%"
+pnputil /add-driver "%ProgramFiles%\Virtio-Win\*.inf" /subdirs /install>>"%LOG%" 2>&1
+
+:task
+rem ---- 2) re-arma a cada boot: o Windows poe StartOverride=3 no storage boot-start que nao usou ----
+schtasks /create /tn "BuildisoVirtioKeep" /tr "\"%SystemRoot%\System32\install_virtio.cmd\" /keep" /sc onstart /delay 0001:00 /ru SYSTEM /rl highest /f>>"%LOG%" 2>&1
+
+:keep
+rem ---- 3) servicos boot-start ----
+call :arm viostor
+call :arm vioscsi
+echo [virtio] fim - %DATE% %TIME%>>"%LOG%"
+endlocal
+exit /b 0
+
+:noadmin
+echo [virtio] ERRO: rode como Administrador.
+endlocal
+exit /b 5
+
+:arm
+set "N=%~1"
+set "DS="
+for /d %%D in ("%REPO%\%N%.inf_amd64_*") do if exist "%%D\%N%.sys" set "DS=%%~nxD"
+reg query "%SVC%\%N%" /v Type >nul 2>&1
+if not errorlevel 1 goto arm_has
+rem  servico ausente: so o viostor e' criado na mao (o vioscsi so interessa se o PnP ja o criou)
+if /i not "%N%"=="viostor" goto arm_end
+if not exist "%SRC%\virtio-system.reg" goto arm_nosvc
+echo [virtio] viostor sem servico: copiando .sys e importando virtio-system.reg>>"%LOG%"
+if not exist "%SystemRoot%\System32\drivers\viostor.sys" if exist "%SRC%\virtio\viostor.sys" copy /y "%SRC%\virtio\viostor.sys" "%SystemRoot%\System32\drivers\viostor.sys">>"%LOG%" 2>&1
+if not exist "%SystemRoot%\System32\drivers\viostor.sys" if defined DS copy /y "%REPO%\%DS%\viostor.sys" "%SystemRoot%\System32\drivers\viostor.sys">>"%LOG%" 2>&1
+reg import "%SRC%\virtio-system.reg">>"%LOG%" 2>&1
+reg query "%SVC%\%N%" /v Type >nul 2>&1
+if errorlevel 1 goto arm_nosvc
+:arm_has
+rem  como o PnP deixa quando instala de verdade: ImagePath no DriverStore, Tag, Group, Start=0
+if defined DS reg add "%SVC%\%N%" /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\DriverStore\FileRepository\%DS%\%N%.sys" /f>>"%LOG%" 2>&1
+reg query "%SVC%\%N%" /v Tag >nul 2>&1
+if errorlevel 1 reg add "%SVC%\%N%" /v Tag /t REG_DWORD /d 64 /f>>"%LOG%" 2>&1
+reg add "%SVC%\%N%" /v Group /t REG_SZ /d "SCSI miniport" /f>>"%LOG%" 2>&1
+reg add "%SVC%\%N%" /v Start /t REG_DWORD /d 0 /f>>"%LOG%" 2>&1
+reg delete "%SVC%\%N%\StartOverride" /f >nul 2>&1
+sc config %N% start= boot >nul 2>&1
+echo [virtio] %N% armado (Start=0, sem StartOverride, DriverStore=%DS%)>>"%LOG%"
+goto arm_end
+:arm_nosvc
+echo [virtio] ERRO: nao consegui criar o servico %N% (falta %SRC%\virtio-system.reg?)>>"%LOG%"
+:arm_end
+goto :eof
+INSTVIO_EOF
+
+  cat > "$EXTRAS_DIR/check_virtio.cmd" <<'CHKVIO_EOF'
+@echo off
+rem check_virtio.cmd   (buildiso) - confere se este Windows esta pronto p/ bootar em virtio-blk.
+rem   Sai com errorlevel = numero de FALHAs (0 = pronto). Consertar: install_virtio.cmd
+setlocal EnableExtensions
+set "SVC=HKLM\SYSTEM\CurrentControlSet\Services"
+set "REPO=%SystemRoot%\System32\DriverStore\FileRepository"
+set /a BAD=0
+echo [check_virtio] %COMPUTERNAME% - %DATE% %TIME%
+echo -- pacotes no DriverStore
+if exist "%REPO%\viostor.inf_amd64_*" (echo    ok    viostor) else (echo    FALHA viostor fora do DriverStore& set /a BAD+=1)
+if exist "%REPO%\netkvm.inf_amd64_*" (echo    ok    netkvm) else (echo    aviso netkvm fora do DriverStore: sem rede virtio)
+if exist "%REPO%\vioscsi.inf_amd64_*" (echo    ok    vioscsi) else (echo    aviso vioscsi fora do DriverStore: sem virtio-scsi)
+echo -- servico viostor
+reg query "%SVC%\viostor" /v Type >nul 2>&1
+if errorlevel 1 (echo    FALHA servico viostor nao existe& set /a BAD+=1& goto dev)
+reg query "%SVC%\viostor" /v Start 2>nul | find "0x0" >nul
+if errorlevel 1 (echo    FALHA Start nao e 0: nao carrega no boot& set /a BAD+=1) else (echo    ok    Start=0, boot-start)
+reg query "%SVC%\viostor\StartOverride" >nul 2>&1
+if errorlevel 1 (echo    ok    sem StartOverride) else (echo    FALHA StartOverride presente: o Windows desarmou o boot-start& set /a BAD+=1)
+set "IMG="
+for /f "tokens=2,*" %%A in ('reg query "%SVC%\viostor" /v ImagePath 2^>nul ^| find /i "ImagePath"') do set "IMG=%%B"
+echo    ImagePath=%IMG%
+set "SYS=0"
+if exist "%SystemRoot%\System32\drivers\viostor.sys" set "SYS=1"
+for /d %%D in ("%REPO%\viostor.inf_amd64_*") do if exist "%%D\viostor.sys" set "SYS=1"
+if "%SYS%"=="1" (echo    ok    viostor.sys presente) else (echo    FALHA viostor.sys ausente& set /a BAD+=1)
+:dev
+echo -- tarefa que re-arma a cada boot
+schtasks /query /tn "BuildisoVirtioKeep" >nul 2>&1
+if errorlevel 1 (echo    aviso BuildisoVirtioKeep ausente: um boot sem disco virtio pode desarmar o viostor) else (echo    ok    BuildisoVirtioKeep)
+echo -- dispositivos virtio vistos agora (vazio = normal em AHCI/VMware)
+pnputil /enum-devices /connected 2>nul | find /i "VEN_1AF4"
+echo.
+if %BAD%==0 (echo [check_virtio] RESULTADO: OK - pronto p/ bootar em virtio-blk) else (echo [check_virtio] RESULTADO: FALHA - %BAD% problema^(s^); rode install_virtio.cmd)
+endlocal & exit /b %BAD%
+CHKVIO_EOF
+  fi
 
   # fix-shellnew.cmd: restaura "Clique direito -> Novo -> Documento de Texto" (e Bitmap /
   # RTF). Em imagens UUP montadas fora do Windows as chaves ShellNew de .txt/.bmp/.rtf
@@ -2560,6 +2684,9 @@ if [ -f "$__wim" ] && [ -f "$__EX/SetupComplete.cmd" ]; then
     [ -f "$__EX/virtio-system-win.reg" ] && echo "add \"$__EX/virtio-system-win.reg\" /Windows/Setup/Files/virtio-system.reg"
     [ -f "$__EX/virtio/viostor.cat" ] && echo "add \"$__EX/virtio/viostor.cat\" /Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/viostor.cat"
     [ -f "$__PL/virtio-win-gt-x64.msi" ] && echo "add \"$__PL/virtio-win-gt-x64.msi\" /Windows/Setup/Files/virtio-win-gt-x64.msi"
+    # install_virtio/check_virtio em System32 (no PATH): o SetupComplete chama; da p/ rodar a mao (Shift+F10)
+    [ -f "$__EX/install_virtio.cmd" ] && echo "add \"$__EX/install_virtio.cmd\" /Windows/System32/install_virtio.cmd"
+    [ -f "$__EX/check_virtio.cmd" ] && echo "add \"$__EX/check_virtio.cmd\" /Windows/System32/check_virtio.cmd"
     if [ -f "$__PL/winget/AppInstaller.msixbundle" ]; then
       echo "add \"$__PL/winget/AppInstaller.msixbundle\" /Windows/Setup/Files/winget/AppInstaller.msixbundle"
       [ -f "$__PL/winget/License.xml" ] && echo "add \"$__PL/winget/License.xml\" /Windows/Setup/Files/winget/License.xml"
