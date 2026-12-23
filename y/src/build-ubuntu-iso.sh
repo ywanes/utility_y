@@ -33,6 +33,28 @@
 # obs4: versoes muito antigas pode nao funcionar, depende do repositorio
 set -euo pipefail
 
+# Lista as suítes de dists/ (saída: linhas href="codinome/"). O archive às vezes
+# responde 403 na listagem; nesse caso usa o espelho do MIT.
+# O espelho serve SÓ para a listagem: Release e pacotes seguem vindo do archive.
+DISTS_URLS="http://archive.ubuntu.com/ubuntu/dists/
+http://mirrors.mit.edu/ubuntu/dists/"
+list_dists() {
+  local u out
+  for u in $DISTS_URLS; do
+    # aceita href="noble/" (Apache) e href="./noble/" (Caddy)
+    out="$(curl -fsSL --connect-timeout 10 -m 30 "$u" 2>/dev/null \
+      | grep -oE 'href="(\./)?[a-z]+/"' \
+      | sed -E 's#href="\./#href="#' | sort -u)" || true
+    if printf '%s\n' "$out" | grep -qE 'href="[a-z]+/"' \
+       && printf '%s\n' "$out" | grep -qvE 'href="(devel|stable|oldstable)/"'; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    echo ">> aviso: $u não listou as suítes." >&2
+  done
+  return 1
+}
+
 # ------------------------------- modo LIST ----------------------------------
 # 'list' mostra as versões do Ubuntu e seus codinomes de DUAS palavras.
 # NÃO precisa de root. Os codinomes de 2 palavras vêm do distro-info-data
@@ -43,13 +65,13 @@ case "${1:-}" in
     _mir="http://archive.ubuntu.com/ubuntu"
     echo
     # suites base (1 palavra) no dists/: tira pockets (-updates/-security/...) e aliases.
-    _suites="$(curl -fsSL "$_mir/dists/" 2>/dev/null \
+    _suites="$(list_dists \
       | grep -oE 'href="[a-z][a-z]+/"' \
       | sed -E 's#href="([a-z]+)/"#\1#' \
       | grep -vE '^(devel|stable|oldstable)$' \
       | sort -u)" || true
     if [ -z "$_suites" ]; then
-      echo "  ERRO: não consegui consultar $_mir/dists/ (sem rede?)."
+      echo "  ERRO: não consegui listar as suítes no archive nem no MIT."
       exit 1
     fi
     # CSV local = fonte do codinome de 2 palavras. Se ele já existe, usamos como está
@@ -144,7 +166,7 @@ case "${1:-}" in
       echo "(ou use 'build-ubuntu-iso.sh list', que consulta o archive ao vivo.)"
       echo
       echo "Suites no archive agora (apenas 1 palavra):"
-      curl -fsSL "http://archive.ubuntu.com/ubuntu/dists/" 2>/dev/null \
+      list_dists \
         | grep -oE 'href="[a-z][a-z]+/"' \
         | sed -E 's#href="([a-z]+)/"#  \1#' \
         | grep -vE '  (devel|stable|oldstable)$' \
@@ -220,7 +242,7 @@ OUT="${OUT:-$(pwd)/ubuntu-${VERSION}-${PROFILE}-amd64.iso}"
 discover_suite() {
   local want="$1" m d ver
   for m in "$MIRROR" "$OLD_MIRROR"; do
-    for d in $(curl -fsSL "$m/dists/" 2>/dev/null \
+    for d in $({ if [ "$m" = "$MIRROR" ]; then list_dists; else curl -fsSL "$m/dists/" 2>/dev/null; fi; } \
                  | grep -oE 'href="[a-z]+/"' \
                  | sed -E 's/.*"([a-z]+)\/".*/\1/' | sort -u); do
       case "$d" in devel|stable|oldstable) continue;; esac
@@ -433,12 +455,12 @@ EOF
     # As do old-releases entram só com INCLUDE_EOL=true (best-effort: nas eras
     # antigas vários pacotes da lista nem existiam; essas suítes são puladas).
     echo ">> Varrendo as suítes do archive principal..." >&2
-    _suites="$(curl -fsSL "$MIRROR/dists/" 2>/dev/null \
+    _suites="$(list_dists \
       | grep -oE 'href="[a-z][a-z]+/"' \
       | sed -E 's#href="([a-z]+)/"#\1#' \
       | grep -vE '^(devel|stable|oldstable)$' \
       | sort -u)" || true
-    [ -n "$_suites" ] || { echo "ERRO: não consegui listar $MIRROR/dists/ (sem rede?)."; exit 1; }
+    [ -n "$_suites" ] || { echo "ERRO: não consegui listar as suítes no archive nem no MIT."; exit 1; }
     for _s in $_suites; do
       run_apt_cmd "$_s" "$MIRROR" "$_s" || echo ">> $_s: falhou; seguindo para a próxima." >&2
     done
