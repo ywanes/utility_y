@@ -32,6 +32,7 @@
 #       qemu -nographic -serial mon:stdio (na entrada nogui e no modo nogui a serial e o console principal)
 # obs7: teclado ABNT2 (br): sudo bash apply-keyboard.sh   (fica na home, na live e no instalado, como o apply-network.sh)
 # obs8: pasta compartilhada com o Windows (Samba): sudo bash apply-smb.sh   (fica na home tambem; precisa de internet)
+# obs9: ping para o Windows (f100::100) a cada 30 min no crontab: bash apply-crontab.sh   (fica na home tambem)
 # obs4: versoes muito antigas pode nao funcionar, depende do repositorio
 set -euo pipefail
 
@@ -930,6 +931,8 @@ Esta e uma imagem LIVE (esta rodando da ISO, ainda nao instalada).
 # sudo bash apply-keyboard.sh
 # compartilhar /share com o Windows (Samba), depois de instalar:
 # sudo bash apply-smb.sh
+# ping para o Windows a cada 30 min no crontab:
+# bash apply-crontab.sh
 # extra apos instalar
 # curl -fsSL "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/config_tap0.sh?$(date +%s)" | bash
 
@@ -1145,6 +1148,40 @@ else
 fi
 APPLYSMB
 chmod +x "$CHROOT/etc/skel/apply-smb.sh"
+
+# ---- apply-crontab.sh na home (~) via /etc/skel -----------------------------
+# Poe no crontab o ping periodico para o Windows (tap0). Fica em ~/apply-crontab.sh na live e no instalado.
+echo ">> Colocando apply-crontab.sh em /etc/skel (vai pra ~)..."
+cat > "$CHROOT/etc/skel/apply-crontab.sh" <<'APPLYCRON'
+#!/usr/bin/env bash
+# Poe no crontab um ping para o Windows a cada 30 minutos: ajuda o Windows e o Linux a se verem pelo tap0.
+#   bash apply-crontab.sh             (nao precisa de sudo; com sudo, vale para o usuario que chamou)
+# Outro endereco:
+#   PING_ADDR=f100::100 bash apply-crontab.sh
+# Nao apaga o que ja existe no crontab e pode rodar de novo sem duplicar. Para tirar: crontab -e
+set -euo pipefail
+
+PING_ADDR="${PING_ADDR:-f100::100}"
+case "$PING_ADDR" in ""|*[!0-9A-Fa-f:]*) echo "ERRO: PING_ADDR invalido: '$PING_ADDR'"; exit 1 ;; esac
+LINE="*/30 * * * * ping6 -c 1 $PING_ADDR > /dev/null 2>&1"
+
+command -v crontab >/dev/null 2>&1 || { echo "ERRO: falta o cron. Instale: sudo apt install cron"; exit 1; }
+command -v ping6 >/dev/null 2>&1 || { echo "ERRO: falta o ping6. Instale: sudo apt install iputils-ping"; exit 1; }
+
+CT=(crontab)
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then CT=(crontab -u "$SUDO_USER"); fi
+
+CUR="$("${CT[@]}" -l 2>/dev/null || true)"
+if printf '%s\n' "$CUR" | grep -qxF -- "$LINE"; then
+  echo "OK. A linha ja estava no crontab; nada mudou."
+else
+  { [ -z "$CUR" ] || printf '%s\n' "$CUR"; printf '%s\n' "$LINE"; } | "${CT[@]}" -
+  echo "OK. Linha adicionada ao crontab:"
+  echo "  $LINE"
+fi
+systemctl is-active --quiet cron || echo "AVISO: o servico cron esta parado. Ligue: sudo systemctl enable --now cron" >&2
+APPLYCRON
+chmod +x "$CHROOT/etc/skel/apply-crontab.sh"
 cleanup; trap - EXIT   # desmonta antes de empacotar o squashfs
 
 # ----------------------------- 5) squashfs -----------------------------------
