@@ -1022,8 +1022,8 @@ chmod +x "$CHROOT/etc/skel/apply-network.sh"
 echo ">> Colocando apply-keyboard.sh em /etc/skel (vai pra ~)..."
 cat > "$CHROOT/etc/skel/apply-keyboard.sh" <<'APPLYKBD'
 #!/usr/bin/env bash
-# Poe o teclado em portugues do Brasil (ABNT2) e deixa salvo para os proximos boots.
-#   sudo bash apply-keyboard.sh        (assim nao precisa da tecla / , que em US sai na tecla ; do ABNT2)
+# Poe o teclado em portugues do Brasil (ABNT2), com ou sem interface grafica.
+#   sudo bash apply-keyboard.sh
 # Outro teclado:
 #   sudo KB_LAYOUT=us KB_MODEL=pc105 bash apply-keyboard.sh
 #   sudo KB_LAYOUT=us KB_MODEL=pc105 KB_VARIANT=intl bash apply-keyboard.sh
@@ -1036,7 +1036,9 @@ KB_MODEL="${KB_MODEL:-abnt2}"
 KB_VARIANT="${KB_VARIANT:-}"
 
 command -v setupcon >/dev/null 2>&1 || {
-  echo "ERRO: falta o setupcon. Instale: apt install keyboard-configuration console-setup kbd"; exit 1; }
+    echo "ERRO: falta o setupcon. Instale: apt install keyboard-configuration console-setup kbd"
+    exit 1
+}
 
 echo ">> Teclado: layout=$KB_LAYOUT modelo=$KB_MODEL variante=${KB_VARIANT:-nenhuma}"
 cat > /etc/default/keyboard <<KBD
@@ -1047,14 +1049,54 @@ XKBOPTIONS=""
 BACKSPACE="guess"
 KBD
 
-# --save-only: guarda o mapa para os proximos boots; --force: aplica ja, sem exigir estar num console
+# Guarda o mapa do console para os proximos boots
 setupcon --save-only || echo "AVISO: o setupcon nao guardou o mapa." >&2
-if setupcon --force; then
-  echo "OK. Teste no console: \\ | / ? ; :"
-else
-  echo "AVISO: salvo, mas nao aplicado agora (por SSH ou serial e normal). Vale no proximo boot." >&2
+
+# GUI: aplica no GNOME de cada usuario com sessao grafica aberta
+FONTE="${KB_LAYOUT}${KB_VARIANT:++$KB_VARIANT}"
+TEM_GUI=0
+
+if command -v loginctl >/dev/null 2>&1; then
+    while read -r sessao _; do
+        [ -n "$sessao" ] || continue
+        tipo="$(loginctl show-session "$sessao" -p Type --value 2>/dev/null)" || continue
+        classe="$(loginctl show-session "$sessao" -p Class --value 2>/dev/null)" || continue
+        case "$tipo" in
+            x11|wayland) ;;
+            *) continue ;;
+        esac
+        [ "$classe" = "user" ] || continue
+
+        TEM_GUI=1
+        usuario="$(loginctl show-session "$sessao" -p Name --value)"
+        uid="$(id -u "$usuario")"
+        casa="$(getent passwd "$usuario" | cut -d: -f6)"
+
+        if runuser -u "$usuario" -- env \
+            HOME="$casa" \
+            XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            gsettings set org.gnome.desktop.input-sources sources "[('xkb', '$FONTE')]" </dev/null
+        then
+            echo "OK (GUI): $FONTE aplicado para $usuario."
+        else
+            echo "AVISO: nao apliquei na GUI de $usuario (nao e GNOME?)." >&2
+        fi
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
 fi
-echo "Na area de trabalho (GNOME), confira tambem em Configuracoes > Teclado."
+
+# Sem GUI: aplica no console agora
+if [ "$TEM_GUI" -eq 0 ]; then
+    if setupcon --force; then
+        echo "OK (console): aplicado."
+    else
+        echo "AVISO: salvo, mas nao aplicado agora (por SSH ou serial e normal). Vale no proximo boot." >&2
+    fi
+else
+    echo "Console de texto: salvo, vale no proximo boot."
+fi
+
+echo "Teste: \\ | / ? ; :"
 APPLYKBD
 chmod +x "$CHROOT/etc/skel/apply-keyboard.sh"
 
