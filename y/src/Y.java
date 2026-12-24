@@ -59726,6 +59726,11 @@ class Vm{
                 }
                 return;
             }
+            case "vhdxCompact": {
+                need(a, 2, "vhdxCompact <arq.vhdx>   (VM desligada)");
+                vhdxCompact(a[1]);
+                return;
+            }
             case "virglTest": {   // 3D, etapa 1: inicia o renderizador (virglrenderer + OpenGL do host) e mostra a placa
                 glLoad();
                 int r = glInit();
@@ -59778,9 +59783,9 @@ class Vm{
     }
 
     // ---------- nomes salvos: c:\tmp\yvm\names\NOME = 1 linha com o comando (y vm -PERFIL ...) ----------
-    final String NAMEDIR = "c:\\tmp\\yvm\\names";
+    final String NAMEDIR = "c:\\config\\yvm\\names";
     final String NAMECMDS = " list gui nogui poweroff help boot fontes installaehd uninstallaehd pctest jittest extracttest acltest e1000test cputest tcgbench irqtest"
-        + " difftest fpntest mmxtest nettest vgatest aehdtest virgltest vhdxcreate vhdxinfo vhdxtoraw vhdxfromraw vhdxread vhdxwrite ";
+        + " difftest fpntest mmxtest nettest vgatest aehdtest virgltest vhdxcreate vhdxinfo vhdxtoraw vhdxfromraw vhdxread vhdxwrite vhdxcompact ";
     String nameSave;        // -nome: nome a gravar quando os discos abrirem sem erro
     String nameLine;
     String vmName;          // nome desta VM no y vm list (-nome NOME ou y vm NOME)
@@ -59912,6 +59917,8 @@ class Vm{
                 -disco arq.vhdx  disco (pode repetir)            -iso arq.iso    CD de instalacao (boota primeiro)
                 -cpu N           numero de CPUs                  -ram X          memoria (ex.: 2G, 4G, 8G)
                 -snapshot        nao grava no disco (mudancas somem ao fechar; temporario em -tmp DIR, padrao c:\\tmp)
+                -trim            o espaco apagado no convidado (Linux: sudo fstrim -av) volta para o host. So com -ctl pv e .vhdx
+                                 dinamico; sem efeito com -snapshot. Ver DISCOS. Faca copia do disco antes de usar a 1a vez.
                 -net pv|e1000|none       placa de rede (NAT: o convidado sai para a internet pelo host)
                 -fwd H:V         porta H do host (127.0.0.1) -> porta V do convidado (pode repetir)
                 -tap [NOME]      liga o convidado a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
@@ -59927,7 +59934,7 @@ class Vm{
                                  Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
-                -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\tmp\\yvm\\names\\NOME; ligar de novo: y vm NOME
+                -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\config\\yvm\\names\\NOME; ligar de novo: y vm NOME
                                  Sem espaco nem - no nome. Caminho relativo e salvo completo. Repetir o nome substitui a linha. Os nomes aparecem no fim do y vm list. Para tirar um, apague o arquivo.
                 -nogui           inicia sem janela (nao usa a parte grafica; mostrar depois: y vm gui PID)
                 -v               mostra os parametros internos e a serial do convidado
@@ -59940,8 +59947,8 @@ class Vm{
                 Usa a biblioteca JNA (c:\\y_lib\\jna-5.14.0.jar; baixada do repositorio utility_y na 1a vez).
             ARQUIVOS FIXOS (VmCache.java)
                 O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em VmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
-                repositorio utility_y (y/utils_exe) para c:\\tmp\\yvm\\VmCache.java e conferido por SHA-256. Sem internet: copie o
-                VmCache.java desta versao para c:\\tmp\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
+                repositorio utility_y (y/utils_exe) para c:\\config\\yvm\\VmCache.java e conferido por SHA-256. Sem internet: copie o
+                VmCache.java desta versao para c:\\config\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
             ACELERADORES DO HOST
                 y vm -accel                  mostra o estado de aehd, haxm e whpx neste computador
                 y vm -accel install_aehd     instala e inicia o driver aehd (exige terminal de administrador);
@@ -59959,7 +59966,7 @@ class Vm{
                 Remover = puxar o cabo: desmonte/ejete o disco dentro do convidado antes.
                 Botao da caixa de ferramentas = tools do convidado (apagado fora dos perfis -windows e -ubuntu):
                     -windows: poe no leitor de CD o instalador dos drivers e do agente; no Windows abra o CD e rode INSTALAR.
-                              O instalador (31 MB) e baixado na 1a vez para c:\\tmp\\yvm e conferido por SHA-256.
+                              O instalador (31 MB) e baixado na 1a vez para c:\\config\\yvm e conferido por SHA-256.
                     -ubuntu:  digita no convidado  sudo apt update && sudo apt install -y spice-vdagent
                               (deixe um terminal aberto com o foco; precisa de rede; teclado do convidado em US).
                 No -script: tools
@@ -60022,6 +60029,9 @@ class Vm{
                 y vm vhdxCreate arq.vhdx TAMANHO   (ex.: 20G; sem sufixo = MB) disco dinamico: o arquivo cresce conforme o uso
                 y vm vhdxCreate arq.vhdx TAMANHO -cheio   arquivo ja do tamanho inteiro
                 y vm vhdxInfo arq.vhdx
+                y vm vhdxCompact arq.vhdx   diminui o arquivo (VM desligada): junta os blocos e corta os vazios do fim
+                Para devolver espaco ao host: ligue a VM com -trim, rode  sudo fstrim -av  no convidado, desligue e rode o vhdxCompact.
+                O bloco do disco tem 32 MB e so e liberado quando esta todo vazio.
             """;
         t.lines().forEach(System.out::println);
     }
@@ -60233,7 +60243,7 @@ class Vm{
         return prev;
     }
 
-    final String TMPDIR = "c:\\tmp\\yvm";
+    final String TMPDIR = "c:\\config\\yvm";
     boolean nativeLoaded;
 
     // Bytes do blob embutido (descomprime se gz)
@@ -68508,9 +68518,12 @@ class Vm{
 
         int bcd(int x) { return ((x / 10) << 4) | (x % 10); }
 
+        // Linux e Android leem o relogio da placa como UTC; o Windows, como hora local. YVM_RTC=utc|local forca
+        final boolean rtcUtc = System.getenv("YVM_RTC") != null ? "utc".equals(System.getenv("YVM_RTC")) : "ubuntu".equals(profile) || "alpine".equals(profile) || "android".equals(profile);
+
         int cmosRead() {
             int i = cmosIdx & 0x7f;
-            java.time.LocalDateTime t = java.time.LocalDateTime.now();
+            java.time.LocalDateTime t = java.time.LocalDateTime.now(rtcUtc ? java.time.ZoneOffset.UTC : java.time.ZoneId.systemDefault());
             switch (i) {
                 case 0: return bcd(t.getSecond());
                 case 2: return bcd(t.getMinute());
@@ -70150,9 +70163,10 @@ class Vm{
                 slotN = slot;
                 pd = new PciDev(0x1AF4, 0x1001, 0x010000, 0, 0);
                 le(pd.cfg).putShort(0x2E, (short) 2);          // subsystem id 2 = block
-                pd.setBar(0, 64, 1);
+                int bl = d.canTrim() ? 128 : 64;               // os campos do descarte passam dos 64 bytes
+                pd.setBar(0, bl, 1);
                 pd.cfg[0x3d] = 1;
-                bar = 0; len = 64; io = true;
+                bar = 0; len = bl; io = true;
                 pci[slot << 3] = pd;
                 barDevs.add(this);
                 String jp = System.getenv("YVM_VBLKLOG");
@@ -70190,7 +70204,7 @@ class Vm{
                 jlog("ANOMALIA " + s);
             }
 
-            int features() { return (1 << 2) | (1 << 6) | (1 << 9) | (disk.ro ? 1 << 5 : 0); }   // SEG_MAX, BLK_SIZE, FLUSH, RO
+            int features() { return (1 << 2) | (1 << 6) | (1 << 9) | (disk.ro ? 1 << 5 : 0) | (disk.canTrim() ? 1 << 13 : 0); }   // SEG_MAX, BLK_SIZE, FLUSH, RO, DISCARD
 
             int reg8(int o) {
                 if (o < 4) return (features() >>> (8 * o)) & 255;
@@ -70199,12 +70213,17 @@ class Vm{
                 if (o == 13) return qsel == 0 ? QS >> 8 : 0;
                 if (o == 18) return status & 255;
                 if (o == 19) { synchronized (lock) { int v = isr; isr = 0; pd.intx = false; updateIntx(); return v; } }
-                if (o >= 20 && o < 52) {
-                    byte[] c = new byte[32];
+                if (o >= 20 && o < 84) {
+                    byte[] c = new byte[64];
                     java.nio.ByteBuffer cb = le(c);
                     cb.putLong(0, disk.size() / 512);
                     cb.putInt(12, QS - 2);          // seg_max
                     cb.putInt(20, 512);             // blk_size
+                    if (disk.canTrim()) {
+                        cb.putInt(36, 1 << 21);     // max_discard_sectors (1 GiB)
+                        cb.putInt(40, 64);          // max_discard_seg
+                        cb.putInt(44, 128);         // discard_sector_alignment (64 KiB)
+                    }
                     return c[o - 20] & 255;
                 }
                 return 0;
@@ -70379,6 +70398,30 @@ class Vm{
                                 done = id.length;
                             }
                             break;
+                        case 11: {       // descarte: lista de {setor u64, quantidade u32, flags u32}
+                            if (!disk.canTrim()) { st = 2; break; }
+                            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                            for (int i = 1; i < ch.size() - 1; i++) {
+                                if (ch.get(i)[1] > 4096 || bo.size() > 4096) throw new RuntimeException("lista de descarte grande demais");
+                                bo.write(gdata(ch.get(i)[0], (int) ch.get(i)[1]));
+                            }
+                            byte[] l = bo.toByteArray();
+                            java.nio.ByteBuffer lb = le(l);
+                            if (l.length == 0 || l.length % 16 != 0) { st = 1; break; }
+                            long cap = disk.size() / 512;
+                            for (int k = 0; k < l.length && st == 0; k += 16) {     // confere tudo antes de descartar qualquer parte
+                                long s0 = lb.getLong(k), ns = lb.getInt(k + 8) & 0xFFFFFFFFL;
+                                if (lb.getInt(k + 12) != 0) st = 2;
+                                else if (s0 < 0 || s0 > cap || ns > cap - s0) st = 1;
+                            }
+                            for (int k = 0; k < l.length && st == 0; k += 16) {
+                                long s0 = lb.getLong(k), ns = lb.getInt(k + 8) & 0xFFFFFFFFL;
+                                if (chk) chkMap.keySet().removeIf(x -> x >= s0 && x < s0 + ns);
+                                disk.discard(s0 * 512, ns * 512);
+                                tot += ns * 512;
+                            }
+                            break;
+                        }
                         default: st = 2; break;
                     }
                 } catch (Exception e) {
@@ -73978,6 +74021,10 @@ class Vm{
             if (a[i].equals("-disco")) {
                 String p = a[i + 1];
                 Blk b = p.toLowerCase().endsWith(".vhdx") ? new BlkVhdx(p, !snap) : new BlkRaw(p, !snap);
+                if (hasArg(a, "-trim")) {
+                    String no = snap ? "sem efeito com -snapshot" : !diskCtl.equals("virtio") ? "so vale com -ctl pv" : !(b instanceof BlkVhdx) ? "so vale para .vhdx" : ((BlkVhdx) b).v.trimOn();
+                    System.out.println("[yvm] trim " + (no == null ? "ligado: " : "DESLIGADO (" + no + "): ") + p);
+                }
                 if (snap) b = new BlkSnap(b, new java.io.File(tmp, id + "_" + (n++) + "_snapshot.dat"));
                 if ("1".equals(System.getenv("YVM_BLKCHK")) || System.getenv("YVM_BLKLOG") != null) b = new BlkChk(b, diskList.size());
                 diskList.add(b);
@@ -74974,6 +75021,23 @@ class Vm{
         }
     }
 
+    // diminui o arquivo com a VM desligada: leva os blocos do fim para os buracos e corta a sobra
+    void vhdxCompact(String path) throws Exception {
+        needFile(path);
+        long pid = diskUser(path);
+        if (pid != 0) throw new RuntimeException("disco em uso pela VM " + pid);
+        // o Windows nao renomeia arquivo aberto por outro programa: e a prova de que ninguem esta usando
+        java.io.File p = new java.io.File(path).getAbsoluteFile(), t = new java.io.File(p.getPath() + ".compactar");
+        if (t.exists()) throw new RuntimeException("ja existe: " + t);
+        if (!p.renameTo(t)) throw new RuntimeException("arquivo em uso ou sem permissao: " + p);
+        if (!t.renameTo(p)) throw new RuntimeException("o disco ficou com o nome " + t + " (renomeie de volta)");
+        try (Vhdx v = new Vhdx(path, true)) {
+            long was = v.fileLen;
+            int n = v.compact();
+            System.out.println("compactado: " + was / MiB + " MB -> " + v.fileLen / MiB + " MB (" + n + " blocos movidos)");
+        }
+    }
+
     // ---------- leitor/escritor VHDX fixo ----------
     // ================= camada de bloco (discos do convidado) =================
     // bloco traduzido (ver Cpu86.tbGen): rip de entrada, bytes do bloco (w/nw/lm) para validar, n = instrucoes (0 = nao traduzivel)
@@ -74993,6 +75057,8 @@ class Vm{
         abstract void write(long pos, byte[] b, int o, int len) throws Exception;
         void flush() throws Exception { }
         void close() throws Exception { }
+        boolean canTrim() { return false; }                          // -trim: aceita descarte
+        void discard(long pos, long len) throws Exception { }        // o conteudo do trecho deixa de importar
     }
 
     class BlkVhdx extends Blk {
@@ -75004,14 +75070,24 @@ class Vm{
             if (ro) throw new RuntimeException("disco somente leitura");
             v.write(pos, b, o, len);
         }
+        boolean canTrim() { return !ro && v.trim; }
+        void discard(long pos, long len) throws Exception { if (!ro) v.discard(pos, len); }
         void flush() throws Exception { if (!ro) v.flush(); }
         void close() throws Exception { v.close(); }
+    }
+
+    // abrir em "rw" criaria um arquivo vazio: disco que nao existe tem de dar erro (\\.\ = dispositivo, isFile nao serve)
+    void needFile(String path) {
+        if (path.startsWith("\\\\.\\")) return;
+        java.io.File p = new java.io.File(path);
+        if (!p.isFile()) throw new RuntimeException("arquivo nao encontrado: " + p.getAbsolutePath());
     }
 
     class BlkRaw extends Blk {
         java.io.RandomAccessFile f;
         long len;
         BlkRaw(String path, boolean rw) throws Exception {
+            needFile(path);
             f = new java.io.RandomAccessFile(path, rw ? "rw" : "r");
             len = f.length();
             ro = !rw;
@@ -75084,6 +75160,13 @@ class Vm{
                 if (rev >= 8) anom("escrita #" + nW + " volta ao conteudo anterior: lba " + (pos / 512) + " setores " + rev + " de " + ns);
             }
             b.write(pos, d, o, len);
+        }
+        boolean canTrim() { return b.canTrim(); }
+        synchronized void discard(long pos, long len) throws Exception {
+            if (jl != null) jl.println(System.currentTimeMillis() + " D lba=" + pos / 512 + " bytes=" + len);
+            long s0 = pos / 512, s1 = (pos + len + 511) / 512;
+            map.keySet().removeIf(x -> x >= s0 && x < s1);
+            b.discard(pos, len);
         }
         synchronized void flush() throws Exception { if (jl != null) { jl.println(System.currentTimeMillis() + " F"); jl.flush(); } b.flush(); }
         void close() throws Exception {
@@ -76373,11 +76456,20 @@ class Vm{
         int curSlot;           // 0 = header em 64K, 1 = header em 128K
         long seq;
         boolean dataGuidDone, dynamic;
+        boolean keepAll;       // LeaveBlocksAllocated: disco criado cheio
+        // -trim: descarte por bloco inteiro. So a BAT muda (8 bytes por bloco) e nenhum bloco vivo e movido com a VM ligada.
+        // O lugar de um bloco liberado so e reusado/cortado DEPOIS do sync da BAT: queda no meio nunca deixa 2 blocos no mesmo lugar.
+        boolean trim;
+        final int TU = 65536;
+        final java.util.HashMap<Integer, java.util.BitSet> dmap = new java.util.HashMap<>();   // bloco -> pedacos de TU descartados e nao regravados
+        final java.util.TreeSet<Long> holes = new java.util.TreeSet<>();                       // lugares livres no arquivo (blockSize cada)
+        final java.util.ArrayList<long[]> fixedExt = new java.util.ArrayList<>();              // {inicio, fim}: regioes e reservas que nao sao blocos vivos
         long batOff, batLen, metaOff, metaLen, logOff;
         int logLen;
 
         Vhdx(String path, boolean rw) throws Exception {
             this.rw = rw;
+            needFile(path);
             f = new java.io.RandomAccessFile(path, rw ? "rw" : "r");
             try {
                 open();
@@ -76442,6 +76534,7 @@ class Vm{
                 long off = rb.getLong(e + 16);
                 long len = rb.getInt(e + 24) & 0xFFFFFFFFL;
                 int req = rb.getInt(e + 28);
+                fixedExt.add(new long[]{off, off + len});
                 if (java.util.Arrays.equals(id, G_REGION_BAT)) { batOff = off; batLen = len; haveBat = true; }
                 else if (java.util.Arrays.equals(id, G_REGION_META)) { metaOff = off; metaLen = len; haveMeta = true; }
                 else if ((req & 1) != 0) throw new RuntimeException("regiao obrigatoria desconhecida: " + guidStr(id));
@@ -76472,6 +76565,7 @@ class Vm{
                 else if ((flags & 4) != 0) throw new RuntimeException("metadata obrigatoria desconhecida: " + guidStr(id));
             }
             if (!fp || !vs || !ls || !ps) throw new RuntimeException("metadata incompleta");
+            keepAll = (fpFlags & 1) != 0;
             if ((fpFlags & 2) != 0) throw new RuntimeException("VHDX diferencial (com pai) nao suportado");
             if (Integer.bitCount(blockSize) != 1 || blockSize < MiB || blockSize > 256 * MiB)
                 throw new RuntimeException("tamanho de bloco invalido: " + blockSize);
@@ -76493,12 +76587,18 @@ class Vm{
                 long off = e & 0xFFFFFFFFFFF00000L;
                 if (state != 6) {   // VHDX dinamico: bloco ausente = zeros; na escrita o bloco e alocado no fim do arquivo (write)
                     if (state == 7) throw new RuntimeException("VHDX com bloco parcial (diferencial) nao suportado");
+                    if (off != 0) fixedExt.add(new long[]{off, off + blockSize});    // lugar ainda reservado: nao reusar
                     dynamic = true; blockOff[(int) i] = 0; continue;
                 }
                 if (off < batOff + batLen || off + blockSize > fileLen)
                     throw new RuntimeException("bloco " + i + " fora do arquivo");
                 blockOff[(int) i] = off;
             }
+            for (long i = ratio; i < entries; i += ratio + 1) {      // mapas de setores (so diferencial usa)
+                long off = bb.getLong((int) (i * 8)) & 0xFFFFFFFFFFF00000L;
+                if (off != 0) fixedExt.add(new long[]{off, off + MiB});
+            }
+            if (logLen != 0) fixedExt.add(new long[]{logOff, logOff + (logLen & 0xFFFFFFFFL)});
 
             if (rw) {
                 // spec: ao abrir para escrita, novo FileWriteGuid
@@ -76524,6 +76624,119 @@ class Vm{
             hdr = h;
         }
 
+        void setBat(int blk, long val) throws Exception {
+            byte[] e = new byte[8];
+            le(e).putLong(0, val);
+            f.seek(batOff + ((long) blk + blk / ratio) * 8);
+            f.write(e);
+        }
+
+        // monta a lista de buracos do arquivo; devolve o fim do ultimo trecho usado, ou -1 se dois trechos se sobrepoem
+        long findHoles() {
+            java.util.ArrayList<long[]> l = new java.util.ArrayList<>(fixedExt);
+            for (long o : blockOff) if (o != 0) l.add(new long[]{o, o + blockSize});
+            l.sort((x, y) -> Long.compare(x[0], y[0]));
+            holes.clear();
+            long p = MiB;
+            for (long[] x : l) {
+                if (x[0] < p) { holes.clear(); return -1; }
+                for (; p + blockSize <= x[0]; p += blockSize) holes.add(p);
+                p = (x[1] + MiB - 1) / MiB * MiB;
+            }
+            return p;
+        }
+
+        // liga o descarte; devolve o motivo quando nao da
+        synchronized String trimOn() throws Exception {
+            if (!rw) return "somente leitura";
+            if (keepAll) return "disco criado cheio";
+            long end = findHoles();
+            if (end < 0) return "blocos sobrepostos no arquivo: confira o disco";
+            setEnd(end);
+            trim = true;
+            return null;
+        }
+
+        void setEnd(long end) throws Exception {
+            end = Math.max(end, 4L * MiB);
+            if (end >= fileLen) return;
+            f.getFD().sync();
+            f.setLength(end);
+            fileLen = end;
+        }
+
+        // corta os buracos do fim do arquivo (chamar so com a BAT ja no disco)
+        void cutTail() throws Exception {
+            long end = fileLen;
+            while (!holes.isEmpty() && holes.last() + blockSize == end) end = holes.pollLast();
+            if (end == fileLen) return;
+            f.setLength(end);
+            fileLen = end;
+        }
+
+        synchronized void discard(long pos, long len) throws Exception {
+            if (!trim || len <= 0) return;
+            if (pos < 0 || len > virtualSize - pos) throw new RuntimeException("descarte fora do disco");
+            java.util.ArrayList<Integer> go = new java.util.ArrayList<>();
+            long end = pos + len;
+            for (long p = pos; p < end; ) {
+                int blk = (int) (p / blockSize);
+                long bs = (long) blk * blockSize, be = Math.min(bs + blockSize, virtualSize), q = Math.min(end, be);
+                int all = (int) ((be - bs + TU - 1) / TU);
+                if (blockOff[blk] != 0) {
+                    // so pedacos inteiros: arredonda para dentro
+                    int x = (int) ((p - bs + TU - 1) / TU), y = q == be ? all : (int) ((q - bs) / TU);
+                    if (x < y) {
+                        java.util.BitSet d = dmap.computeIfAbsent(blk, k -> new java.util.BitSet());
+                        d.set(x, y);
+                        if (d.cardinality() == all) go.add(blk);
+                    }
+                }
+                p = q;
+            }
+            if (go.isEmpty()) return;
+            if (!dataGuidDone) { updateHeader(null, newGuid()); dataGuidDone = true; }
+            java.util.ArrayList<Long> old = new java.util.ArrayList<>();
+            for (int blk : go) {
+                old.add(blockOff[blk]);
+                blockOff[blk] = 0;          // antes de gravar: se a gravacao falhar o lugar so fica perdido, nunca e dividido
+                dmap.remove(blk);
+                setBat(blk, 0);
+            }
+            f.getFD().sync();
+            holes.addAll(old);
+            cutTail();
+        }
+
+        // VM desligada: move o ultimo bloco para o 1o buraco (copia, sync, BAT, sync) ate nao haver buraco antes de bloco
+        synchronized int compact() throws Exception {
+            if (keepAll) throw new RuntimeException("disco criado cheio (-cheio): nao diminui");
+            long end = findHoles();
+            if (end < 0) throw new RuntimeException("blocos sobrepostos no arquivo: nada foi alterado");
+            java.util.TreeMap<Long, Integer> at = new java.util.TreeMap<>();
+            for (int i = 0; i < blockOff.length; i++) if (blockOff[i] != 0) at.put(blockOff[i], i);
+            int n = 0;
+            byte[] buf = new byte[MiB];
+            while (!holes.isEmpty() && !at.isEmpty() && holes.first() < at.lastKey()) {
+                long to = holes.pollFirst(), from = at.lastKey();
+                int blk = at.remove(from);
+                for (int k = 0; k < blockSize; k += MiB) {
+                    f.seek(from + k); f.readFully(buf);
+                    f.seek(to + k); f.write(buf);
+                }
+                f.getFD().sync();
+                setBat(blk, to | 6);
+                f.getFD().sync();
+                blockOff[blk] = to;
+                at.put(to, blk);
+                holes.add(from);
+                if (++n % 32 == 0) System.out.println("movidos " + (long) n * blockSize / MiB + " MB");
+            }
+            setEnd(findHoles());
+            f.getFD().sync();
+            return n;
+        }
+
         synchronized void read(long pos, byte[] b, int o, int len) throws Exception {
             if (pos < 0 || len < 0 || pos + len > virtualSize) throw new RuntimeException("leitura fora do disco");
             while (len > 0) {
@@ -76547,6 +76760,24 @@ class Vm{
                 int blk = (int) (pos / blockSize);
                 int in = (int) (pos % blockSize);
                 int n = Math.min(len, blockSize - in);
+                if (trim) {
+                    java.util.BitSet d = dmap.get(blk);
+                    if (d != null) d.clear(in / TU, (in + n - 1) / TU + 1);
+                }
+                if (blockOff[blk] == 0 && !holes.isEmpty()) {
+                    // -trim: reusa um buraco. Zera, grava, sync e so entao aponta a BAT para ele
+                    long off = holes.pollFirst();
+                    byte[] z = new byte[MiB];
+                    f.seek(off);
+                    for (int k = 0; k < blockSize; k += MiB) f.write(z);
+                    f.seek(off + in);
+                    f.write(b, o, n);
+                    f.getFD().sync();
+                    setBat(blk, off | 6);
+                    blockOff[blk] = off;
+                    pos += n; o += n; len -= n;
+                    continue;
+                }
                 if (blockOff[blk] == 0) {
                     // dinamico: aloca o bloco (zerado) no fim do arquivo, alinhado em 1 MiB; dados primeiro, BAT depois
                     long off = (fileLen + MiB - 1) / MiB * MiB;
@@ -76575,6 +76806,9 @@ class Vm{
         void info() {
             System.out.println("virtual size : " + virtualSize + " (" + (virtualSize / MiB) + " MiB)");
             System.out.println("block size   : " + blockSize);
+            long used = 0;
+            for (long o : blockOff) if (o != 0) used++;
+            System.out.println("tipo         : " + (keepAll ? "cheio" : "dinamico") + ", blocos em uso " + used + " de " + blocks + " (" + used * blockSize / MiB + " MB)");
             System.out.println("logical/phys : " + logical + "/" + physical);
             System.out.println("blocks       : " + blocks + " (chunk ratio " + ratio + ")");
             System.out.println("header slot  : " + curSlot + " seq " + seq);
@@ -77497,7 +77731,7 @@ class Vm{
                     [void]$b64.AppendLine('        StringBuilder sb = new StringBuilder();')
                     [void]$b64.AppendLine('        switch (n) {')
                     # VmCache.java: todos os blobs menos a yvm.dll (nao fazem parte do desenvolvimento continuo). O Vm baixa esse arquivo
-                    # (https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_exe/VmCache.java) para c:\\tmp\\yvm e le os base64 como texto.
+                    # (https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_exe/VmCache.java) para c:\\config\\yvm e le os base64 como texto.
                     # So LF e ASCII, para o SHA-256 nao depender de conversao de fim de linha.
                     $cf = New-Object System.Text.StringBuilder
                     $nl = "`n"
@@ -83426,8 +83660,8 @@ Exemplos...
         Usa a biblioteca JNA (c:\\y_lib\\jna-5.14.0.jar; baixada do repositorio utility_y na 1a vez).
     ARQUIVOS FIXOS (YvmCache.java)
         O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em YvmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
-        repositorio utility_y (y/utils_exe) para c:\\tmp\\yvm\\YvmCache.java e conferido por SHA-256. Sem internet: copie o
-        YvmCache.java desta versao para c:\\tmp\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
+        repositorio utility_y (y/utils_exe) para c:\\config\\yvm\\YvmCache.java e conferido por SHA-256. Sem internet: copie o
+        YvmCache.java desta versao para c:\\config\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
     ACELERADORES DO HOST
         y vm -accel                  mostra o estado de aehd, haxm e whpx neste computador
         y vm -accel install_aehd     instala e inicia o driver aehd (exige terminal de administrador);
@@ -83445,7 +83679,7 @@ Exemplos...
         Remover = puxar o cabo: desmonte/ejete o disco dentro do convidado antes.
         Botao da caixa de ferramentas = tools do convidado (apagado fora dos perfis -windows e -ubuntu):
             -windows: poe no leitor de CD o instalador dos drivers e do agente; no Windows abra o CD e rode INSTALAR.
-                      O instalador (31 MB) e baixado na 1a vez para c:\\tmp\\yvm e conferido por SHA-256.
+                      O instalador (31 MB) e baixado na 1a vez para c:\\config\\yvm e conferido por SHA-256.
             -ubuntu:  digita no convidado  sudo apt update && sudo apt install -y spice-vdagent
                       (deixe um terminal aberto com o foco; precisa de rede; teclado do convidado em US).
         No -script: tools
