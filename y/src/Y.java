@@ -59872,6 +59872,8 @@ class Vm{
                 do convidado acompanha o tamanho da janela (GNOME/Wayland e X11), sem instalar nada. YVM_VGPU=0 volta a VGA comum,
                 YVM_VGPU=1 liga a placa paravirtual em outro perfil.
                 No -windows o desktop tambem acompanha a janela, depois de rodar o INSTALAR do botao da caixa de ferramentas (1 vez).
+                No -android tambem, sem instalar nada: a tela congela uns segundos na troca (para o Android, o monitor sai e volta).
+                Ele ja sobe em 1600x900, ou menos se nao couber no monitor do host.
                 Com a VGA comum, o agente spice-vdagent (ver abaixo, so X11) troca a resolucao; sem ele a tela e so esticada.
                 YVM_WINRES=0 desliga a troca de resolucao. No -script: resize W H  (ex.: resize 1280 800).
             SOM
@@ -69026,6 +69028,7 @@ class Vm{
                 String ge = System.getenv("YVM_VGPU");
                 vgpu = "1".equals(ge) || (!"0".equals(ge) && ("ubuntu".equals(profile) || "android".equals(profile) || ("windows".equals(profile) && !tcg)));
                 if ("windows".equals(profile)) { gW = 1280; gH = 800; }
+                if ("android".equals(profile)) { int[] z = androidSize(); gW = z[0]; gH = z[1]; }
                 bar2Size = vgpu ? 0x8000 : 4096;
                 dev = vgpu ? new PciDev(0x1AF4, 0x1050, 0x030000, 1, 0) : new PciDev(0x1234, 0x1111, 0x030000, 2, 0);
                 dev.setBar(0, vramSize, 8);    // memoria prefetchable 32 bits
@@ -69449,9 +69452,9 @@ class Vm{
                     case 0x100: {    // GET_DISPLAY_INFO
                         resp = new byte[24 + 16 * 24];
                         java.nio.ByteBuffer r = le(resp);
-                        r.putInt(24 + 8, gW); r.putInt(24 + 12, gH); r.putInt(24 + 16, 1);
+                        r.putInt(24 + 8, gW); r.putInt(24 + 12, gH); r.putInt(24 + 16, gOff ? 0 : 1);
                         rt = 0x1101;
-                        if (verbose) System.err.println("[vgpu] display info -> " + gW + "x" + gH);
+                        if (verbose) System.err.println("[vgpu] display info -> " + gW + "x" + gH + (gOff ? " (fora)" : ""));
                         break;
                     }
                     case 0x101: {    // RESOURCE_CREATE_2D {id, formato, w, h}
@@ -69709,6 +69712,7 @@ class Vm{
                 if (!vgpu) return false;
                 w = Math.max(640, Math.min(4096, w & ~1));
                 h = Math.max(480, Math.min(2160, h));
+                if ("android".equals(profile)) return gpuReplug(w & ~7, h);   // o Android arredonda a largura para multiplo de 8
                 synchronized (gl) {
                     gW = w; gH = h;
                     if ((gStatus & 4) == 0) return false;
@@ -69716,6 +69720,43 @@ class Vm{
                 }
                 if (verbose) System.err.println("[vgpu] resize pedido: " + w + "x" + h);
                 gRaise(2, 0);
+                return true;
+            }
+
+            // Android: ele ignora o aviso de tamanho novo, mas refaz o desktop se o monitor "sai" e "volta" com outro tamanho.
+            // Uma troca por vez; pedido que chega no meio dela so atualiza gW/gH, e a thread repete ate o ultimo tamanho valer.
+            volatile boolean gOff;       // monitor "fora": GET_DISPLAY_INFO responde scanout desligado
+            boolean gSwap;               // troca em andamento (sob gl)
+            volatile long gHoldT;        // ate quando a janela segura a ultima imagem (o convidado fica sem scanout na troca)
+            final long GOFFMS = 1000, GSETTLEMS = 1500;
+            boolean gHold() { return gScan == null && System.nanoTime() < gHoldT; }
+            boolean gpuReplug(int w, int h) {
+                synchronized (gl) {
+                    androidSz = new int[]{w, h};      // o convidado que reiniciar ja sobe neste tamanho
+                    boolean same = gW == w && gH == h;
+                    gW = w; gH = h;
+                    if ((gStatus & 4) == 0) return false;
+                    if (same || gSwap) return true;
+                    gSwap = true;
+                }
+                if (verbose) System.err.println("[vgpu] resize pedido: " + w + "x" + h + " (monitor sai e volta)");
+                Thread t = new Thread(() -> {
+                    try {
+                        while (true) {
+                            int sw, sh;
+                            synchronized (gl) { gOff = true; gEvents |= 1; gHoldT = System.nanoTime() + 10000000000L; }
+                            gRaise(2, 0);
+                            Thread.sleep(GOFFMS);
+                            synchronized (gl) { gOff = false; if (stopping || (gStatus & 4) == 0) return; sw = gW; sh = gH; gEvents |= 1; }
+                            gRaise(2, 0);
+                            Thread.sleep(GSETTLEMS);
+                            synchronized (gl) { if (stopping || (gStatus & 4) == 0 || (gW == sw && gH == sh)) return; }
+                        }
+                    } catch (Throwable e) { /* VM fechando */
+                    } finally { synchronized (gl) { gOff = false; gSwap = false; } }
+                }, "yvm-monitor");
+                t.setDaemon(true);
+                t.start();
                 return true;
             }
 
@@ -72777,6 +72818,7 @@ class Vm{
         java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old) {
             java.awt.image.BufferedImage gi = vga.gpuGrab(old);
             if (gi != null) return gi;
+            if (vga.gHold()) return old;
             int[] m = vga.mode();
             if (m[0] == 0 || m[1] < 1 || m[2] < 1) return null;
             int w = m[1], h = m[2], bpp = m[3], stride = m[4];
@@ -75695,6 +75737,19 @@ class Vm{
     Nat nat;                        // rede NAT (sobrevive ao reset); null = sem placa de rede
     Tap tap;                        // rede TAP (-tap; sobrevive ao reset); quando existe, nat e null
     String netModel = "none";       // virtio | e1000 | none
+    // tela inicial do Android: a maior destas que cabe na area util do monitor do host (janela em 43,27 + barra de 30)
+    volatile int[] androidSz;          // ultimo tamanho pedido pela janela (sobrevive ao reset)
+    int[] androidSize() {
+        if (androidSz != null) return androidSz;
+        int[][] z = {{1600, 900}, {1360, 768}, {1280, 720}};
+        try {
+            if (java.awt.GraphicsEnvironment.isHeadless()) return z[0];
+            java.awt.Rectangle b = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+            for (int[] k : z) if (k[0] + 43 <= b.width && k[1] + 57 <= b.height) return k;
+        } catch (Throwable t) { return z[0]; }   // sem tela no host
+        return new int[]{1024, 768};
+    }
+
     volatile boolean sndMute;          // som calado pelo botao da barra (o convidado continua tocando; so o host nao ouve)
     volatile boolean netLink = true;   // cabo de rede ligado (botao da barra / "cabo on|off" do script); sobrevive ao reset
     // liga/desliga o cabo de rede do convidado. false = VM sem placa de rede
