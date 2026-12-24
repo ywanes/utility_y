@@ -588,7 +588,7 @@ then
       apt update
   fi
 else
-  sudo su
+  sudo env PWD="$PWD" bash
 fi
 EOF
 chmod 777 /opt/.u

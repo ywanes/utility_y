@@ -59943,8 +59943,11 @@ class Vm{
                 y vm list        lista as VMs ligadas neste host: PID, nome salvo, tela (gui/nogui), perfil, CPUs, RAM, discos; no fim, os nomes salvos
                 y vm nogui PID   esconde a janela da VM (ela continua rodando)
                 y vm gui PID     mostra a janela de novo, no mesmo tamanho e posicao (iniciada com -nogui: tela padrao)
+                                 VM ligada por outro usuario ou pelo SYSTEM: a janela abre na sua tela. Cada VM tem uma tela por vez: ela some
+                                 de onde estava. Ali o X so fecha a janela (a VM continua) e o som do convidado nao e transmitido.
                 y vm poweroff PID   desliga o convidado de forma limpa (botao de energia ACPI, como o da janela)
                 Cada VM abre o pipe \\\\.\\pipe\\yvmPID, que so aceita clientes deste computador (recusa acesso pela rede).
+                Qualquer usuario logado neste computador pode listar, abrir a tela e desligar as VMs. ISO, HD e arquivos arrastados abrem com os direitos dele.
                 Usa a biblioteca JNA (c:\\y_lib\\jna-5.14.0.jar; baixada do repositorio utility_y na 1a vez).
             ARQUIVOS FIXOS (VmCache.java)
                 O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em VmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
@@ -70929,14 +70932,21 @@ class Vm{
 
             void xwalk(java.io.File f, String name, java.util.ArrayList<Object[]> l) {
                 if (f.isDirectory()) { java.io.File[] k = f.listFiles(); if (k != null) for (java.io.File c : k) xwalk(c, name + "/" + c.getName(), l); }
-                else if (f.isFile()) l.add(new Object[]{f, name});
+                else if (f.isFile()) l.add(new Object[]{f, name, null});
             }
 
             // devolve o n. de arquivos enfileirados, ou -1 se o agente nao esta conectado
-            int sendFiles(java.util.List<java.io.File> roots) {
+            int sendFiles(java.util.List<java.io.File> roots) { return sendFiles(roots, false); }
+            // open = abre ja cada arquivo, com os direitos de quem chamou (a thread de envio roda com os da VM)
+            int sendFiles(java.util.List<java.io.File> roots, boolean open) {
                 if (!gOpen || !caps) return -1;
                 java.util.ArrayList<Object[]> l = new java.util.ArrayList<>();
                 for (java.io.File r : roots) xwalk(r, r.getName(), l);
+                if (open) for (java.util.Iterator<Object[]> it = l.iterator(); it.hasNext(); ) {
+                    Object[] o = it.next();
+                    try { o[2] = new java.io.FileInputStream((java.io.File) o[0]); }
+                    catch (java.io.IOException e) { it.remove(); System.out.println("[yvm] arquivo NAO enviado: " + o[1] + " (sem permissao de leitura)"); }
+                }
                 synchronized (xl) {
                     xq.addAll(l);
                     if (!l.isEmpty() && (xth == null || !xth.isAlive())) { xth = new Thread(this::xwork, "vdagent-xfer"); xth.setDaemon(true); xth.start(); }
@@ -70976,7 +70986,7 @@ class Vm{
                         long t0 = System.nanoTime();
                         if (st == 0) {
                             if (size == 0) { byte[] m = new byte[12]; le(m).putInt(0, id); sendMsg(12, m); wake(); }   // arquivo vazio: o agente so fecha ao receber um DATA de 0 bytes
-                            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                            try (java.io.FileInputStream in = o[2] != null ? (java.io.FileInputStream) o[2] : new java.io.FileInputStream(f)) {
                                 byte[] buf = new byte[65536];
                                 while (left > 0) {
                                     int n = in.read(buf, 0, (int) Math.min(buf.length, left));
@@ -70993,6 +71003,7 @@ class Vm{
                             if (left > 0 && !xst.containsKey(id)) { byte[] c = new byte[8]; le(c).putInt(0, id); le(c).putInt(4, 1); sendMsg(11, c); wake(); st = 2; }   // nao deu para ler tudo no host: cancela
                             else st = xwait(id, 60000);
                         }
+                        if (o[2] != null) try { ((java.io.FileInputStream) o[2]).close(); } catch (java.io.IOException e) { /* ja fechado */ }
                         if (st == 3) { ok++; xOk++; if (verbose) System.err.println("[xfer] ok: " + nm + " (" + size + " bytes, " + (System.nanoTime() - t0) / 1000000 + " ms)"); }
                         else {
                             bad++; xBad++;
@@ -73298,8 +73309,493 @@ class Vm{
         return e;
     }
 
-    // janela AWT: mostra a VRAM (30 fps), teclado e mouse PS/2; fechar a janela desliga a VM na hora
-    java.awt.Frame openWindow(Pc[] ph, String selftest) throws Exception {
+    // ---- a VM vista pela janela: na propria VM (TelaLocal) ou pelo pipe, na sessao de outro usuario (TelaPipe) ----
+    // estado mostrado na barra; vai como 1 linha chave=valor pelo pipe
+    class TelaSt {
+        boolean net, link, snd, mute, cd, tools, busy, rz;   // rz = o convidado aceita trocar de resolucao
+        String iso, prof = "";
+        String[] hds = {};
+        String text() {
+            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz
+                + "\tiso=" + (iso == null ? "" : iso) + "\tprof=" + prof + "\thds=" + String.join("|", hds);
+        }
+        TelaSt from(String s) {
+            java.util.HashMap<String, String> m = ctlMap(s);
+            java.util.function.Predicate<String> b = k -> "true".equals(m.get(k));
+            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz");
+            iso = m.getOrDefault("iso", "").isEmpty() ? null : m.get("iso");
+            prof = m.getOrDefault("prof", "");
+            hds = m.getOrDefault("hds", "").isEmpty() ? new String[0] : m.get("hds").split("\\|");
+            return this;
+        }
+    }
+
+    abstract class Tela {
+        volatile java.util.function.Consumer<String> msg = s -> { };   // aviso para o titulo da janela
+        boolean remota;
+        abstract long pid();
+        abstract TelaSt st();
+        abstract java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old);
+        abstract void key(int vk, int loc, boolean down);
+        abstract void mouse(int dx, int dy, int dz, int buttons);
+        abstract boolean resize(int w, int h);          // pede a resolucao ao convidado; true = ele aceita trocar
+        abstract void cmd(String c, String arg);        // botoes da barra (ver telaCmd)
+        abstract void clip();                           // a janela ganhou o foco: o texto copiado no host vai para o convidado
+        abstract void paste();
+        abstract boolean files(java.util.List<java.io.File> l);
+        abstract void close();                          // X da janela
+    }
+
+    TelaSt telaSt(Pc p) {
+        TelaSt s = new TelaSt();
+        s.net = !netModel.equals("none") && (nat != null || tap != null);
+        s.link = netLink;
+        s.snd = p != null && p.hda != null;
+        s.mute = sndMute;
+        s.cd = p != null && p.cdAhci != null;
+        s.tools = toolsHas();
+        s.busy = toolsBusy;
+        s.iso = cdPath;
+        s.prof = profile == null ? "" : profile;
+        synchronized (hotDisks) { s.hds = new String[hotDisks.size()]; for (int i = 0; i < s.hds.length; i++) s.hds[i] = (String) hotDisks.get(i)[0]; }
+        return s;
+    }
+
+    boolean telaResize(Pc p, int w, int h) {
+        if (p == null) return false;
+        boolean r = p.vser != null && p.vser.setRes(w, h);
+        return p.vga.gpuResize(w, h) | r;
+    }
+
+    // botoes da barra: energia, cabo, som, cad, tools, hd CAMINHO, hdoff CAMINHO, iso CAMINHO ("" = tira a midia)
+    void telaCmd(Pc[] ph, String c, String arg, java.util.function.Consumer<String> msg) {
+        Pc p = ph[0];
+        String er = null;
+        switch (c) {
+            case "energia": {
+                if (p == null) return;
+                boolean ok = p.powerButton();
+                msg.accept(ok ? "desligando o convidado..." : "o convidado ainda nao escuta o Power Off");
+                System.out.println("[yvm] Power Off: " + (ok ? "botao de energia ACPI enviado" : "convidado sem ACPI ativo"));
+                return;
+            }
+            case "cabo": netCable(p, !netLink); return;
+            case "som": if (p != null && p.hda != null) { sndMute = !sndMute; System.out.println("[yvm] som " + (sndMute ? "calado" : "ligado")); } return;
+            case "cad": {
+                Thread ct = new Thread(() -> { try { ctrlAltDel(ph[0]); System.out.println("[yvm] Ctrl+Alt+Del enviado ao convidado"); } catch (InterruptedException x) { /* fim */ } }, "yvm-cad");
+                ct.setDaemon(true);
+                ct.start();
+                return;
+            }
+            case "tools": {
+                synchronized (hotDisks) { if (!toolsHas() || toolsBusy) return; toolsBusy = true; }
+                Thread tt = new Thread(() -> {      // fora da thread da janela: pode baixar o instalador (31 MB) ou digitar no convidado
+                    String m;
+                    try { m = toolsRun(ph[0]); } catch (Throwable t) { m = "erro: " + t.getMessage(); }
+                    toolsBusy = false;
+                    System.out.println("[yvm] tools: " + m);
+                    msg.accept("tools: " + m);
+                    Runnable rp = barRepaint;
+                    if (rp != null) rp.run();
+                }, "yvm-tools");
+                tt.setDaemon(true);
+                tt.start();
+                return;
+            }
+            case "hd": er = hdAdd(p, arg); break;
+            case "hdoff": er = hdDel(p, arg); break;
+            case "iso": er = cdSet(p, arg.isEmpty() ? null : arg); break;
+            default: return;
+        }
+        if (er != null) { System.out.println("[yvm] " + (c.equals("iso") ? "iso: " : "hd: ") + er); msg.accept(er); }
+    }
+
+    class TelaLocal extends Tela {
+        final Pc[] ph;
+        TelaLocal(Pc[] ph) { this.ph = ph; }
+        long pid() { return ProcessHandle.current().pid(); }
+        TelaSt st() { return telaSt(ph[0]); }
+        java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old) { Pc p = ph[0]; return p == null ? null : p.grab(old); }
+        void key(int vk, int loc, boolean down) { Pc p = ph[0]; if (p != null) p.keyEvent(vk, loc, down); }
+        void mouse(int dx, int dy, int dz, int buttons) { Pc p = ph[0]; if (p != null) p.mouseEvent(dx, dy, dz, buttons); }
+        boolean resize(int w, int h) { return telaResize(ph[0], w, h); }
+        void cmd(String c, String arg) { telaCmd(ph, c, arg, msg); }
+        void clip() { Pc p = ph[0]; if (p != null && p.vser != null) p.vser.hostClip(); }
+        void paste() { pasteKeys(ph); }
+        boolean files(java.util.List<java.io.File> l) { Pc p = ph[0]; return p != null && p.vser != null && p.vser.sendFiles(l) >= 0; }
+        void close() { winDone = true; Pc p = ph[0]; if (p != null) p.stop("janela fechada"); }
+    }
+
+    // ---- tela em outra sessao do Windows (outro usuario logado, ou VM ligada pelo SYSTEM/servico) ----
+    // Uma janela nao aparece em outra sessao: o "gui PID" pede a tela (comando "tela" do pipe yvmPID) e a VM cria um pipe so para ele,
+    // yvmtela<PID>-<aleatorio>. A VM tem uma tela por vez: a nova assume e a anterior fecha (telaCli). O visor pergunta e a VM responde,
+    // sempre nessa ordem (pipe sincrono: ler e escrever ao mesmo tempo no mesmo handle travaria).
+    // Pedido: int tamanho + operacoes {1 tecla, 2 mouse, 3 tamanho, 4 texto copiado, 5 botao, 6 quer imagem, 7 colar, 8 arquivos}.
+    // Resposta: int tamanho + fim? (1 + motivo) | estado ("" = igual) | avisos | texto do convidado | largura, altura e trechos mudados.
+    final Object telaLk = new Object();
+    volatile TelaCli telaCli;         // quem esta com a tela em outra sessao (null = ninguem)
+    final int TELAMAX = 8 * MiB;      // maior pedido aceito
+
+    // encerra o visor remoto (a tela vai para outro lugar ou foi escondida)
+    void telaKick(String why) {
+        synchronized (telaLk) { TelaCli c = telaCli; telaCli = null; if (c != null) c.end = why; }
+    }
+
+    // SECURITY_ATTRIBUTES dos pipes: SYSTEM e Administradores (tudo); quem ligou a VM e qualquer usuario logado neste PC (ler/escrever).
+    // null = nao deu para montar: fica a ACL padrao do Windows
+    byte[] pipeSa(Jna j) {
+        try {
+            Class<?> nt = Class.forName("com.sun.security.auth.module.NTSystem");
+            String sid = (String) nt.getMethod("getUserSID").invoke(nt.getDeclaredConstructor().newInstance());
+            long[] psd = new long[1];
+            if (sid != null && sid.matches("S-[0-9-]+") && j.callInt(j.func(j.lib("advapi32"), "ConvertStringSecurityDescriptorToSecurityDescriptorA"),
+                    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;" + sid + ")", 1, psd, null) != 0 && psd[0] != 0) {
+                byte[] sa = new byte[24];   // SECURITY_ATTRIBUTES de 64 bits: nLength, lpSecurityDescriptor, bInheritHandle
+                sa[0] = 24;
+                for (int i = 0; i < 8; i++) sa[8 + i] = (byte) (psd[0] >>> (8 * i));
+                return sa;
+            }
+        } catch (Throwable t) { /* fica a padrao */ }
+        return null;
+    }
+
+    // comando "tela": quem pediu esta na sessao da VM = mostra a janela normal; senao abre o pipe da tela e devolve o nome dele
+    String telaAsk(long ctl, String user) throws Exception {
+        Jna j = jna;
+        Object k32 = j.lib("kernel32");
+        int[] cs = {-1}, me = {-2};
+        boolean ok = j.callInt(j.func(k32, "GetNamedPipeClientSessionId"), ctl, cs) != 0
+            && j.callInt(j.func(k32, "ProcessIdToSessionId"), (int) ProcessHandle.current().pid(), me) != 0;
+        if (!ok || cs[0] == me[0]) return ctlCmd("gui", ctl);
+        if (!ctlWin) return "erro\tVM sem janela (-shot)";
+        if (winPh == null || winDone) return "erro\tVM encerrando";
+        user = user.replaceAll("[^\\p{L}0-9 _.-]", "");
+        TelaCli c = new TelaCli(j, user.isEmpty() ? "outro usuario" : user.length() > 40 ? user.substring(0, 40) : user);
+        Thread t = new Thread(c, "yvm-tela");
+        t.setDaemon(true);
+        t.start();
+        return "ok\tpipe=" + c.name;
+    }
+
+    // lado da VM: 1 visor
+    class TelaCli implements Runnable {
+        final Jna j;
+        final Object fRead, fWrite;
+        final String user, name;
+        final long h;
+        volatile String end;            // motivo para fechar o visor; null = esta com a tela
+        volatile String clipHost;       // texto copiado na sessao do visor
+        volatile String clipGuest;      // texto copiado no convidado, para o visor
+        final java.util.concurrent.ConcurrentLinkedQueue<String> msgs = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        final java.util.HashSet<Long> down = new java.util.HashSet<>();
+        boolean rz;
+        java.awt.image.BufferedImage img;
+        int[] prev;
+        int pw, phh;
+
+        TelaCli(Jna j, String user) {
+            this.j = j;
+            this.user = user;
+            Object k32 = j.lib("kernel32");
+            fRead = j.func(k32, "ReadFile"); fWrite = j.func(k32, "WriteFile");
+            name = "yvmtela" + ProcessHandle.current().pid() + "-" + Long.toHexString(new java.security.SecureRandom().nextLong());
+            // como no ctlLoop: 1 instancia, a 1a, so clientes deste PC; sem espera ate o visor conectar
+            h = j.callLong(j.func(k32, "CreateNamedPipeA"), "\\\\.\\pipe\\" + name, 0x00080003, 0x00000009, 1, 4 * MiB, 65536, 0, pipeSa(j));
+            if (h == -1L || h == 0) throw new RuntimeException("CreateNamedPipe erro " + j.lastError());
+        }
+
+        void rd(byte[] b, int n) throws java.io.IOException {
+            int[] got = new int[1];
+            for (int o = 0; o < n; o += got[0]) {
+                byte[] t = o == 0 && b.length == n ? b : new byte[n - o];
+                if (j.callInt(fRead, h, t, t.length, got, null) == 0 || got[0] <= 0) throw new java.io.EOFException();
+                if (t != b) System.arraycopy(t, 0, b, o, got[0]);
+            }
+        }
+
+        void wr(byte[] b, int n) throws java.io.IOException {
+            int[] got = new int[1];
+            for (int o = 0; o < n; o += got[0]) {
+                byte[] t = o == 0 && n <= MiB ? b : java.util.Arrays.copyOfRange(b, o, Math.min(n, o + MiB));
+                if (j.callInt(fWrite, h, t, Math.min(t.length, n - o), got, null) == 0 || got[0] <= 0) throw new java.io.EOFException();
+            }
+        }
+
+        // roda com os direitos de quem esta no visor (nao os da VM, que pode ser SYSTEM): ele so abre os arquivos que ja poderia abrir
+        void asUser(Runnable r) {
+            Object k = j.lib("advapi32");
+            if (j.callInt(j.func(k, "ImpersonateNamedPipeClient"), h) == 0) { msgs.add("nao foi possivel conferir a permissao do usuario"); return; }
+            try { r.run(); }
+            finally { if (j.callInt(j.func(k, "RevertToSelf")) == 0) { end = "erro de permissao"; throw new IllegalStateException("RevertToSelf erro " + j.lastError()); } }
+        }
+
+        void take() {
+            for (int i = 0; i < 100 && !noGui && winShow == null && !winDone; i++) try { Thread.sleep(50); } catch (InterruptedException e) { return; }
+            synchronized (telaLk) { telaKick("tela aberta por " + user); telaCli = this; }
+            java.util.function.Function<Boolean, String> f = winShow;
+            java.awt.Frame w = winFr;
+            if (f != null && w != null && w.isVisible()) f.apply(false);
+            System.out.println("[yvm] tela aberta por " + user);
+        }
+
+        void ops(java.io.DataInputStream in, Pc[] ph) throws java.io.IOException {
+            Pc p = ph[0];
+            switch (in.readByte()) {
+                case 1: {
+                    int vk = in.readInt(), loc = in.readInt();
+                    boolean dn = in.readBoolean();
+                    long k = ((long) loc << 32) | (vk & 0xFFFFFFFFL);
+                    if (dn) down.add(k); else down.remove(k);
+                    if (p != null) p.keyEvent(vk, loc, dn);
+                    break;
+                }
+                case 2: { int dx = in.readInt(), dy = in.readInt(), dz = in.readInt(), b = in.readInt(); if (p != null) p.mouseEvent(dx, dy, dz, b); break; }
+                case 3: { int w = in.readInt(), hh = in.readInt(); rz = telaResize(p, w, hh); break; }
+                case 4: clipHost = txt(in); if (p != null && p.vser != null) p.vser.hostClip(); break;
+                case 5: {
+                    String c = in.readUTF(), a = txt(in);
+                    if ((c.equals("hd") || c.equals("iso")) && !a.isEmpty()) asUser(() -> telaCmd(ph, c, a, msgs::add));
+                    else telaCmd(ph, c, a, msgs::add);
+                    break;
+                }
+                case 6: want = true; break;
+                case 7: pasteKeys(ph); break;
+                case 8: {
+                    java.util.ArrayList<java.io.File> l = new java.util.ArrayList<>();
+                    for (String s : txt(in).split("\n")) if (!s.isEmpty()) l.add(new java.io.File(s));
+                    asUser(() -> { if (p == null || p.vser == null || p.vser.sendFiles(l, true) < 0) msgs.add("arquivos nao enviados: agente spice-vdagent nao conectado no convidado"); });
+                    break;
+                }
+                default: throw new java.io.IOException("pedido invalido");
+            }
+        }
+        boolean want;
+
+        String txt(java.io.DataInputStream in) throws java.io.IOException {
+            int n = in.readInt();
+            if (n < 0 || n > in.available()) throw new java.io.IOException("pedido invalido");
+            byte[] b = new byte[n];
+            in.readFully(b);
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        // trechos mudados desde a ultima imagem: {y, x, n, n pixels} (inteiros little-endian). null = nada mudou
+        java.nio.ByteBuffer diff(int[] px, int w, int hh) {
+            boolean all = prev == null || pw != w || phh != hh;
+            java.nio.ByteBuffer o = null;
+            for (int y = 0; y < hh; y++) {
+                int a = y * w, x0 = all ? 0 : java.util.Arrays.mismatch(px, a, a + w, prev, a, a + w), x1 = w;
+                if (x0 < 0) continue;
+                if (!all) while (px[a + x1 - 1] == prev[a + x1 - 1]) x1--;
+                if (o == null) o = java.nio.ByteBuffer.allocate((hh - y) * (12 + 4 * w)).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                o.putInt(y); o.putInt(x0); o.putInt(x1 - x0);
+                o.asIntBuffer().put(px, a + x0, x1 - x0);
+                o.position(o.position() + 4 * (x1 - x0));
+            }
+            if (all) { prev = px.clone(); pw = w; phh = hh; }
+            else if (o != null) System.arraycopy(px, 0, prev, 0, px.length);
+            return o;
+        }
+
+        public void run() {
+            try {
+                Object k32 = j.lib("kernel32"), fConn = j.func(k32, "ConnectNamedPipe");
+                long lim = System.nanoTime() + 15000000000L;
+                while (true) {
+                    if (j.callInt(fConn, h, null) == 0 && j.lastError() == 535) break;
+                    if (System.nanoTime() > lim || winDone) return;
+                    Thread.sleep(20);
+                }
+                if (j.callInt(j.func(k32, "SetNamedPipeHandleState"), h, new int[]{0}, null, null) == 0) return;   // daqui em diante, com espera
+                take();
+                byte[] hd = new byte[4];
+                String last = "";
+                while (true) {
+                    rd(hd, 4);
+                    int n = java.nio.ByteBuffer.wrap(hd).getInt();
+                    if (n < 0 || n > TELAMAX) return;
+                    byte[] b = new byte[n];
+                    rd(b, n);
+                    Pc[] ph = winPh;
+                    java.io.DataInputStream in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(b));
+                    want = false;
+                    while (end == null && !winDone && ph != null && in.available() > 0) ops(in, ph);
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                    java.io.DataOutputStream o = new java.io.DataOutputStream(bo);
+                    o.writeInt(0);
+                    String e = end != null ? end : winDone || ph == null ? "VM encerrada" : null;
+                    o.writeBoolean(e != null);
+                    if (e != null) {
+                        o.writeUTF(e);
+                        byte[] r = bo.toByteArray();
+                        java.nio.ByteBuffer.wrap(r).putInt(0, r.length - 4);
+                        wr(r, r.length);
+                        j.callInt(j.func(k32, "FlushFileBuffers"), h);   // o visor ler antes de fechar
+                        return;
+                    }
+                    TelaSt s = telaSt(ph[0]);
+                    s.rz = rz;
+                    String t = s.text();
+                    o.writeUTF(t.equals(last) ? "" : t);
+                    last = t;
+                    for (String m; (m = msgs.poll()) != null; ) { o.writeBoolean(true); o.writeUTF(m.length() > 500 ? m.substring(0, 500) : m); }
+                    o.writeBoolean(false);
+                    String cg = clipGuest;
+                    clipGuest = null;
+                    byte[] cb = cg == null ? null : cg.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    o.writeInt(cb == null ? -1 : cb.length);
+                    if (cb != null) o.write(cb);
+                    java.nio.ByteBuffer px = null;
+                    if (want && ph[0] != null) {
+                        java.awt.image.BufferedImage im = ph[0].grab(img);
+                        if (im != null) { img = im; px = diff(((java.awt.image.DataBufferInt) im.getRaster().getDataBuffer()).getData(), im.getWidth(), im.getHeight()); }
+                    }
+                    o.writeInt(px == null ? 0 : pw);
+                    o.writeInt(px == null ? 0 : phh);
+                    byte[] r = bo.toByteArray();
+                    int pn = px == null ? 0 : px.position();
+                    java.nio.ByteBuffer.wrap(r).putInt(0, r.length - 4 + pn);
+                    wr(r, r.length);
+                    if (pn > 0) wr(px.array(), pn);
+                }
+            } catch (java.io.IOException e) { /* o visor fechou */
+            } catch (Throwable e) { System.err.println("[yvm] tela de " + user + ": " + e); }
+            finally {
+                boolean mine;
+                synchronized (telaLk) { mine = telaCli == this; if (mine) telaCli = null; }
+                Pc[] ph = winPh;
+                Pc p = ph == null ? null : ph[0];
+                if (p != null) { for (long k : down) p.keyEvent((int) k, (int) (k >>> 32), false); p.mouseEvent(0, 0, 0, 0); }   // nada fica preso no convidado
+                if (mine) System.out.println("[yvm] tela de " + user + " fechada; para voltar: y vm gui " + ProcessHandle.current().pid());
+                Object k32 = j.lib("kernel32");
+                j.callInt(j.func(k32, "DisconnectNamedPipe"), h);
+                j.callInt(j.func(k32, "CloseHandle"), h);
+            }
+        }
+    }
+
+    // lado do visor: a janela fala com esta classe; so a thread "yvm-pump" usa o pipe
+    class TelaPipe extends Tela {
+        final long pid;
+        final java.io.RandomAccessFile f;
+        final java.io.ByteArrayOutputStream qb = new java.io.ByteArrayOutputStream();
+        final java.io.DataOutputStream q = new java.io.DataOutputStream(qb);
+        volatile TelaSt st;
+        volatile java.awt.image.BufferedImage img;
+        volatile String fim;
+        final java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1), over = new java.util.concurrent.CountDownLatch(1);
+
+        TelaPipe(long pid, java.io.RandomAccessFile f) {
+            this.pid = pid; this.f = f; remota = true;
+            Thread t = new Thread(this::pump, "yvm-pump");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        interface Op { void run() throws java.io.IOException; }
+        void put(Op o) {
+            synchronized (q) {
+                if (fim != null) return;
+                try { o.run(); } catch (java.io.IOException e) { /* em memoria: nao acontece */ }
+                q.notifyAll();
+            }
+        }
+        void txt(String s) throws java.io.IOException { byte[] b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8); q.writeInt(b.length); q.write(b); }
+
+        long pid() { return pid; }
+        TelaSt st() { return st; }
+        java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old) { return img; }
+        void key(int vk, int loc, boolean down) { put(() -> { q.writeByte(1); q.writeInt(vk); q.writeInt(loc); q.writeBoolean(down); }); }
+        void mouse(int dx, int dy, int dz, int buttons) { put(() -> { q.writeByte(2); q.writeInt(dx); q.writeInt(dy); q.writeInt(dz); q.writeInt(buttons); }); }
+        boolean resize(int w, int h) { put(() -> { q.writeByte(3); q.writeInt(w); q.writeInt(h); }); return st.rz; }
+        void cmd(String c, String arg) { put(() -> { q.writeByte(5); q.writeUTF(c); txt(arg); }); }
+        void clip() {
+            String s = clipGet();
+            if (s != null) put(() -> { q.writeByte(4); txt(s.length() > (1 << 20) ? s.substring(0, 1 << 20) : s); });
+        }
+        void paste() {
+            java.util.List<java.io.File> l = clipFiles();
+            if (l != null) { files(l); return; }
+            clip();
+            put(() -> q.writeByte(7));
+        }
+        boolean files(java.util.List<java.io.File> l) {
+            StringBuilder sb = new StringBuilder();
+            for (java.io.File x : l) sb.append(x.getAbsolutePath()).append('\n');
+            put(() -> { q.writeByte(8); txt(sb.toString()); });
+            return true;
+        }
+        void close() { end("janela fechada; a VM continua ligada"); }
+
+        void end(String why) {
+            synchronized (q) { if (fim == null) fim = why; q.notifyAll(); }
+            ready.countDown();
+            over.countDown();
+        }
+
+        void pump() {
+            try {
+                long next = 0;
+                while (fim == null) {
+                    byte[] b;
+                    synchronized (q) {
+                        long w;
+                        while (qb.size() == 0 && fim == null && (w = (next - System.nanoTime()) / 1000000) > 0) q.wait(w);
+                        if (fim != null) break;
+                        if (System.nanoTime() >= next) { q.writeByte(6); next = System.nanoTime() + 25000000L; }   // ~40 imagens/s no maximo
+                        b = new byte[4 + qb.size()];
+                        System.arraycopy(qb.toByteArray(), 0, b, 4, qb.size());
+                        qb.reset();
+                    }
+                    java.nio.ByteBuffer.wrap(b).putInt(0, b.length - 4);
+                    f.write(b);
+                    byte[] r = new byte[f.readInt()];
+                    f.readFully(r);
+                    java.io.DataInputStream in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(r));
+                    if (in.readBoolean()) { end(in.readUTF()); return; }
+                    String s = in.readUTF();
+                    if (!s.isEmpty()) { st = new TelaSt().from(s); ready.countDown(); Runnable rp = barRepaint; if (rp != null) rp.run(); }
+                    while (in.readBoolean()) msg.accept(in.readUTF());
+                    int n = in.readInt();
+                    if (n >= 0) { byte[] c = new byte[n]; in.readFully(c); clipSet(new String(c, java.nio.charset.StandardCharsets.UTF_8)); }
+                    int w = in.readInt(), h = in.readInt();
+                    if (w <= 0 || h <= 0) continue;
+                    java.awt.image.BufferedImage im = img;
+                    if (im == null || im.getWidth() != w || im.getHeight() != h) im = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                    int[] px = ((java.awt.image.DataBufferInt) im.getRaster().getDataBuffer()).getData();
+                    java.nio.ByteBuffer d = java.nio.ByteBuffer.wrap(r, r.length - in.available(), in.available()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    while (d.remaining() >= 12) {
+                        int y = d.getInt(), x = d.getInt(), c = d.getInt();
+                        d.asIntBuffer().get(px, y * w + x, c);
+                        d.position(d.position() + 4 * c);
+                    }
+                    img = im;
+                }
+            } catch (Throwable e) { end("VM encerrada"); }
+            finally { try { f.close(); } catch (java.io.IOException e) { /* ja fechado */ } }
+        }
+    }
+
+    // y vm gui PID quando a VM esta em outra sessao: a janela roda aqui ate ser fechada ou ate outro usuario pedir a tela
+    void telaRun(long pid, String name) throws Exception {
+        if (!name.matches("yvmtela" + pid + "-[0-9a-f]+")) throw new RuntimeException("resposta invalida da VM " + pid);
+        java.io.RandomAccessFile f = new java.io.RandomAccessFile("\\\\.\\pipe\\" + name, "rw");
+        try {
+            TelaPipe t = new TelaPipe(pid, f);
+            t.ready.await(20, java.util.concurrent.TimeUnit.SECONDS);
+            if (t.st == null) throw new RuntimeException("VM " + pid + ": " + (t.fim != null ? t.fim : "nao respondeu"));
+            try { loadNative(); } catch (Throwable e) { /* so perde a tecla Windows e as quinas arredondadas */ }
+            java.awt.Frame fr = openWindow(t, null);
+            System.out.println("[yvm] VM " + pid + ": tela aberta nesta sessao. Fechar a janela nao desliga a VM");
+            t.over.await();
+            winDone = true;
+            fr.dispose();
+            System.out.println("[yvm] VM " + pid + ": " + t.fim);
+        } finally { winDone = true; f.close(); }
+    }
+
+    // janela AWT: mostra a VRAM (30 fps), teclado e mouse PS/2; fechar a janela desliga a VM na hora (na tela de outra sessao, so fecha a janela)
+    java.awt.Frame openWindow(Tela tl, String selftest) throws Exception {
         final java.awt.image.BufferedImage[] cur = {null};
         final boolean[] cap = {false};
         final int[] btn = {0};
@@ -73395,15 +73891,12 @@ class Vm{
                         g.drawLine(ix + 4, iy + 4, ix + 8, iy + 9); g.drawLine(ix + 12, iy + 4, ix + 8, iy + 9); g.drawLine(ix + 8, iy + 9, ix + 8, iy + 12);
                         tx = 34;
                     }
-                    boolean hasNet = !netModel.equals("none") && (nat != null || tap != null);
-                    boolean hasSnd = ph[0] != null && ph[0].hda != null;
-                    Pc pcd = ph[0];
-                    boolean hasCd = pcd != null && pcd.cdAhci != null;
-                    String isoP = cdPath;
-                    int nHot;
-                    synchronized (hotDisks) { nHot = hotDisks.size(); }
-                    String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? "Fechar (forca o desligamento)"
-                        : hov[0] == 3 ? "Esconder a janela (volta com: y vm gui " + ProcessHandle.current().pid() + ")"
+                    TelaSt ts = tl.st();
+                    boolean hasNet = ts.net, hasSnd = ts.snd, hasCd = ts.cd, netLink = ts.link, sndMute = ts.mute, toolsBusy = ts.busy;
+                    String isoP = ts.iso, profile = ts.prof;
+                    int nHot = ts.hds.length;
+                    String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? (tl.remota ? "Fechar a janela (a VM continua ligada)" : "Fechar (forca o desligamento)")
+                        : hov[0] == 3 ? "Esconder a janela (volta com: y vm gui " + tl.pid() + ")"
                         : hov[0] == 4 ? (!hasNet ? "Sem placa de rede" : netLink ? "Rede: cabo ligado (clique desliga)" : "Rede: cabo desligado (clique liga)")
                         : hov[0] == 6 ? (!hasCd ? "Sem controlador para disco extra" : "Discos extras: " + nHot + " (clique insere ou remove)")
                         : hov[0] == 8 ? "Enviar Ctrl+Alt+Del ao convidado"
@@ -73422,7 +73915,7 @@ class Vm{
                     for (int k = 0; k < nb; k++) {
                         int i = role[k];
                         int x = w - (nb - k) * BW, cx = x + BW / 2, cy = h / 2;
-                        boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 9 && !hasSnd) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !toolsHas());
+                        boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 9 && !hasSnd) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !ts.tools);
                         if (hv) { g.setColor(new java.awt.Color(i == 2 ? 0xE81123 : 0x2F3647)); g.fillRect(x, 0, BW, h); }
                         if (i == 8) {          // Ctrl+Alt+Del: 3 teclas (1 em cima, 2 embaixo) e seta para baixo
                             g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
@@ -73435,7 +73928,7 @@ class Vm{
                             ar.moveTo(cx + 1.5, cy + 4.5); ar.lineTo(cx + 7.5, cy + 4.5); ar.lineTo(cx + 4.5, cy + 8.5); ar.closePath();
                             g.fill(ar);
                         } else if (i == 7) {          // tools: caixa de ferramentas; perfil sem tools = apagado
-                            g.setColor(new java.awt.Color(!toolsHas() ? 0x4A5163 : toolsBusy ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
+                            g.setColor(new java.awt.Color(!ts.tools ? 0x4A5163 : toolsBusy ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
                             g.setStroke(new java.awt.BasicStroke(1.4f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
                             g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 8, cy - 3.5, 16, 11, 3, 3));
                             g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 3.5, cy - 7.5, 7, 4, 2, 2));
@@ -73521,7 +74014,6 @@ class Vm{
             final java.awt.Dimension[] oldR = {null};
             final boolean winRes = !"0".equals(System.getenv("YVM_WINRES"));
             final Runnable tgMax = () -> {
-                Pc p = ph[0];
                 if (!winMax) {
                     oldB[0] = fr.getBounds();
                     oldR[0] = cv.getSize();
@@ -73531,12 +74023,10 @@ class Vm{
                     winMax = true;
                     fr.setBounds(b.x + in.left, b.y + in.top, b.width - in.left - in.right, b.height - in.top - in.bottom);
                     fr.validate();
-                    if (winRes && p != null && p.vser != null) p.vser.setRes(cv.getWidth(), cv.getHeight());
-                    if (winRes && p != null) p.vga.gpuResize(cv.getWidth(), cv.getHeight());
+                    if (winRes) tl.resize(cv.getWidth(), cv.getHeight());
                 } else {
                     winMax = false;
-                    boolean rs = winRes && p != null && p.vser != null && oldR[0] != null && p.vser.setRes(oldR[0].width, oldR[0].height);
-                    if (winRes && p != null && oldR[0] != null) rs |= p.vga.gpuResize(oldR[0].width, oldR[0].height);
+                    boolean rs = winRes && oldR[0] != null && tl.resize(oldR[0].width, oldR[0].height);
                     if (rs) cv.setPreferredSize(oldR[0]);   // ate o convidado trocar, a tela aparece escalada
                     fr.pack();
                     if (oldB[0] != null) fr.setLocation(oldB[0].x, oldB[0].y);
@@ -73561,43 +74051,19 @@ class Vm{
                     int k = at(e);
                     drag[0] = false;
                     if (k < 0 || k != prs[0]) return;
-                    if (k == 0) {
-                        Pc p = ph[0];
-                        if (p == null) return;
-                        boolean ok = p.powerButton();
-                        fr.setTitle(ok ? "Vm - desligando o convidado..." : "Vm - o convidado ainda nao escuta o Power Off");
-                        System.out.println("[yvm] Power Off: " + (ok ? "botao de energia ACPI enviado" : "convidado sem ACPI ativo"));
-                        cv.requestFocus();
-                    } else if (k == 1) { hv(-1); fr.setExtendedState(java.awt.Frame.ICONIFIED); }
+                    if (k == 0) { tl.cmd("energia", ""); cv.requestFocus(); }
+                    else if (k == 1) { hv(-1); fr.setExtendedState(java.awt.Frame.ICONIFIED); }
                     else if (k == 3) {
                         hv(-1);
-                        System.out.println("[yvm] janela escondida; para voltar: y vm gui " + ProcessHandle.current().pid());
+                        System.out.println("[yvm] janela escondida; para voltar: y vm gui " + tl.pid());
                         if (hide[0] != null) hide[0].run();
-                    } else if (k == 4) { netCable(ph[0], !netLink); bar.repaint(); cv.requestFocus(); }
-                    else if (k == 9) { if (ph[0] != null && ph[0].hda != null) { sndMute = !sndMute; System.out.println("[yvm] som " + (sndMute ? "calado" : "ligado")); } bar.repaint(); cv.requestFocus(); }
-                    else if (k == 8) {
-                        cv.requestFocus();
-                        Thread ct = new Thread(() -> { try { ctrlAltDel(ph[0]); System.out.println("[yvm] Ctrl+Alt+Del enviado ao convidado"); } catch (InterruptedException x) { /* fim */ } }, "yvm-cad");
-                        ct.setDaemon(true);
-                        ct.start();
-                    }
-                    else if (k == 7) {
-                        if (!toolsHas() || toolsBusy) return;
-                        toolsBusy = true; bar.repaint(); cv.requestFocus();
-                        Thread tt = new Thread(() -> {      // fora da thread da janela: pode baixar o instalador (31 MB) ou digitar no convidado
-                            String m;
-                            try { m = toolsRun(ph[0]); } catch (Throwable t) { m = "erro: " + t.getMessage(); }
-                            toolsBusy = false;
-                            System.out.println("[yvm] tools: " + m);
-                            fr.setTitle("Vm - tools: " + m);
-                            bar.repaint();
-                        }, "yvm-tools");
-                        tt.setDaemon(true);
-                        tt.start();
-                    }
+                    } else if (k == 4) { tl.cmd("cabo", ""); bar.repaint(); cv.requestFocus(); }
+                    else if (k == 9) { tl.cmd("som", ""); bar.repaint(); cv.requestFocus(); }
+                    else if (k == 8) { cv.requestFocus(); tl.cmd("cad", ""); }
+                    else if (k == 7) { tl.cmd("tools", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 6) {
-                        Pc p0 = ph[0];
-                        if (p0 == null || p0.cdAhci == null) return;
+                        TelaSt s0 = tl.st();
+                        if (!s0.cd) return;
                         hv(-1);
                         final java.awt.PopupMenu pm = new java.awt.PopupMenu();
                         java.awt.MenuItem mi = new java.awt.MenuItem("Inserir disco (.vhdx)...");
@@ -73605,43 +74071,31 @@ class Vm{
                             java.awt.FileDialog fd = new java.awt.FileDialog(fr, "Vm - escolher o disco extra", java.awt.FileDialog.LOAD);
                             fd.setFile("*.vhdx");
                             fd.setVisible(true);
-                            if (fd.getFile() != null) {
-                                String er = hdAdd(ph[0], new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
-                                if (er != null) { System.out.println("[yvm] hd: " + er); fr.setTitle("Vm - " + er); }
-                            }
+                            if (fd.getFile() != null) tl.cmd("hd", new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
                             bar.remove(pm); bar.repaint(); cv.requestFocus();
                         });
                         pm.add(mi);
-                        synchronized (hotDisks) {
-                            if (!hotDisks.isEmpty()) pm.addSeparator();
-                            for (Object[] hd : hotDisks) {
-                                final String hp = (String) hd[0];
-                                java.awt.MenuItem mr = new java.awt.MenuItem("Remover " + new java.io.File(hp).getName());
-                                mr.addActionListener(ev -> {
-                                    String er = hdDel(ph[0], hp);
-                                    if (er != null) { System.out.println("[yvm] hd: " + er); fr.setTitle("Vm - " + er); }
-                                    bar.remove(pm); bar.repaint(); cv.requestFocus();
-                                });
-                                pm.add(mr);
-                            }
+                        if (s0.hds.length > 0) pm.addSeparator();
+                        for (String hp : s0.hds) {
+                            java.awt.MenuItem mr = new java.awt.MenuItem("Remover " + new java.io.File(hp).getName());
+                            mr.addActionListener(ev -> { tl.cmd("hdoff", hp); bar.remove(pm); bar.repaint(); cv.requestFocus(); });
+                            pm.add(mr);
                         }
                         bar.add(pm);
                         pm.show(bar, e.getX() - 20, bar.getHeight());
                     }
                     else if (k == 5) {
-                        Pc p = ph[0];
-                        if (p == null || p.cdAhci == null) return;
-                        String er;
-                        if (cdPath != null) er = cdSet(p, null);
+                        TelaSt s0 = tl.st();
+                        if (!s0.cd) return;
+                        if (s0.iso != null) tl.cmd("iso", "");
                         else {
                             hv(-1);
                             java.awt.FileDialog fd = new java.awt.FileDialog(fr, "Vm - escolher o arquivo ISO", java.awt.FileDialog.LOAD);
                             fd.setFile("*.iso");
                             fd.setVisible(true);
                             if (fd.getFile() == null) { cv.requestFocus(); return; }
-                            er = cdSet(ph[0], new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
+                            tl.cmd("iso", new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
                         }
-                        if (er != null) { System.out.println("[yvm] iso: " + er); fr.setTitle("Vm - " + er); }
                         bar.repaint(); cv.requestFocus();
                     }
                     else fr.dispatchEvent(new java.awt.event.WindowEvent(fr, java.awt.event.WindowEvent.WINDOW_CLOSING));
@@ -73651,14 +74105,11 @@ class Vm{
             bar.addMouseMotionListener(bm);
             fr.add(bar, java.awt.BorderLayout.NORTH);
         }
+        tl.msg = m -> fr.setTitle("Vm - " + m);
         fr.setResizable(false);
         fr.addWindowListener(new java.awt.event.WindowAdapter() {
-            // X da janela = puxar a tomada (desligamento limpo: botao "Power Off")
-            public void windowClosing(java.awt.event.WindowEvent e) {
-                Pc p = ph[0];
-                winDone = true;
-                if (p != null) p.stop("janela fechada");
-            }
+            // X da janela = puxar a tomada (desligamento limpo: botao "Power Off"); na tela de outra sessao, so fecha a janela
+            public void windowClosing(java.awt.event.WindowEvent e) { tl.close(); }
         });
         Runnable release = () -> { cap[0] = false; cv.setCursor(java.awt.Cursor.getDefaultCursor()); fr.setTitle("Vm"); };
         final java.util.HashSet<Long> held = new java.util.HashSet<>();
@@ -73667,27 +74118,27 @@ class Vm{
                 if (e.isControlDown() && e.isAltDown() && cap[0]) release.run();
                 e.consume();
                 if (e.isControlDown() && e.isAltDown() && e.getKeyCode() == java.awt.event.KeyEvent.VK_V) {   // colar por teclado: solta o que esta preso no convidado e digita
-                    synchronized (held) { for (long k : held) if (ph[0] != null) ph[0].keyEvent((int) k, (int) (k >>> 32), false); held.clear(); }
-                    pasteKeys(ph);
+                    synchronized (held) { for (long k : held) tl.key((int) k, (int) (k >>> 32), false); held.clear(); }
+                    tl.paste();
                     return;
                 }
                 int hk = hostKey(e);
                 synchronized (held) { held.add(((long) e.getKeyLocation() << 32) | hk); }
-                if (ph[0] != null) ph[0].keyEvent(hk, e.getKeyLocation(), true);
+                tl.key(hk, e.getKeyLocation(), true);
             }
             public void keyReleased(java.awt.event.KeyEvent e) {
                 e.consume();
                 int hk = hostKey(e);
                 synchronized (held) { held.remove(((long) e.getKeyLocation() << 32) | hk); }
-                if (ph[0] != null) ph[0].keyEvent(hk, e.getKeyLocation(), false);
+                tl.key(hk, e.getKeyLocation(), false);
             }
         });
         // janela perde o foco com tecla presa (ex.: Alt do Alt+Tab): o keyReleased nunca chega e o convidado fica com Alt "preso"
         cv.addFocusListener(new java.awt.event.FocusAdapter() {
-            public void focusGained(java.awt.event.FocusEvent e) { Pc p = ph[0]; if (p != null && p.vser != null) p.vser.hostClip(); }   // voltou para a VM: o que foi copiado no host fica disponivel no convidado
+            public void focusGained(java.awt.event.FocusEvent e) { tl.clip(); }   // voltou para a VM: o que foi copiado no host fica disponivel no convidado
             public void focusLost(java.awt.event.FocusEvent e) {
                 synchronized (held) {
-                    for (long k : held) if (ph[0] != null) ph[0].keyEvent((int) k, (int) (k >>> 32), false);
+                    for (long k : held) tl.key((int) k, (int) (k >>> 32), false);
                     held.clear();
                 }
             }
@@ -73698,7 +74149,7 @@ class Vm{
                 int cx = cv.getWidth() / 2, cy = cv.getHeight() / 2;
                 int dx = e.getX() - cx, dy = e.getY() - cy;
                 if (dx == 0 && dy == 0) return;
-                if (ph[0] != null) ph[0].mouseEvent(dx, dy, 0, btn[0]);
+                tl.mouse(dx, dy, 0, btn[0]);
                 java.awt.Point p = cv.getLocationOnScreen();
                 robot.mouseMove(p.x + cx, p.y + cy);
             }
@@ -73750,25 +74201,21 @@ class Vm{
                 }
                 int b = e.getButton();
                 btn[0] |= b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0;
-                if (ph[0] != null) ph[0].mouseEvent(0, 0, 0, btn[0]);
+                tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseReleased(java.awt.event.MouseEvent e) {
                 if (rz != 0) {
                     rz = 0;
-                    Pc p = ph[0];
-                    if (p != null && !"0".equals(System.getenv("YVM_WINRES"))) {
-                        if (p.vser != null) p.vser.setRes(cv.getWidth(), cv.getHeight());
-                        p.vga.gpuResize(cv.getWidth(), cv.getHeight());
-                    }
+                    if (!"0".equals(System.getenv("YVM_WINRES"))) tl.resize(cv.getWidth(), cv.getHeight());
                     return;
                 }
                 if (!cap[0]) return;
                 int b = e.getButton();
                 btn[0] &= ~(b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0);
-                if (ph[0] != null) ph[0].mouseEvent(0, 0, 0, btn[0]);
+                tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseWheelMoved(java.awt.event.MouseWheelEvent e) {
-                if (cap[0]) if (ph[0] != null) ph[0].mouseEvent(0, 0, e.getWheelRotation(), btn[0]);
+                if (cap[0]) tl.mouse(0, 0, e.getWheelRotation(), btn[0]);
             }
         };
         // soltar arquivos/pastas do host na tela: vao para a pasta de downloads do convidado pelo agente spice-vdagent
@@ -73777,10 +74224,9 @@ class Vm{
                 try {
                     e.acceptDrop(java.awt.dnd.DnDConstants.ACTION_COPY);
                     java.util.List<java.io.File> fl = fileList(e.getTransferable());
-                    Pc p = ph[0];
-                    int n = fl == null || p == null || p.vser == null ? -1 : p.vser.sendFiles(fl);
-                    e.dropComplete(n >= 0);
-                    if (fl != null && n < 0) System.out.println("[yvm] arquivos nao enviados: agente spice-vdagent nao conectado no convidado");
+                    boolean ok = fl != null && tl.files(fl);
+                    e.dropComplete(ok);
+                    if (fl != null && !ok) System.out.println("[yvm] arquivos nao enviados: agente spice-vdagent nao conectado no convidado");
                 } catch (Throwable t) { try { e.dropComplete(false); } catch (Throwable u) { /* ignorado */ } }
             }
         });
@@ -73792,8 +74238,8 @@ class Vm{
         // botao "visao" da barra (ja na thread do AWT): o mesmo que o nogui PID
         hide[0] = () -> {
             if (cap[0]) release.run();
-            synchronized (held) { for (long k : held) if (ph[0] != null) ph[0].keyEvent((int) k, (int) (k >>> 32), false); held.clear(); }
-            fr.setVisible(false);
+            synchronized (held) { for (long k : held) tl.key((int) k, (int) (k >>> 32), false); held.clear(); }
+            if (tl.remota) tl.close(); else fr.setVisible(false);
         };
         // gui/nogui de outro processo (pipe yvmPID): esconder solta mouse e teclas; mostrar volta no mesmo tamanho/posicao
         winShow = on -> {
@@ -73806,7 +74252,7 @@ class Vm{
                         cv.requestFocusInWindow();
                     } else {
                         if (cap[0]) release.run();
-                        synchronized (held) { for (long k : held) if (ph[0] != null) ph[0].keyEvent((int) k, (int) (k >>> 32), false); held.clear(); }
+                        synchronized (held) { for (long k : held) tl.key((int) k, (int) (k >>> 32), false); held.clear(); }
                         fr.setVisible(false);
                     }
                 });
@@ -73828,14 +74274,14 @@ class Vm{
                     try {
                         boolean on = cap[0] && cv.isFocusOwner();
                         int k = nWinKey(on ? 1 : 0, 50);
-                        Pc p = ph[0];
                         if (k != 0) {
                             int bit = (k & 0xFF) == 0x5C ? 2 : 1;
                             boolean dn = (k & 0x100) == 0;
                             down = dn ? down | bit : down & ~bit;
-                            if (p != null) p.keyEvent(0x20C, bit == 2 ? R : L, dn);
+                            tl.key(0x20C, bit == 2 ? R : L, dn);
                         } else if (!on && down != 0) {
-                            if (p != null) { if ((down & 1) != 0) p.keyEvent(0x20C, L, false); if ((down & 2) != 0) p.keyEvent(0x20C, R, false); }
+                            if ((down & 1) != 0) tl.key(0x20C, L, false);
+                            if ((down & 2) != 0) tl.key(0x20C, R, false);
                             down = 0;
                         }
                     } catch (Throwable x) {      // a DLL pode ainda nao estar carregada
@@ -73862,8 +74308,7 @@ class Vm{
             while (!winDone) {
                 try {
                     if (!fr.isVisible()) { Thread.sleep(200); continue; }   // janela escondida (nogui): nao captura nem desenha
-                    Pc q = ph[0];
-                    java.awt.image.BufferedImage im = q == null ? null : q.grab(cur[0]);
+                    java.awt.image.BufferedImage im = tl.grab(cur[0]);
                     if (im != null) {
                         cur[0] = im;
                         if (im.getWidth() != lw || im.getHeight() != lh) {
@@ -73902,7 +74347,7 @@ class Vm{
                 } catch (Throwable e) {
                     System.err.println("selftest: " + e);
                 }
-                if (ph[0] != null) ph[0].stop("selftest fim");
+                tl.close();
             }, "selftest");
             s.setDaemon(true);
             s.start();
@@ -74042,6 +74487,8 @@ class Vm{
     // ---- area de transferencia do host (texto). YVM_CLIPFILE=X (teste, sem mexer na area de transferencia real): le X.host e grava X.guest ----
     final String CLIPFILE = System.getenv("YVM_CLIPFILE");
     String clipGet() {
+        TelaCli tc = telaCli;
+        if (tc != null) return tc.clipHost;      // a tela esta com outro usuario: vale o que ele copiou, nao a area de transferencia desta sessao
         try {
             if (CLIPFILE != null) { java.io.File f = new java.io.File(CLIPFILE + ".host"); return f.exists() ? new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8) : null; }
             if (java.awt.GraphicsEnvironment.isHeadless()) return null;
@@ -74051,6 +74498,8 @@ class Vm{
         } catch (Throwable t) { return null; }
     }
     void clipSet(String s) {
+        TelaCli tc = telaCli;
+        if (tc != null) { tc.clipGuest = s; return; }
         try {
             if (CLIPFILE != null) { java.nio.file.Files.write(java.nio.file.Paths.get(CLIPFILE + ".guest"), s.getBytes(java.nio.charset.StandardCharsets.UTF_8)); return; }
             if (java.awt.GraphicsEnvironment.isHeadless()) return;
@@ -74074,7 +74523,7 @@ class Vm{
 
     java.util.List<java.io.File> clipFiles() {
         try {
-            if (CLIPFILE != null || java.awt.GraphicsEnvironment.isHeadless()) return null;
+            if (telaCli != null || CLIPFILE != null || java.awt.GraphicsEnvironment.isHeadless()) return null;
             return fileList(java.awt.Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null));
         } catch (Throwable e) { return null; }
     }
@@ -74368,10 +74817,11 @@ class Vm{
 
     String ctlTela() {
         java.awt.Frame f = winFr;
-        return !ctlWin ? "semjanela" : f == null ? (noGui ? "nogui" : "gui") : f.isVisible() ? "gui" : "nogui";
+        return !ctlWin ? "semjanela" : telaCli != null ? "gui" : f == null ? (noGui ? "nogui" : "gui") : f.isVisible() ? "gui" : "nogui";
     }
 
-    String ctlCmd(String c) throws Exception {
+    String ctlCmd(String c, long ctl) throws Exception {
+        if (c.equals("tela") || c.startsWith("tela\t")) return telaAsk(ctl, c.length() > 5 ? c.substring(5) : "");
         if (c.equals("info")) return "ok\tpid=" + ProcessHandle.current().pid() + "\ttela=" + ctlTela() + "\t" + ctlInfo + ctlUses() + "\tseg=" + (System.currentTimeMillis() - ctlT0) / 1000;
         if (c.equals("poweroff")) {   // botao de energia ACPI (desligamento limpo), igual ao botao da janela
             Pc[] ph = winPh;
@@ -74383,11 +74833,12 @@ class Vm{
         }
         if (c.equals("gui") || c.equals("nogui")) {
             if (!ctlWin) return "erro\tVM sem janela (-shot)";
+            telaKick(c.equals("gui") ? "tela aberta na sessao em que a VM foi ligada" : "janela escondida; para voltar: y vm gui " + ProcessHandle.current().pid());
             if (noGui && !winMade) {   // iniciada com -nogui: a janela so e criada no 1o "gui"
                 if (c.equals("nogui")) return "ok\ttela=nogui";
                 Pc[] ph = winPh;
                 if (ph == null || winDone) return "erro\tVM encerrando";
-                try { openWindow(ph, null); winMade = true; }
+                try { openWindow(new TelaLocal(ph), null); winMade = true; }
                 catch (Throwable t) { return "erro\tnao foi possivel criar a janela (sem ambiente grafico?): " + t; }
             }
             for (int i = 0; i < 100 && winShow == null && !winDone; i++) Thread.sleep(50);
@@ -74408,21 +74859,8 @@ class Vm{
         Object fCreate = j.func(k32, "CreateNamedPipeA"), fConn = j.func(k32, "ConnectNamedPipe"), fRead = j.func(k32, "ReadFile"),
             fWrite = j.func(k32, "WriteFile"), fDisc = j.func(k32, "DisconnectNamedPipe");
         // PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE; PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS (recusa cliente de outra maquina)
-        // ACL do pipe: SYSTEM e Administradores (tudo) + o proprio usuario (ler/escrever), para o cliente comum alcancar a VM elevada do mesmo
-        // usuario; ninguem mais abre. Se nao der para montar, fica a ACL padrao do Windows (VM elevada so responde a cliente elevado).
-        byte[] sa = null;
-        try {
-            Class<?> nt = Class.forName("com.sun.security.auth.module.NTSystem");
-            String sid = (String) nt.getMethod("getUserSID").invoke(nt.getDeclaredConstructor().newInstance());
-            long[] psd = new long[1];
-            if (sid != null && sid.matches("S-[0-9-]+") && j.callInt(j.func(j.lib("advapi32"), "ConvertStringSecurityDescriptorToSecurityDescriptorA"),
-                    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + sid + ")", 1, psd, null) != 0 && psd[0] != 0) {
-                sa = new byte[24];   // SECURITY_ATTRIBUTES de 64 bits: nLength, lpSecurityDescriptor, bInheritHandle
-                sa[0] = 24;
-                for (int i = 0; i < 8; i++) sa[8 + i] = (byte) (psd[0] >>> (8 * i));
-            }
-        } catch (Throwable t) { sa = null; }
-        long h = j.callLong(fCreate, CTLPIPE + ProcessHandle.current().pid(), 0x00080003, 0x00000009, 1, 4096, 4096, 0, sa);
+        // ACL do pipe: qualquer usuario logado neste PC fala com a VM, ligada por quem for (ver pipeSa)
+        long h = j.callLong(fCreate, CTLPIPE + ProcessHandle.current().pid(), 0x00080003, 0x00000009, 1, 4096, 4096, 0, pipeSa(j));
         if (h == -1L || h == 0) throw new RuntimeException("CreateNamedPipe erro " + j.lastError());
         byte[] buf = new byte[256];
         int[] got = new int[1];
@@ -74443,7 +74881,7 @@ class Vm{
             }
             if (nl) {
                 String rep;
-                try { rep = ctlCmd(new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8).trim()); } catch (Throwable t) { rep = "erro\t" + t; }
+                try { rep = ctlCmd(new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8).trim(), h); } catch (Throwable t) { rep = "erro\t" + t; }
                 byte[] ob = (rep.replace('\n', ' ').replace('\r', ' ') + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 if (ob.length > 4000) { ob = java.util.Arrays.copyOf(ob, 4000); ob[3999] = 10; }
                 j.callInt(fWrite, h, ob, ob.length, got, null);
@@ -74587,7 +75025,11 @@ class Vm{
     void guiCmd(String cmd, String spid) throws Exception {
         long pid;
         try { pid = Long.parseLong(spid.trim()); } catch (NumberFormatException e) { throw new RuntimeException("PID invalido: " + spid); }
-        String rep = ctlSend(pid, cmd);
+        // gui: na sessao da VM ela mostra a janela dela; em outra sessao a janela abre aqui. VM de versao antiga nao conhece o "tela"
+        String rep = ctlSend(pid, cmd.equals("gui") ? "tela\t" + System.getProperty("user.name", "") : cmd);
+        if (cmd.equals("gui") && rep.startsWith("erro\tcomando desconhecido")) rep = ctlSend(pid, cmd);
+        String tp = ctlMap(rep).get("pipe");
+        if (rep.startsWith("ok") && tp != null) { telaRun(pid, tp); return; }
         if (!rep.startsWith("ok")) throw new RuntimeException("VM " + pid + ": " + (rep.startsWith("erro\t") ? rep.substring(5) : rep.length() == 0 ? "sem resposta" : rep));
         System.out.println("[yvm] VM " + pid + ": " + (cmd.equals("poweroff") ? "desligando (Power Off enviado ao convidado)" : cmd.equals("gui") ? "janela visivel" : "janela escondida"));
     }
@@ -74624,9 +75066,9 @@ class Vm{
                 long tw0 = System.nanoTime();
                 // janela aberta em paralelo com a partida da VM (AWT leva ~170 ms); YVM_WINSYNC=1 volta a abrir antes
                 if (win && fr == null && wt[0] == null) {
-                    if (System.getenv("YVM_WINSYNC") != null) fr = openWindow(ph, self);
+                    if (System.getenv("YVM_WINSYNC") != null) fr = openWindow(new TelaLocal(ph), self);
                     else {
-                        wt[0] = new Thread(() -> { try { frH[0] = openWindow(ph, self); } catch (Throwable e) { System.err.println("[yvm] janela: " + e); } }, "janela");
+                        wt[0] = new Thread(() -> { try { frH[0] = openWindow(new TelaLocal(ph), self); } catch (Throwable e) { System.err.println("[yvm] janela: " + e); } }, "janela");
                         wt[0].start();
                     }
                 }
