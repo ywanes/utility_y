@@ -44724,7 +44724,11 @@ class Particao {
                         y par format_refs 1#TAIL
                         y par format_refs a.vhdx#3 2000
                         y par format_refs a.vhdx#3 max
+                        y par format_fat32 1#TAIL 2000 -nome esp
+                        y par format_ext4 1#TAIL max -nome lineage
                         opcoes: format_refs, format_ntfs, format_fat32, format_exfat e format_ext4
+                        -nome: so format_fat32 (ate 11 caracteres, vira maiusculo) e format_ext4 (ate 16 bytes); vale para o volume e para a GPT
+                        obs: format_fat32 com -nome esp cria a particao com o tipo EFI
                         detalhe: 1#3 significa disco 1 particao 3
                         detalhe2: olhe list para ver o que é TAIL
                     # copia particao
@@ -49605,16 +49609,43 @@ class Particao {
 
     // ====================================================================== FORMAT
 
+    /** Confere o -nome antes de gravar qualquer coisa. FAT32: 11 caracteres ASCII, em maiusculas; ext4: 16 bytes em UTF-8. */
+    private String nomeVolume(String fs, String nome) throws Exception {
+        if (!fs.equals("fat32") && !fs.equals("ext4")) throw new Exception("-nome so vale para format_fat32 e format_ext4.");
+        nome = nome.strip();
+        if (nome.isEmpty()) throw new Exception("nome vazio.");
+        for (char c : nome.toCharArray()) if (c < 32 || c == 127) throw new Exception("nome invalido (caractere de controle).");
+        if (fs.equals("ext4")) {
+            int n = nome.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (n > 16) throw new Exception("nome grande demais para ext4: " + n + " bytes (maximo 16; acento conta 2).");
+            return nome;
+        }
+        if (nome.length() > 11) throw new Exception("nome grande demais para FAT32: " + nome.length() + " caracteres (maximo 11).");
+        for (char c : nome.toCharArray())
+            if (c > 126 || "\"*+,./:;<=>?[\\]|".indexOf(c) >= 0) throw new Exception("nome invalido para FAT32: caractere '" + c + "' (sem acento e sem \" * + , . / : ; < = > ? [ \\ ] |).");
+        return nome.toUpperCase(java.util.Locale.ROOT);
+    }
+
     /**
      * format_refs | format_ntfs | format_fat32 | format_exfat | format_ext4 a.vhdx#N|1#3 [MB|max]: formata a particao N, em Java (sem o format do Windows; o que havia
      * nela se perde). Particao existente: MB/max mudam antes so a entrada da GPT (max = ate o livre logo depois dela);
      * sem tamanho, fica como esta. #N livre ou #TAIL: cria a particao ali (sem tamanho ou max = todo o livre) e grava
      * a entrada da GPT so no fim. Minimo: ReFS 1088 MB (o FS ocupa a particao arredondada para baixo a 64 MB), NTFS 16 MB,
      * FAT32 36 MB (65525 clusters), exFAT 16 MB, ext4 16 MB. ext4: a entrada da GPT fica com o tipo Linux (o Windows nao
-     * oferece formatar).
+     * oferece formatar). -nome X (so FAT32 e ext4): nome do volume e da particao na GPT; FAT32 com o nome esp fica com o tipo EFI.
      */
     private void formatar(String fs, String[] args) throws Exception {
-        String uso = "use: format_" + fs + " a.vhdx#N [MB|max] | format_" + fs + " 1#3 [MB|max]";
+        String opNome = fs.equals("fat32") || fs.equals("ext4") ? " [-nome X]" : "";
+        String uso = "use: format_" + fs + " a.vhdx#N [MB|max]" + opNome + " | format_" + fs + " 1#3 [MB|max]" + opNome;
+        String nome = null, nomeGpt = null;                   // do volume (FAT32: maiusculo) e da entrada da GPT (como digitado)
+        var pos = new java.util.ArrayList<String>();
+        for (int i = 0; i < args.length; i++) {
+            if (!args[i].equalsIgnoreCase("-nome")) { pos.add(args[i]); continue; }
+            if (nome != null || i + 1 >= args.length) throw new Exception(uso);
+            nome = nomeVolume(fs, args[++i]);
+            nomeGpt = args[i].strip();
+        }
+        args = pos.toArray(new String[0]);
         if (args.length < 1 || args.length > 2) throw new Exception(uso);
         String alvo = args[0];
         int h = alvo.lastIndexOf('#');
@@ -49673,16 +49704,26 @@ class Particao {
             switch (fs) {
                 case "refs" -> d.gerarRefs(ini, novo / 4096 / REFS_BANDA * REFS_BANDA);
                 case "ntfs" -> d.gerarNtfs(ini, novo);
-                case "fat32" -> d.gerarFat32(ini, novo);
-                case "ext4" -> d.gerarExt4(ini, novo);
+                case "fat32" -> d.gerarFat32(ini, novo, nome);
+                case "ext4" -> d.gerarExt4(ini, novo, nome);
                 default -> d.gerarExfat(ini, novo);
             }
             boolean ext4 = fs.equals("ext4");
-            if (p == null) d.adicionarParticao((Integer) x[3], ini / d.setor, (ini + novo) / d.setor - 1, ext4 ? T_LINUX : T_BASICO, 0,
-                    ext4 ? "Linux filesystem" : "Basic data partition", null);
-            else if (ext4 && !pTipo(p).equals(T_LINUX)) {     // existente: o tipo passa a Linux
-                putGuid(d.gptEnt, (pNum(p) - 1) * d.gptTamEnt, T_LINUX);
-                d.escreverGpt();
+            boolean esp = fs.equals("fat32") && "esp".equalsIgnoreCase(nomeGpt);   // fat32 com -nome esp: tipo EFI
+            if (p == null) d.adicionarParticao((Integer) x[3], ini / d.setor, (ini + novo) / d.setor - 1, ext4 ? T_LINUX : esp ? T_EFI : T_BASICO, 0,
+                    nomeGpt != null ? nomeGpt : ext4 ? "Linux filesystem" : "Basic data partition", null);
+            else {                                            // existente: ext4 passa a Linux, esp passa a EFI; -nome troca o nome na GPT
+                int o = (pNum(p) - 1) * d.gptTamEnt;
+                String tipo = ext4 ? T_LINUX : esp ? T_EFI : pTipo(p);
+                if (nomeGpt != null || !pTipo(p).equals(tipo)) {
+                    putGuid(d.gptEnt, o, tipo);
+                    if (nomeGpt != null) {
+                        byte[] nm = nomeGpt.getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+                        java.util.Arrays.fill(d.gptEnt, o + 56, o + 128, (byte) 0);
+                        System.arraycopy(nm, 0, d.gptEnt, o + 56, Math.min(nm.length, 72));
+                    }
+                    d.escreverGpt();
+                }
             }
         } finally { d.fechar(); }
         if (disco) diskpart("reexaminar os discos", "rescan");   // o Windows passa a ver a particao e o FS novos
@@ -51819,8 +51860,11 @@ class Particao {
     /**
      * FAT32 vazio em off: cluster pela tabela do Windows (512 B ate 64 MB, 1 KB ate 128 MB, 2 KB ate 256 MB, 4 KB ate
      * 8 GB, 8 KB ate 16 GB, 16 KB ate 32 GB, 32 KB acima), 2 FATs, raiz no cluster 2, FSInfo no setor 1.
+     * nome (null = sem): vai no boot (71) e numa entrada de volume (atributo 0x08) na raiz, que e a que o Windows le.
      */
-    private void gerarFat32(long off, long bytes) throws Exception {
+    private void gerarFat32(long off, long bytes) throws Exception { gerarFat32(off, bytes, null); }
+
+    private void gerarFat32(long off, long bytes, String nome) throws Exception {
         long tot = bytes / setor, mbv = bytes >> 20;
         if (tot > 0xFFFFFFFFL) throw new Exception("FAT32 vai ate 2 TB.");
         int clB = Math.max(setor, mbv <= 64 ? 512 : mbv <= 128 ? 1024 : mbv <= 256 ? 2048 : mbv <= 8192 ? 4096 : mbv <= 16384 ? 8192 : mbv <= 32768 ? 16384 : 32768);
@@ -51853,7 +51897,8 @@ class Particao {
         put16(boot, 48, 1); put16(boot, 50, 6);                // FSInfo, copia do boot
         boot[64] = (byte) 0x80; boot[66] = 0x29;
         put32(boot, 67, new java.security.SecureRandom().nextInt());
-        putAscii(boot, 71, "NO NAME    FAT32   ");
+        String nome11 = nome == null ? "NO NAME    " : String.format("%-11s", nome);
+        putAscii(boot, 71, nome11 + "FAT32   ");
         int fi = setor;                                        // FSInfo: livres e proximo livre
         putAscii(boot, fi, "RRaA");
         putAscii(boot, fi + 484, "rrAa");
@@ -51872,7 +51917,13 @@ class Particao {
             put32(e, 0, 0x0FFFFFF8); put32(e, 4, 0x0FFFFFFF); put32(e, 8, 0x0FFFFFFF);   // midia, limpo, raiz (fim de cadeia)
             gravar(ini, e, 0, 12);
         }
-        gravar(off + data * setor, new byte[clB], 0, clB);   // raiz vazia
+        byte[] rz = new byte[clB];                             // raiz vazia (so o nome do volume, se houver)
+        if (nome != null) {
+            var t = java.time.LocalDateTime.now();
+            int hora = t.getHour() << 11 | t.getMinute() << 5 | t.getSecond() / 2, dia = (t.getYear() - 1980) << 9 | t.getMonthValue() << 5 | t.getDayOfMonth();
+            System.arraycopy(fat32Curta(nome11, 0x08, 0, 0, hora, dia), 0, rz, 0, 32);
+        }
+        gravar(off + data * setor, rz, 0, clB);
     }
 
     // ---- exFAT (como o format do Windows 11)
@@ -51982,7 +52033,7 @@ class Particao {
      * inodes dos grupos 1+ nao sao zeradas aqui (INODE_UNINIT + itable_unused): o kernel zera em segundo plano na
      * primeira montagem, como o lazy_itable_init do mke2fs.
      */
-    private void gerarExt4(long off, long bytes) throws Exception {
+    private void gerarExt4(long off, long bytes, String nome) throws Exception {
         final int B = 4096, BPG = 32768, ISZ = 256, DESC = 32, LF = 4;
         long tot = bytes / B;
         if (tot > 0xFFFFFFFFL) throw new Exception("ext4 (sem 64bit) vai ate 16 TB.");
@@ -52088,6 +52139,10 @@ class Particao {
         put32(sb, 96, 0x2 | 0x40);                             // incompat: filetype, extents
         put32(sb, 100, 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40);  // ro: sparse_super, large_file, huge_file, uninit_bg, dir_nlink, extra_isize
         System.arraycopy(uuid, 0, sb, 104, 16);
+        if (nome != null) {                                    // s_volume_name (16 bytes)
+            byte[] nb = nome.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            System.arraycopy(nb, 0, sb, 120, nb.length);
+        }
         put32(sb, 224, 8);                                     // inode do journal
         System.arraycopy(semente, 0, sb, 236, 16);
         sb[252] = 1; sb[253] = 1;                              // hash half_md4; copia dos blocos do journal no superbloco
@@ -64477,7 +64532,10 @@ Exemplos...
             y par format_refs 1#TAIL
             y par format_refs a.vhdx#3 2000
             y par format_refs a.vhdx#3 max
+            y par format_fat32 1#TAIL 2000 -nome esp
+            y par format_ext4 1#TAIL max -nome lineage
             opcoes: format_refs, format_ntfs, format_fat32, format_exfat e format_ext4
+            -nome: so format_fat32 (ate 11 caracteres, vira maiusculo) e format_ext4 (ate 16 bytes)
             detalhe: 1#3 significa disco 1 particao 3
             detalhe2: olhe list para ver o que é TAIL
         # copia particao
