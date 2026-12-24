@@ -67717,6 +67717,71 @@ class Vm{
         byte[] getSregs() { return a.ioc(h, 0x83, null, new byte[312]); }
         void setSregs(byte[] s) { a.ioc(h, 0x84, s, null); }
 
+        // estado de fabrica, lido antes do 1o RUN; o reset volta a ele sem destruir a VM no driver (null = nao lido: o reset recria a VM)
+        byte[] cRegs, cSregs, cFpu, cLapic, cEv, cDbg, cMp;
+        java.util.LinkedHashMap<Integer, Long> cMsr;
+
+        Long getMsr(int idx) {
+            byte[] b = new byte[24], o = new byte[24];
+            le(b).putInt(0, 1); le(b).putInt(8, idx);
+            int r = nIoctl(h, ctl(0x88), b, o);
+            return r < 0 || le(o).getInt(0) != 1 ? null : (Long) le(o).getLong(16);
+        }
+        boolean setMsr(int idx, long v) {
+            byte[] b = new byte[24], o = new byte[24];
+            le(b).putInt(0, 1); le(b).putInt(8, idx); le(b).putLong(16, v);
+            return nIoctl(h, ctl(0x89), b, o) >= 0 && le(o).getInt(0) == 1;
+        }
+
+        void saveClean() {
+            cSregs = getSregs();
+            cFpu = a.ioc(h, 0x8c, null, new byte[416]);
+            cLapic = a.ioc(h, 0x8e, null, new byte[1024]);
+            cEv = a.ioc(h, 0x9f, null, new byte[64]);
+            cDbg = a.ioc(h, 0xa1, null, new byte[128]);
+            cMp = a.ioc(h, 0x98, null, new byte[4]);
+            cMsr = new java.util.LinkedHashMap<>();
+            // TSC_AUX (C0000103) fica de fora de proposito: a escrita vinda do host passa mesmo com o RDTSCP escondido (tela azul 0x109). Machine check tambem
+            // (o driver devolve lixo). SYSENTER, PAT, SYSCALL, KERNEL_GS_BASE, MISC_ENABLE, DEBUGCTL, TSC_DEADLINE, kvmclock/steal/eoi e MTRR
+            int[] l = {0x174, 0x175, 0x176, 0x277, 0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084, 0xC0000102, 0x1A0, 0x1D9, 0x6E0, 0x11, 0x12,
+                0x4B564D00, 0x4B564D01, 0x4B564D02, 0x4B564D03, 0x4B564D04, 0x2FF, 0x250, 0x258, 0x259, 0x268, 0x269, 0x26A, 0x26B, 0x26C, 0x26D, 0x26E, 0x26F,
+                0x200, 0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x20A, 0x20B, 0x20C, 0x20D, 0x20E, 0x20F};
+            for (int x : l) { Long v = getMsr(x); if (v != null) cMsr.put(x, v); }
+            cRegs = getRegs();       // por ultimo: cRegs != null = tudo lido
+        }
+
+        // SO na thread que rodou esta vCPU por ultimo: em outra thread o driver derruba o host (BUG do vmx_acquire)
+        void restoreClean(boolean dbg) {
+            // 1) INIT/SIPI pendente e consumido pelo GET_MP_STATE. 2) a E/S que saiu para o Java so termina na entrada do RUN seguinte; com o
+            // aviso (byte 1) o RUN termina a E/S e volta sem rodar o convidado. AP sem SIPI (1) ou so com INIT (2) nao tem E/S e dormiria no RUN
+            int mp = le(a.ioc(h, 0x98, null, new byte[4])).getInt(0);
+            if (mp != 1 && mp != 2) {
+                boolean ok = false;
+                for (int i = 0; i < 64 && !ok; i++) {
+                    poke(1, new byte[]{1});
+                    int r = nIoctl(h, ctl(0x80), null, null);
+                    if (r < 0) throw new RuntimeException("RUN final: erro win32 " + -r);
+                    ok = le(peek(8, 4)).getInt(0) == 10;      // INTR
+                }
+                if (!ok) throw new RuntimeException("E/S pendente nao terminou");
+            }
+            if (dbg) a.ioc(h, 0x9b, new byte[72], null);      // tira os breakpoints
+            setRegs(cRegs);
+            setSregs(cSregs);                                 // inclui a base do APIC (sai do x2APIC)
+            a.ioc(h, 0x8d, cFpu, null);
+            for (java.util.Map.Entry<Integer, Long> e : cMsr.entrySet()) {
+                Long v = getMsr(e.getKey());
+                if (v != null && v.equals(e.getValue())) continue;      // so grava o que mudou
+                if (!setMsr(e.getKey(), e.getValue())) throw new RuntimeException("MSR " + Integer.toHexString(e.getKey()) + " recusado");
+            }
+            setMsr(0x10, 0);                                  // TSC
+            a.ioc(h, 0x8f, cLapic, null);                     // cancela o temporizador
+            a.ioc(h, 0xa2, cDbg, null);
+            a.ioc(h, 0xa0, cEv, null);
+            setRegs(cRegs);
+            a.ioc(h, 0x99, cMp, null);
+        }
+
         byte[] peek(long off, int len) {
             byte[] b = new byte[len];
             nPeek(run + off, b, 0, len);
@@ -67727,6 +67792,23 @@ class Vm{
             nPoke(run + off, b, 0, b.length);
         }
     }
+
+    // o que sobrevive ao reset em AEHD: a VM no driver, as vCPUs (ja no estado de fabrica) e a RAM. O Pc seguinte assume; os dispositivos nascem de novo
+    class Kept {
+        Aehd a;
+        java.util.ArrayList<Vcpu> cpus;
+        long ramHva, ram;
+        byte[][] chips;
+
+        void close() {
+            long pm = pinVcpu(0, false);
+            for (Vcpu v : cpus) nClose(v.h);
+            a.close();
+            if (pm != 0) nPin(pm);
+            nFree(ramHva);
+        }
+    }
+    Kept kept;
 
     class PciDev {
         byte[] cfg = new byte[256];
@@ -67852,6 +67934,15 @@ class Vm{
                 initDevices();
                 return;
             }
+            Kept kp = kept;
+            kept = null;
+            if (kp != null && (kp.cpus.size() != ncpu || kp.ram != ram)) { kp.close(); kp = null; }
+            if (kp != null) {
+                a = kp.a; ramHva = kp.ramHva; cpus = kp.cpus; chips = kp.chips;
+                setRouting();
+                initDevices();
+                return;
+            }
             a = new Aehd();
             a.createVm();
             a.ioc(a.vm, 0x60, null, null);   // irqchip em kernel (PIC + IOAPIC + LAPIC)
@@ -67863,11 +67954,60 @@ class Vm{
             for (int i = 0; i < ncpu; i++) {
                 long prevMask = pinVcpu(i, verbose);      // a vCPU nasce no nucleo onde vai rodar
                 Vcpu v = new Vcpu(a, i);
-                if (prevMask != 0) nPin(prevMask);
+                if (prevMask != 0 && !KEEPVM) nPin(prevMask);
                 setCpuid(v);
+                if (KEEPVM) {
+                    try { v.saveClean(); } catch (Throwable t) { System.err.println("[reset] vCPU " + i + ": estado inicial nao lido, o reset vai recriar a VM: " + t.getMessage()); }
+                    if (prevMask != 0) nPin(prevMask);
+                }
                 cpus.add(v);
             }
+            if (KEEPVM) try {
+                byte[][] c = new byte[3][];
+                for (int i = 0; i < 3; i++) { byte[] in = new byte[520]; le(in).putInt(0, i); c[i] = a.ioc(a.vm, 0x62, in, new byte[520]); le(c[i]).putInt(0, i); }
+                chips = c;
+            } catch (Throwable t) { System.err.println("[reset] irqchip inicial nao lido, o reset vai recriar a VM: " + t.getMessage()); }
             initDevices();
+        }
+
+        // reset sem destruir a VM no driver (como o QEMU). YVM_RESET=0 volta a fechar tudo e criar de novo; com YVM_XSAVE=1 tambem (o estado AVX nao e guardado)
+        final boolean KEEPVM = !"0".equals(System.getenv("YVM_RESET")) && !"1".equals(System.getenv("YVM_XSAVE"));
+        byte[][] chips;                 // PIC mestre, PIC escravo e IOAPIC de fabrica
+        boolean keepOn;                 // posto pelo bootRun: depois do reset vem outro Pc igual
+        java.util.concurrent.CountDownLatch cpuOut;     // vCPUs que ja sairam do laco
+        final java.util.concurrent.CountDownLatch cpuGo = new java.util.concurrent.CountDownLatch(1);   // solta as threads das vCPUs
+        volatile boolean doRestore;
+        volatile String keepErr;
+
+        boolean canKeep() {
+            if (tcg || !keepOn || !KEEPVM || zumbi || winDone || chips == null || !"reset".equals(stopReason)) return false;
+            for (Vcpu v : cpus) if (v.cRegs == null) return false;
+            return cpus.size() == ncpu;
+        }
+
+        // no close(), com os dispositivos ja parados e todas as vCPUs fora do laco. true = a VM ficou em 'kept'
+        boolean keepVm() {
+            long t0k = System.nanoTime();
+            try {
+                for (int g = 0; g < 24; g++) if (g != 2) irq(g, 0);       // o driver guarda o nivel de cada linha: o SET_IRQCHIP nao o zera
+                vmL.writeLock().lock();
+                vmClosed = true;                                        // deste Pc ninguem mais chama a VM
+                vmL.writeLock().unlock();
+                fVars.map(false);
+                fCode.map(false);
+                if (vga.mapped >= 0) { long m = vga.mapped; vga.mapped = -1; setMemHv(vga.SLOT, m, 0, 0, 0); }
+                for (byte[] c : chips) a.ioc(a.vm, 0x63, c, null);
+                doRestore = true;
+            } catch (Throwable t) { keepErr = String.valueOf(t.getMessage()); }
+            cpuGo.countDown();
+            joinAll();
+            if (zumbi) return false;
+            if (keepErr != null) { System.err.println("[reset] nao deu para manter a VM no driver (" + keepErr + "): recriando"); return false; }
+            Kept k = new Kept();
+            k.a = a; k.cpus = cpus; k.ramHva = ramHva; k.ram = ramSize; k.chips = chips;
+            kept = k;
+            if (verbose) System.err.println("[reset] VM mantida no driver, estado inicial refeito em " + (System.nanoTime() - t0k) / 1000000 + " ms");
+            return true;
         }
 
         // depuracao: procura o buffer de printk do kernel Linux na RAM do convidado e grava em arquivo
@@ -68218,7 +68358,8 @@ class Vm{
                 bb.putInt(o + 16, e.get(i)[1]);
                 bb.putInt(o + 20, e.get(i)[2]);
             }
-            a.ioc(a.vm, 0x6a, b, null);
+            int r = vmIoc(0x6a, b, null);
+            if (r < 0 && !vmClosed) throw new RuntimeException(String.format("aehd ioctl 0x6a falhou (erro win32 %d)", -r));
         }
 
         // cpuid = suportado pelo AEHD (equivale a -cpu max) com APIC id / topologia por vCPU
@@ -68271,6 +68412,16 @@ class Vm{
             a.ioc(v.h, 0x90, out, null);
         }
 
+        // ioctl no handle da VM vindo de qualquer thread (teclado, rede, disco, janela). Depois do close() o numero do handle pode ja ser de
+        // outro objeto (no reset, a VM nova): a trava garante que ninguem esta no meio da chamada quando ele fecha, e que ninguem chama depois
+        final java.util.concurrent.locks.ReentrantReadWriteLock vmL = new java.util.concurrent.locks.ReentrantReadWriteLock();
+        volatile boolean vmClosed;
+        int vmIoc(int fn, byte[] in, byte[] out) {
+            vmL.readLock().lock();
+            try { return vmClosed ? -6 : nIoctl(a.vm, ctl(fn), in, out); }     // 6 = ERROR_INVALID_HANDLE
+            finally { vmL.readLock().unlock(); }
+        }
+
         void irq(int gsi, int level) {
             if (tcg) {
                 synchronized (irqs) { irqs.setIrq(gsi, level != 0); irqs.kick = true; if (level != 0) irqs.kickH = true; }
@@ -68281,7 +68432,7 @@ class Vm{
             byte[] b = new byte[8];
             le(b).putInt(0, gsi);
             le(b).putInt(4, level);
-            int ir = nIoctl(a.vm, ctl(0x67), b, new byte[8]);
+            int ir = vmIoc(0x67, b, new byte[8]);
             if (ARIP > 0) synchronized (aIrqN) { if (level != 0 && gsi >= 9 && aIrqT == 0) aIrqT = System.nanoTime(); aIrqN[(gsi & 31) * 2 + (level != 0 ? 1 : 0)]++; if (ir < 0) aIrqN[64 + (gsi & 31)]++; }
         }
 
@@ -68315,12 +68466,15 @@ class Vm{
                 if (stopReason == null) stopReason = reason;
                 stopping = true;
             }
-            for (Vcpu v : cpus) {
-                try {
-                    v.poke(1, new byte[]{1});
-                    nIoctl(a.vm, ctl(0x49), i32(v.id), null);
-                } catch (Throwable t) { /* ignorado */ }
-            }
+            vmL.readLock().lock();      // o close() solta a memoria 'run' das vCPUs
+            try {
+                if (!vmClosed) for (Vcpu v : cpus) {
+                    try {
+                        v.poke(1, new byte[]{1});
+                        vmIoc(0x49, i32(v.id), null);
+                    } catch (Throwable t) { /* ignorado */ }
+                }
+            } finally { vmL.readLock().unlock(); }
             synchronized (pitSync) {
                 pitSync.notifyAll();
             }
@@ -68737,7 +68891,7 @@ class Vm{
         // tecla do host (codigo AWT): converte em scancode set 1 (com traducao do 8042 ligada) ou set 2
         void keyEvent(int vk, int loc, boolean down) {
             int[] k = keyCodes(vk, loc);
-            if (k == null) return;
+            if (k == null || stopping) return;      // VM parando (reset): as teclas que faltam do Ctrl+Alt+Del nao vao para ela
             synchronized (lock) {
                 if ((kCmdByte & 0x10) != 0) return;               // teclado desabilitado
                 boolean tr = (kCmdByte & 0x40) != 0;
@@ -72798,7 +72952,7 @@ class Vm{
                 while (!stopping) {
                     if (mbN == 0 && !mbOff) {
                         Thread.sleep(1);
-                        if (!kickBad) try { a.ioc(a.vm, 0x49, i32(0), null); } catch (Throwable t) { kickBad = true; mbP("[msrbp] KICK_VCPU falhou (sigo so com as saidas normais): " + t); }
+                        if (!kickBad) { int kr = vmIoc(0x49, i32(0), null); if (kr < 0 && !stopping) { kickBad = true; mbP("[msrbp] KICK_VCPU falhou (sigo so com as saidas normais): erro win32 " + -kr); } }
                     } else {
                         Thread.sleep(5000);
                         if (mbHit != last) {
@@ -72920,8 +73074,15 @@ class Vm{
                     threads.add(t);
                 }
             }
+            cpuOut = new java.util.concurrent.CountDownLatch(cpus.size());
             for (Vcpu v : cpus) {
-                Thread t = new Thread(() -> vcpuLoop(v), "vcpu" + v.id);
+                Thread t = new Thread(() -> {
+                    try { vcpuLoop(v); } finally { cpuOut.countDown(); }
+                    try {
+                        cpuGo.await();
+                        if (doRestore) v.restoreClean(mbSet[v.id]);
+                    } catch (Throwable e) { keepErr = "vCPU " + v.id + ": " + e.getMessage(); }
+                }, "vcpu" + v.id);
                 t.setDaemon(true);
                 t.start();
                 threads.add(t);
@@ -72933,20 +73094,41 @@ class Vm{
                 Thread.sleep(20);
             }
             // close() solta a RAM do convidado: thread de vCPU ainda viva escreveria em memoria solta. Espera ate 30 s; se sobrar alguma, a memoria fica (vazamento, nao corrupcao)
-            long jEnd = System.nanoTime() + 30000000000L;
-            for (Thread t : threads) { t.join(Math.max(1, (jEnd - System.nanoTime()) / 1000000)); if (t.isAlive()) { zumbi = true; System.err.println("[yvm] thread " + t.getName() + " nao parou: memoria do convidado nao sera solta"); } }
+            // reset em AEHD: as threads das vCPUs esperam o close(), que manda cada uma refazer o proprio estado
+            if (!canKeep() || !cpuOut.await(30, java.util.concurrent.TimeUnit.SECONDS)) { cpuGo.countDown(); joinAll(); }
             if (tcg && System.getenv("YVM_RAMLOG") != null) ramLog();
             System.out.flush();
             return stopReason;
         }
 
+        void joinAll() {
+            long jEnd = System.nanoTime() + 30000000000L;
+            for (Thread t : threads) {
+                try { t.join(Math.max(1, (jEnd - System.nanoTime()) / 1000000)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (t.isAlive()) { zumbi = true; System.err.println("[yvm] thread " + t.getName() + " nao parou: memoria do convidado nao sera solta"); }
+            }
+        }
+
         volatile boolean zumbi;
         public void close() {
             for (Runnable r : closers) r.run();       // para os workers de disco antes de soltar a memoria
+            boolean keep = cpuGo.getCount() != 0 && canKeep() && keepVm();
+            if (cpuGo.getCount() != 0) { cpuGo.countDown(); if (cpuOut != null) joinAll(); }
             if (zumbi) return;
+            if (keep) {
+                synchronized (lock) { vga.free(); }
+                nvram = fVars.snapshot(); fVars.free();
+                fCode.free();
+                return;
+            }
+            vmL.writeLock().lock();
+            vmClosed = true;
+            vmL.writeLock().unlock();
+            long pm = a != null ? pinVcpu(0, false) : 0;     // o driver desmonta a VM na thread que fecha: presa como a vCPU 0 (CPU hibrida)
             for (Vcpu v : cpus) nClose(v.h);
             cpus.clear();
             if (a != null) a.close();   // fecha vm/dev e libera a memoria da regiao 'ram' (nao usada aqui)
+            if (pm != 0) nPin(pm);
             if (ramHva != 0) nFree(ramHva);
             if (vga != null) synchronized (lock) { vga.free(); }
             if (fVars != null) { nvram = fVars.snapshot(); fVars.free(); }
@@ -74400,6 +74582,7 @@ class Vm{
                 }
                 if (pc.ASTAT) System.err.println("[astat] Pc construido em " + (tw0 - pc.aT0) / 1000000 + " ms (aT0 nao e o inicio do construtor); janela em " + (System.nanoTime() - tw0) / 1000000 + " ms; main ha " + (System.nanoTime() - tMain) / 1000000 + " ms");
                 int left = to > 0 ? (int) Math.max(1, (end - System.nanoTime()) / 1000000000L) : 0;
+                pc.keepOn = true;
                 why = pc.runAll(left);
                 boolean loud = profile == null || hasArg(a, "-v");
                 if ("reset".equals(why) && !winDone) { if (loud) System.out.println("--- reset: reiniciando a VM (VARS mantida)"); }
@@ -74423,6 +74606,7 @@ class Vm{
             if (!"reset".equals(why) || winDone || System.nanoTime() > end) break;
         }
         winDone = true;
+        if (kept != null) { kept.close(); kept = null; }     // reset pedido junto com o fim
         if (System.getenv("YVM_VARSOUT") != null && nvram != null) java.nio.file.Files.write(java.nio.file.Paths.get(System.getenv("YVM_VARSOUT")), nvram);
         if (wt[0] != null) { wt[0].join(10000); fr = frH[0]; }
         winPh = null;
