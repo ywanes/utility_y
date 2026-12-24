@@ -73666,7 +73666,7 @@ class Vm{
                 Pc[] ph = winPh;
                 Pc p = ph == null ? null : ph[0];
                 if (p != null) { for (long k : down) p.keyEvent((int) k, (int) (k >>> 32), false); p.mouseEvent(0, 0, 0, 0); }   // nada fica preso no convidado
-                if (mine) System.out.println("[yvm] tela de " + user + " fechada; para voltar: y vm gui " + ProcessHandle.current().pid());
+                if (mine && !winDone) System.out.println("[yvm] tela de " + user + " fechada; para voltar: y vm gui " + ProcessHandle.current().pid());
                 Object k32 = j.lib("kernel32");
                 j.callInt(j.func(k32, "DisconnectNamedPipe"), h);
                 j.callInt(j.func(k32, "CloseHandle"), h);
@@ -73776,7 +73776,27 @@ class Vm{
         }
     }
 
-    // y vm gui PID quando a VM esta em outra sessao: a janela roda aqui ate ser fechada ou ate outro usuario pedir a tela
+    // y vm gui PID quando a VM esta em outra sessao: a janela roda num processo proprio, sem terminal (javaw), e o prompt volta na hora.
+    // YVM_VISOR = pipe da tela, passado ao processo novo. false = nao deu para abrir assim (ex.: java Vm.java, sem .class): roda aqui mesmo
+    boolean telaSpawn(long pid, String name) throws Exception {
+        java.io.File jw = new java.io.File(System.getProperty("java.home"), "bin\\javaw.exe");
+        if (Vm.class.getClassLoader() != ClassLoader.getSystemClassLoader() || !jw.isFile() || "0".equals(System.getenv("YVM_VISOR"))) return false;
+        ProcessBuilder pb = new ProcessBuilder(jw.getPath(), "-cp", System.getProperty("java.class.path"), Vm.class.getName(), "gui", "" + pid);
+        pb.environment().put("YVM_VISOR", name);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        p.getOutputStream().close();
+        java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+        for (String s; (s = r.readLine()) != null; ) {      // ate a janela abrir ou o processo terminar com erro
+            System.out.println(s);
+            if (s.contains(TELAOK)) return true;
+        }
+        if (p.waitFor() != 0) System.exit(1);
+        return true;
+    }
+    final String TELAOK = ": tela aberta nesta sessao";
+
+    // janela do visor: ate ser fechada ou ate outro usuario pedir a tela
     void telaRun(long pid, String name) throws Exception {
         if (!name.matches("yvmtela" + pid + "-[0-9a-f]+")) throw new RuntimeException("resposta invalida da VM " + pid);
         java.io.RandomAccessFile f = new java.io.RandomAccessFile("\\\\.\\pipe\\" + name, "rw");
@@ -73786,7 +73806,7 @@ class Vm{
             if (t.st == null) throw new RuntimeException("VM " + pid + ": " + (t.fim != null ? t.fim : "nao respondeu"));
             try { loadNative(); } catch (Throwable e) { /* so perde a tecla Windows e as quinas arredondadas */ }
             java.awt.Frame fr = openWindow(t, null);
-            System.out.println("[yvm] VM " + pid + ": tela aberta nesta sessao. Fechar a janela nao desliga a VM");
+            System.out.println("[yvm] VM " + pid + TELAOK + ". Fechar a janela nao desliga a VM");
             t.over.await();
             winDone = true;
             fr.dispose();
@@ -74386,7 +74406,10 @@ class Vm{
             if (nat != null) { nat.close(); nat = null; }
             if (tap != null) { tap.close(); tap = null; }
         }
+        // depois de fechar os discos: daqui em diante e seguro mexer neles ou ligar outra VM
+        System.out.println("[yvm] VM encerrada: " + ("poweroff".equals(endWhy) ? "o convidado desligou" : endWhy));
     }
+    String endWhy;        // motivo da ultima parada da VM
 
     // -net virtio|e1000|none (padrao virtio), -fwd HOST:VM (repetivel; 127.0.0.1:HOST -> porta VM do convidado), -nat-v
     void openNet(String[] a) throws Exception {
@@ -75025,11 +75048,13 @@ class Vm{
     void guiCmd(String cmd, String spid) throws Exception {
         long pid;
         try { pid = Long.parseLong(spid.trim()); } catch (NumberFormatException e) { throw new RuntimeException("PID invalido: " + spid); }
+        String vis = System.getenv("YVM_VISOR");
+        if (cmd.equals("gui") && vis != null && !vis.equals("0")) { telaRun(pid, vis); return; }   // processo aberto pelo telaSpawn
         // gui: na sessao da VM ela mostra a janela dela; em outra sessao a janela abre aqui. VM de versao antiga nao conhece o "tela"
         String rep = ctlSend(pid, cmd.equals("gui") ? "tela\t" + System.getProperty("user.name", "") : cmd);
         if (cmd.equals("gui") && rep.startsWith("erro\tcomando desconhecido")) rep = ctlSend(pid, cmd);
         String tp = ctlMap(rep).get("pipe");
-        if (rep.startsWith("ok") && tp != null) { telaRun(pid, tp); return; }
+        if (rep.startsWith("ok") && tp != null) { if (!telaSpawn(pid, tp)) telaRun(pid, tp); return; }
         if (!rep.startsWith("ok")) throw new RuntimeException("VM " + pid + ": " + (rep.startsWith("erro\t") ? rep.substring(5) : rep.length() == 0 ? "sem resposta" : rep));
         System.out.println("[yvm] VM " + pid + ": " + (cmd.equals("poweroff") ? "desligando (Power Off enviado ao convidado)" : cmd.equals("gui") ? "janela visivel" : "janela escondida"));
     }
@@ -75076,10 +75101,10 @@ class Vm{
                 int left = to > 0 ? (int) Math.max(1, (end - System.nanoTime()) / 1000000000L) : 0;
                 pc.keepOn = true;
                 why = pc.runAll(left);
+                endWhy = why;
                 boolean loud = profile == null || hasArg(a, "-v");
                 if ("reset".equals(why) && !winDone) { if (loud) System.out.println("--- reset: reiniciando a VM (VARS mantida)"); }
-                else if (!loud) { if (!winDone && !"poweroff".equals(why)) System.out.println("[yvm] VM parou: " + why); }
-                else {
+                else if (loud) {
                     System.out.println("--- motivo da parada: " + why);
                     String sl = pc.serialLog.toString();
                     if (sl.length() > 0) System.out.println("--- serial:\n" + sl);
