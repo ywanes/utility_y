@@ -59918,7 +59918,8 @@ class Vm{
                 -cpu N           numero de CPUs                  -ram X          memoria (ex.: 2G, 4G, 8G)
                 -snapshot        nao grava no disco (mudancas somem ao fechar; temporario em -tmp DIR, padrao c:\\tmp)
                 -trim            o espaco apagado no convidado (Linux: sudo fstrim -av) volta para o host. So com -ctl pv e .vhdx
-                                 dinamico; sem efeito com -snapshot. Ver DISCOS. Faca copia do disco antes de usar a 1a vez.
+                                 dinamico; sem efeito com -snapshot. Ver DISCOS. Ja vem ligado no -ubuntu e no -alpine.
+                -semTrim         desliga o -trim
                 -net pv|e1000|none       placa de rede (NAT: o convidado sai para a internet pelo host)
                 -fwd H:V         porta H do host (127.0.0.1) -> porta V do convidado (pode repetir)
                 -tap [NOME]      liga o convidado a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
@@ -60030,7 +60031,7 @@ class Vm{
                 y vm vhdxCreate arq.vhdx TAMANHO -cheio   arquivo ja do tamanho inteiro
                 y vm vhdxInfo arq.vhdx
                 y vm vhdxCompact arq.vhdx   diminui o arquivo (VM desligada): junta os blocos e corta os vazios do fim
-                Para devolver espaco ao host: ligue a VM com -trim, rode  sudo fstrim -av  no convidado, desligue e rode o vhdxCompact.
+                Para devolver espaco ao host: com a VM em -trim (padrao no -ubuntu e no -alpine), rode  sudo fstrim -av  no convidado, desligue e rode o vhdxCompact.
                 O bloco do disco tem 32 MB e so e liberado quando esta todo vazio.
             """;
         t.lines().forEach(System.out::println);
@@ -74021,9 +74022,11 @@ class Vm{
             if (a[i].equals("-disco")) {
                 String p = a[i + 1];
                 Blk b = p.toLowerCase().endsWith(".vhdx") ? new BlkVhdx(p, !snap) : new BlkRaw(p, !snap);
-                if (hasArg(a, "-trim")) {
+                // -ubuntu e -alpine: ligado sem pedir (-semTrim desliga); quando nao se aplica, so avisa se foi pedido ou se o disco tem defeito
+                boolean ask = hasArg(a, "-trim"), auto = "ubuntu".equals(profile) || "alpine".equals(profile);
+                if ((ask || auto) && !hasArg(a, "-semTrim")) {
                     String no = snap ? "sem efeito com -snapshot" : !diskCtl.equals("virtio") ? "so vale com -ctl pv" : !(b instanceof BlkVhdx) ? "so vale para .vhdx" : ((BlkVhdx) b).v.trimOn();
-                    System.out.println("[yvm] trim " + (no == null ? "ligado: " : "DESLIGADO (" + no + "): ") + p);
+                    if (ask || no == null || no.startsWith("blocos")) System.out.println("[yvm] trim " + (no == null ? "ligado: " : "DESLIGADO (" + no + "): ") + p);
                 }
                 if (snap) b = new BlkSnap(b, new java.io.File(tmp, id + "_" + (n++) + "_snapshot.dat"));
                 if ("1".equals(System.getenv("YVM_BLKCHK")) || System.getenv("YVM_BLKLOG") != null) b = new BlkChk(b, diskList.size());
