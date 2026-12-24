@@ -59938,10 +59938,10 @@ class Vm{
                 y vm poweroff PID   desliga o convidado de forma limpa (botao de energia ACPI, como o da janela)
                 Cada VM abre o pipe \\\\.\\pipe\\yvmPID, que so aceita clientes deste computador (recusa acesso pela rede).
                 Usa a biblioteca JNA (c:\\y_lib\\jna-5.14.0.jar; baixada do repositorio utility_y na 1a vez).
-            ARQUIVOS FIXOS (YvmCache.java)
-                O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em YvmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
-                repositorio utility_y (y/utils_exe) para c:\\tmp\\yvm\\YvmCache.java e conferido por SHA-256. Sem internet: copie o
-                YvmCache.java desta versao para c:\\tmp\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
+            ARQUIVOS FIXOS (VmCache.java)
+                O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em VmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
+                repositorio utility_y (y/utils_exe) para c:\\tmp\\yvm\\VmCache.java e conferido por SHA-256. Sem internet: copie o
+                VmCache.java desta versao para c:\\tmp\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
             ACELERADORES DO HOST
                 y vm -accel                  mostra o estado de aehd, haxm e whpx neste computador
                 y vm -accel install_aehd     instala e inicia o driver aehd (exige terminal de administrador);
@@ -60155,7 +60155,7 @@ class Vm{
     boolean glLoaded;
     // Em desenvolvimento: as DLLs vem da pasta YVM_GLDIR (yvmgl.dll + libvirglrenderer-1, libepoxy-0, libgcc_s_seh-1, libwinpthread-1).
     // Carrega as dependencias antes, na ordem: o Windows nao procura na pasta da DLL carregada por caminho completo.
-    // YVM_GLDIR = pasta propria das DLLs (desenvolvimento); sem ela saem do YvmCache.java para c:/tmp/yvm/gl-XXXXXXXX (conferidas a cada partida)
+    // YVM_GLDIR = pasta propria das DLLs (desenvolvimento); sem ela saem do VmCache.java para c:/tmp/yvm/gl-XXXXXXXX (conferidas a cada partida)
     void glLoad() throws Exception {
         if (glLoaded) return;
         String d = System.getenv("YVM_GLDIR");
@@ -60241,7 +60241,7 @@ class Vm{
 
     byte[] blobBytes(String name) throws Exception {
         String b64 = blobB64(name);
-        if (b64.isEmpty()) b64 = cacheB64(name);   // so a yvm.dll fica embutida; o resto vem do YvmCache.java
+        if (b64.isEmpty()) b64 = cacheB64(name);   // so a yvm.dll fica embutida; o resto vem do VmCache.java
         byte[] raw = java.util.Base64.getDecoder().decode(b64);
         if (blobGz(name)) {
             try (java.util.zip.GZIPInputStream gi = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(raw))) {
@@ -60251,12 +60251,12 @@ class Vm{
         return raw;
     }
 
-    // ---- YvmCache.java: os arquivos fixos (driver AEHD, firmware OVMF, tabelas ACPI) em base64, fora deste fonte ----
-    // Procura: env YVM_CACHE (caminho), c:\tmp\yvm\YvmCache.java, ao lado do Vm.java (pasta atual); senao baixa para c:\tmp\yvm.
+    // ---- VmCache.java: os arquivos fixos (driver AEHD, firmware OVMF, tabelas ACPI) em base64, fora deste fonte ----
+    // Procura: env YVM_CACHE (caminho), c:\tmp\yvm\VmCache.java, ao lado do Vm.java (pasta atual); senao baixa para c:\tmp\yvm.
     // O arquivo so vale se o SHA-256 (sem os CR) for o CACHE_SHA gerado junto com este fonte. Lido como TEXTO (nao e compilado):
     // linha `case "NOME":` seguida de linhas `sb.append("...");` ate o `break;`.
-    final String CACHE_URL = "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_exe/YvmCache.java";
-    final String CACHE_FILENAME = "YvmCache.java";
+    final String CACHE_URL = "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_exe/VmCache.java";
+    final String CACHE_FILENAME = "VmCache.java";
     java.util.HashMap<String, String> cacheMap;
 
     boolean cacheOk(byte[] b) throws Exception {
@@ -60373,7 +60373,7 @@ class Vm{
     }
 
     // modelo do SMBIOS: captura smp2/2G de etc/smbios/smbios-tables (type 0x01,0x03,0x04,0x10,0x11,0x13,0x20,0x7F) e a ancora;
-    // ficam no YvmCache.java (smbios-tables.bin, smbios-anchor.bin), como o firmware e as tabelas ACPI
+    // ficam no VmCache.java (smbios-tables.bin, smbios-anchor.bin), como o firmware e as tabelas ACPI
     byte[] smbiosBlob(String n) {
         try { return blobBytes(n); } catch (Exception e) { throw new RuntimeException("SMBIOS: " + e.getMessage(), e); }
     }
@@ -68797,6 +68797,36 @@ class Vm{
             pci[11] = new PciDev(0x8086, 0x7113, 0x068000, 3, 0);       // PIIX4 PM / ACPI
             pci[11].cfg[0x40] = 1;
             pci[11].cfg[0x3c] = 9; pci[11].cfg[0x3d] = 1;
+            if (!"0".equals(System.getenv("YVM_SMBUS"))) {   // SMBus em 0x700, ligado (mesmos valores do QEMU); YVM_SMBUS=0 = sem ele
+                pci[11].cfg[0x90] = 1; pci[11].cfg[0x91] = 7; pci[11].cfg[0xD2] = 9;
+                smbCfg();
+            }
+        }
+
+        // --- SMBus do PIIX4: existe, mas sem nada ligado nele (toda consulta termina em "ninguem respondeu"). Sem ele o Linux
+        // reclama no boot: "piix4_smbus: SMBus base address uninitialized" ---
+        int smbBase = -1;                  // -1 = desligado
+        final int[] smb = new int[16];     // 0 estado, 2 controle, 3 comando, 4 endereco, 5/6 dados
+        void smbCfg() {
+            int b = pci[11].rd(0x90, 2) & 0xFFF0;
+            smbBase = b != 0 && (pci[11].cfg[0xD2] & 1) != 0 ? b : -1;
+        }
+
+        int smbRead(int off, int size) {
+            int v = 0;
+            for (int i = 0; i < size && off + i < 16; i++) v |= smb[off + i] << (8 * i);
+            return v;
+        }
+
+        void smbWrite(int off, int size, int v) {
+            for (int i = 0; i < size && off + i < 16; i++) {
+                int b = (v >> (8 * i)) & 255, o = off + i;
+                if (o == 0) smb[0] &= ~b;                      // estado: escrever 1 limpa o bit
+                else if (o == 2) {
+                    smb[2] = b & ~0x40;
+                    if ((b & 0x40) != 0) smb[0] |= 4;          // START: termina na hora com DEV_ERR (sem resposta)
+                } else if (o >= 3 && o <= 6) smb[o] = b;
+            }
         }
 
         int pciDataRead(int port, int size) {
@@ -68812,6 +68842,7 @@ class Vm{
             if (d == pci[11]) {
                 pmBase = (d.rd(0x40, 2)) & 0xFFC0;
                 pmOn = (d.cfg[0x80] & 1) != 0;
+                smbCfg();
                 if (HPTRACE) System.err.println("[pm] cfg wr off=" + Integer.toHexString((pciAddr & 0xFC) + (port & 3)) + " size=" + size + " v=" + Integer.toHexString(v) + " -> pmBase=" + Integer.toHexString(pmBase) + " on=" + pmOn);
             }
             if (d == pci[8]) updateIntx();      // rota PIRQ mudou
@@ -72276,6 +72307,7 @@ class Vm{
                         else if (port >= 0x510 && port < 0x51C) return fwIn(port, size);
                         else if (pmOn && port >= pmBase && port < pmBase + 0x40) return pmRead(port - pmBase, size);
                         else if (pmOn && port >= 0x600 && port < 0x640) return pmRead(port - 0x600, size);      // base que o FADT anuncia
+                        else if (smbBase > 0 && port >= smbBase && port < smbBase + 16) return smbRead(port - smbBase, size);
                         else if (port >= 0xAE00 && port < 0xAE20) {
                             // hotplug PCI do QEMU: PCIU/PCID/B0EJ/RMV zerados (nada plugado/ejetando); AE10 = seletor de bus (rw)
                             if (HPTRACE) System.err.println("[hp] in " + Integer.toHexString(port) + " size " + size);
@@ -72321,6 +72353,7 @@ class Vm{
                         else if (port >= 0x510 && port < 0x51C) fwOut(port, size, v);
                         else if (pmOn && port >= pmBase && port < pmBase + 0x40) pmWrite(port - pmBase, size, v);
                         else if (pmOn && port >= 0x600 && port < 0x640) pmWrite(port - 0x600, size, v);
+                        else if (smbBase > 0 && port >= smbBase && port < smbBase + 16) smbWrite(port - smbBase, size, v);
                         else if (port >= 0xAE00 && port < 0xAE20) {
                             if (HPTRACE) System.err.println("[hp] out " + Integer.toHexString(port) + " size " + size + " v=" + Integer.toHexString(v));
                             if (port == 0xAE10 && size == 4) hpSel = v;
@@ -75947,6 +75980,7 @@ class Vm{
         Pc.Ahci a = p.cdAhci;
         String cp;
         try { cp = new java.io.File(path).getCanonicalPath(); } catch (Throwable t) { cp = path; }
+        if (("|" + ctlDisks + "|").contains("|" + diskKey(cp) + "|")) return "disco ja esta na VM: " + cp;   // o proprio -disco desta VM
         long up = diskUser(cp);   // fora do synchronized: a outra VM pode estar perguntando a esta ao mesmo tempo
         if (up != 0) return "disco ja em uso pela VM " + up + ": " + cp;
         synchronized (hotDisks) {
@@ -76375,7 +76409,7 @@ class Vm{
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "210439d919a20747d248400f463b6f30673eae2d4cc9a94ecfdd6faeb720d748";   // SHA-256 do YvmCache.java (sem os CR)
+    final String CACHE_SHA = "32a65da5be9d221baed2e11970d45aba4eff674aad8c87f5a9d618ee8071e2ff";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -76913,7 +76947,7 @@ class Vm{
                     return wk_h != wk_t ? wk_q[wk_t++ & 31] : 0;
                 }
 
-                /* A yvmgl.dll (dentro do YvmCache.java) exporta Java_Yvm_gl*, do nome antigo da classe: liga essas funcoes a classe atual.
+                /* A yvmgl.dll (dentro do VmCache.java) exporta Java_Yvm_gl*, do nome antigo da classe: liga essas funcoes a classe atual.
                  * Chamar depois do System.load da yvmgl.dll. 0 = ok; -1 = DLL nao carregada; n > 0 = falta a funcao n; -2 = o RegisterNatives falhou */
                 JNIEXPORT jint JNICALL Java_Vm_nGlBind(JNIEnv *env, jobject self)
                 {
@@ -77214,10 +77248,10 @@ class Vm{
             case "tools/gen-blobs.ps1": return """
                 # Regenera a regiao @@BLOBS do Vm.java.
                 #   tools\\gen-blobs.ps1          (padrao) so a yvm.dll (se D:\\files\\yvm\\build\\yvm.dll existir) e os fontes que nao sao Java.
-                #                                Nao toca no YvmCache.java: o SHA dele e a tabela dos arquivos fixos ficam como estao no Vm.java.
+                #                                Nao toca no VmCache.java: o SHA dele e a tabela dos arquivos fixos ficam como estao no Vm.java.
                 #                                Nao precisa de nada fora da pasta yvm (sem a DLL compilada, a embutida e mantida).
-                #   tools\\gen-blobs.ps1 -Cache   tudo: recria tambem o yvm\\YvmCache.java (driver AEHD, firmware OVMF, ACPI, SMBIOS) e o SHA dele.
-                #                                So quando um arquivo fixo mudar; o YvmCache.java novo precisa ser SUBIDO no git do utility_y.
+                #   tools\\gen-blobs.ps1 -Cache   tudo: recria tambem o yvm\\VmCache.java (driver AEHD, firmware OVMF, ACPI, SMBIOS) e o SHA dele.
+                #                                So quando um arquivo fixo mudar; o VmCache.java novo precisa ser SUBIDO no git do utility_y.
                 #                                Precisa de ..\\qemuVhdx-projeto\\aehd e de D:\\files\\yvm\\capture\\bin (tools\\capture-extract.ps1).
                 # Base64 em pedacos de 4000 caracteres + SHA-256 do conteudo final. Blobs marcados gz vao comprimidos (GZIP) e o Java
                 # descomprime ao extrair; o SHA-256 e do arquivo ja descomprimido. Rode antes: tools\\build-native.ps1 (DLL).
@@ -77278,17 +77312,17 @@ class Vm{
                     [void]$b64.AppendLine('    String blobB64(String n) {')
                     [void]$b64.AppendLine('        StringBuilder sb = new StringBuilder();')
                     [void]$b64.AppendLine('        switch (n) {')
-                    # YvmCache.java: todos os blobs menos a yvm.dll (nao fazem parte do desenvolvimento continuo). O Vm baixa esse arquivo
-                    # (https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_exe/YvmCache.java) para c:\\tmp\\yvm e le os base64 como texto.
+                    # VmCache.java: todos os blobs menos a yvm.dll (nao fazem parte do desenvolvimento continuo). O Vm baixa esse arquivo
+                    # (https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_exe/VmCache.java) para c:\\tmp\\yvm e le os base64 como texto.
                     # So LF e ASCII, para o SHA-256 nao depender de conversao de fim de linha.
                     $cf = New-Object System.Text.StringBuilder
                     $nl = "`n"
-                    [void]$cf.Append('// YvmCache - arquivos fixos do Yvm (driver AEHD, firmware OVMF, tabelas ACPI) em base64.' + $nl)
+                    [void]$cf.Append('// VmCache - arquivos fixos do Yvm (driver AEHD, firmware OVMF, tabelas ACPI) em base64.' + $nl)
                     [void]$cf.Append('// Gerado por yvm\\tools\\gen-blobs.ps1 - nao editar. O Yvm.java baixa este arquivo e le os base64 como texto' + $nl)
                     [void]$cf.Append('// (formato: linha case "NOME": seguida de linhas sb.append("..."); ate o break;). gz = comprimido com GZIP.' + $nl)
-                    [void]$cf.Append('public class YvmCache {' + $nl)
+                    [void]$cf.Append('public class VmCache {' + $nl)
                     [void]$cf.Append('    public static void main(String[] a) {' + $nl)
-                    [void]$cf.Append('        YvmCache c = new YvmCache();' + $nl)
+                    [void]$cf.Append('        VmCache c = new VmCache();' + $nl)
                     [void]$cf.Append('        for (String n : c.names()) System.out.println(n + " " + c.blobB64(n).length() + " caracteres base64");' + $nl)
                     [void]$cf.Append('    }' + $nl)
                     $names = New-Object System.Collections.Generic.List[string]
@@ -77330,10 +77364,10 @@ class Vm{
                     [void]$cf.Append('}' + $nl)
                     $cacheBytes = [Text.Encoding]::ASCII.GetBytes($cf.ToString())
                     $cacheSha = Get-Sha256 $cacheBytes
-                    $cacheOut = "$root\\YvmCache.java"
+                    $cacheOut = "$root\\VmCache.java"
                     [IO.File]::WriteAllBytes($cacheOut, $cacheBytes)
                     # o Vm confere o arquivo baixado por este SHA-256 (calculado sem os CR, caso o arquivo chegue com CRLF)
-                    $sha.Insert(0, "    final String CACHE_SHA = `"$cacheSha`";   // SHA-256 do YvmCache.java (sem os CR)`r`n") | Out-Null
+                    $sha.Insert(0, "    final String CACHE_SHA = `"$cacheSha`";   // SHA-256 do VmCache.java (sem os CR)`r`n") | Out-Null
                     [void]$sha.AppendLine('        }')
                     [void]$sha.AppendLine('        return null;')
                     [void]$sha.AppendLine('    }')
@@ -77344,7 +77378,7 @@ class Vm{
                     [void]$b64.AppendLine('        return sb.toString();')
                     [void]$b64.AppendLine('    }')
                     $head = $sha.ToString() + $gzs.ToString() + $b64.ToString()
-                    $msg = "YvmCache.java RECRIADO: $cacheOut $($cacheBytes.Length) bytes, $($names.Count) blobs, sha256 $cacheSha (subir no git do utility_y)"
+                    $msg = "VmCache.java RECRIADO: $cacheOut $($cacheBytes.Length) bytes, $($names.Count) blobs, sha256 $cacheSha (subir no git do utility_y)"
                 } else {
                     # padrao: a parte dos arquivos fixos (CACHE_SHA, blobSha, blobGz) fica como esta; so a yvm.dll e trocada
                     $m = $txt.IndexOf("`n", $i) + 1
@@ -77360,9 +77394,9 @@ class Vm{
                         $lines = Get-AppendLines ([Convert]::ToBase64String($bytes)) "`r`n"
                         $head = $rs.Replace($head, [System.Text.RegularExpressions.MatchEvaluator]{ param($x) "case `"yvm.dll`": return `"$h`";" }, 1)
                         $head = $rb.Replace($head, [System.Text.RegularExpressions.MatchEvaluator]{ param($x) $x.Groups[1].Value + $lines + $x.Groups[3].Value }, 1)
-                        $msg = "yvm.dll embutida: $($bytes.Length) bytes, sha256 $h; YvmCache.java NAO tocado"
+                        $msg = "yvm.dll embutida: $($bytes.Length) bytes, sha256 $h; VmCache.java NAO tocado"
                     } else {
-                        $msg = "yvm.dll compilada nao existe ($dll): a embutida foi mantida; YvmCache.java NAO tocado"
+                        $msg = "yvm.dll compilada nao existe ($dll): a embutida foi mantida; VmCache.java NAO tocado"
                     }
                 }
 

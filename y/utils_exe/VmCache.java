@@ -1,9 +1,9 @@
-// YvmCache - arquivos fixos do Yvm (driver AEHD, firmware OVMF, tabelas ACPI) em base64.
+// VmCache - arquivos fixos do Yvm (driver AEHD, firmware OVMF, tabelas ACPI) em base64.
 // Gerado por yvm\tools\gen-blobs.ps1 - nao editar. O Yvm.java baixa este arquivo e le os base64 como texto
 // (formato: linha case "NOME": seguida de linhas sb.append("..."); ate o break;). gz = comprimido com GZIP.
-public class YvmCache {
+public class VmCache {
     public static void main(String[] a) {
-        YvmCache c = new YvmCache();
+        VmCache c = new VmCache();
         for (String n : c.names()) System.out.println(n + " " + c.blobB64(n).length() + " caracteres base64");
     }
     String[] names() {
