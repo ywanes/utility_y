@@ -59622,10 +59622,12 @@ class Vm{
         if (a[0].equals("-accel") && (a.length == 1 || a[1].equals("install_aehd") || a[1].equals("deinstall_aehd"))) { accelCmd(a); return; }
         accel = strArg(a, "-accel", System.getenv("YVM_ACCEL") != null ? System.getenv("YVM_ACCEL") : "aehd");
         if (!accel.equals("aehd") && !accel.equals("tcg")) throw new RuntimeException("-accel invalido: " + accel + " (aehd)");
+        if (hasArg(a, "-nome")) a = nameArg(a);
         // comandos de desenvolvimento da Fase 1 (VHDX)
         switch (a[0]) {
             case "list": {
                 listCmd();
+                nameList();
                 return;
             }
             case "gui": case "nogui": case "poweroff": {
@@ -59659,11 +59661,13 @@ class Vm{
                 return;
             }
             case "boot": {
+                if (diskBusy(a)) return;
                 bootCmd(a);
                 return;
             }
             case "-windowsLento": case "-windowsRapido": throw new RuntimeException("o perfil " + a[0] + " nao existe mais: use -windows");
             case "-ubuntu": case "-alpine": case "-android": case "-windows": {
+                if (diskBusy(a)) return;
                 profileCmd(a);
                 return;
             }
@@ -59769,7 +59773,96 @@ class Vm{
                 return;
             }
             default:
-                throw new RuntimeException("comando desconhecido: " + a[0]);
+                nameRun(a);
+        }
+    }
+
+    // ---------- nomes salvos: c:\tmp\yvm\names\NOME = 1 linha com o comando (y vm -PERFIL ...) ----------
+    final String NAMEDIR = "c:\\tmp\\yvm\\names";
+    final String NAMECMDS = " list gui nogui poweroff help boot fontes installaehd uninstallaehd pctest jittest extracttest acltest e1000test cputest tcgbench irqtest"
+        + " difftest fpntest mmxtest nettest vgatest aehdtest virgltest vhdxcreate vhdxinfo vhdxtoraw vhdxfromraw vhdxread vhdxwrite ";
+    String nameSave;        // -nome: nome a gravar quando os discos abrirem sem erro
+    String nameLine;
+    String vmName;          // nome desta VM no y vm list (-nome NOME ou y vm NOME)
+
+    boolean isProfile(String s) { return s.equals("-windows") || s.equals("-ubuntu") || s.equals("-android") || s.equals("-alpine"); }
+
+    // letras, numeros, _ e ponto no meio (sem espaco nem -); nem comando do Vm nem dispositivo do Windows (con, nul...)
+    boolean nameOk(String n) {
+        String l = n.toLowerCase(java.util.Locale.ROOT);
+        return n.matches("[\\p{L}0-9_]([\\p{L}0-9_.]{0,62}[\\p{L}0-9_])?") && !NAMECMDS.contains(" " + l + " ") && !l.matches("(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\..*)?");
+    }
+
+    // tira o -nome NOME da linha e guarda o resto para gravar
+    String[] nameArg(String[] a) {
+        if (!isProfile(a[0])) throw new RuntimeException("-nome so vale ao ligar uma VM: y vm -PERFIL [opcoes] -nome NOME");
+        java.util.ArrayList<String> l = new java.util.ArrayList<>();
+        for (int i = 0; i < a.length; i++) {
+            if (!a[i].equals("-nome")) { l.add(a[i]); continue; }
+            if (nameSave != null) throw new RuntimeException("-nome repetido");
+            if (i + 1 >= a.length || a[i + 1].startsWith("-")) throw new RuntimeException("falta o nome: -nome NOME");
+            nameSave = a[++i];
+            if (i + 1 < a.length && !a[i + 1].startsWith("-")) throw new RuntimeException("o nome nao pode ter espaco: " + nameSave + " " + a[i + 1]);
+        }
+        if (!nameOk(nameSave)) throw new RuntimeException("nome invalido: " + nameSave + " (use letras, numeros e _, sem espaco nem -; nao pode ser um comando, como list)");
+        StringBuilder sb = new StringBuilder("y vm");
+        String ant = "";
+        for (String x : l) {
+            // caminho relativo e gravado completo: o nome liga de qualquer pasta
+            if (" -disco -iso -tmp -script -shot ".contains(" " + ant + " ") && !new java.io.File(x).isAbsolute())
+                x = new java.io.File(x).getAbsoluteFile().toPath().normalize().toString();
+            ant = x;
+            if (x.indexOf('"') >= 0) throw new RuntimeException("-nome nao aceita aspas dentro de um parametro: " + x);
+            sb.append(' ').append(x.isEmpty() || x.matches(".*\\s.*") ? "\"" + x + "\"" : x);
+        }
+        nameLine = sb.toString();
+        vmName = nameSave;
+        return l.toArray(new String[0]);
+    }
+
+    void nameWrite() throws Exception {
+        java.io.File f = new java.io.File(NAMEDIR, nameSave);
+        f.getParentFile().mkdirs();
+        java.nio.file.Files.write(f.toPath(), (nameLine + "\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        System.out.println("[yvm] nome salvo: " + f.getPath() + "   (ligar: y vm " + nameSave + ")");
+    }
+
+    // 1a linha com texto ("" = vazio)
+    String nameRead(java.io.File f) throws Exception {
+        String t = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        if (!t.isEmpty() && t.charAt(0) == 0xFEFF) t = t.substring(1);
+        for (String s : t.split("\r?\n")) if (!s.trim().isEmpty()) return s.trim();
+        return "";
+    }
+
+    // y vm NOME: mostra o arquivo e a linha salva, e liga a VM com ela
+    void nameRun(String[] a) throws Exception {
+        java.io.File f = new java.io.File(NAMEDIR, a[0]);
+        if (!nameOk(a[0]) || !f.isFile()) throw new RuntimeException("comando desconhecido: " + a[0]);
+        if (a.length > 1) throw new RuntimeException("o nome salvo nao aceita parametros extras: y vm " + a[0]);
+        String s = nameRead(f);
+        java.util.ArrayList<String> l = new java.util.ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"([^\"]*)\"|(\\S+)").matcher(s);
+        while (m.find()) l.add(m.group(1) != null ? m.group(1) : m.group(2));
+        if (l.size() > 2 && l.get(0).equals("y") && l.get(1).equals("vm")) l.subList(0, 2).clear();
+        if (l.isEmpty() || !isProfile(l.get(0)) || l.contains("-nome")) throw new RuntimeException("linha invalida em " + f.getPath() + " (esperado: y vm -PERFIL [opcoes])");
+        if (diskBusy(l.toArray(new String[0]))) return;
+        System.out.println(f.getPath());
+        System.out.println(s);
+        vmName = f.getCanonicalFile().getName();
+        run(l.toArray(new String[0]));
+    }
+
+    // fim do y vm list
+    void nameList() {
+        java.io.File[] fs = new java.io.File(NAMEDIR).listFiles(f -> f.isFile() && nameOk(f.getName()));
+        if (fs == null || fs.length == 0) return;
+        java.util.Arrays.sort(fs);
+        System.out.println("nomes:");
+        for (java.io.File f : fs) {
+            String s;
+            try { s = nameRead(f); } catch (Throwable e) { s = "(nao foi possivel ler: " + e + ")"; }
+            System.out.println(f.getName() + " -> " + (s.isEmpty() ? "(vazio)" : s));
         }
     }
 
@@ -59805,6 +59898,9 @@ class Vm{
                 Ver as VMs ligadas e desligar uma delas de forma limpa (outro terminal):
                     y vm list
                     y vm poweroff 1234
+                Salvar a linha de comando com um nome e depois ligar so pelo nome:
+                    y vm -windows -disco D:\\vm\\win11.vhdx -cpu 4 -nome win
+                    y vm win
             USO
                 y vm -PERFIL [opcoes]
             PERFIS
@@ -59829,10 +59925,12 @@ class Vm{
                                  Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
+                -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\tmp\\yvm\\names\\NOME; ligar de novo: y vm NOME
+                                 Sem espaco nem - no nome. Caminho relativo e salvo completo. Repetir o nome substitui a linha. Os nomes aparecem no fim do y vm list. Para tirar um, apague o arquivo.
                 -nogui           inicia sem janela (nao usa a parte grafica; mostrar depois: y vm gui PID)
                 -v               mostra os parametros internos e a serial do convidado
             VMS EM EXECUCAO (outro terminal)
-                y vm list        lista as VMs ligadas neste host: PID, tela (gui/nogui), perfil, CPUs, RAM, discos
+                y vm list        lista as VMs ligadas neste host: PID, nome salvo, tela (gui/nogui), perfil, CPUs, RAM, discos; no fim, os nomes salvos
                 y vm nogui PID   esconde a janela da VM (ela continua rodando)
                 y vm gui PID     mostra a janela de novo, no mesmo tamanho e posicao (iniciada com -nogui: tela padrao)
                 y vm poweroff PID   desliga o convidado de forma limpa (botao de energia ACPI, como o da janela)
@@ -73562,6 +73660,7 @@ class Vm{
         int to = parseIntArg(a, "-timeout", shot == null ? 0 : 30);
         try {
             openStorage(a);
+            if (nameSave != null) nameWrite();
             bootRun(a, ncpu, ram, shot, self, win, to);
         } finally {
             for (Blk d : diskList) try { d.close(); } catch (Throwable t) { System.err.println("[yvm] erro ao fechar disco: " + t); }
@@ -73997,7 +74096,7 @@ class Vm{
     }
 
     String ctlCmd(String c) throws Exception {
-        if (c.equals("info")) return "ok\tpid=" + ProcessHandle.current().pid() + "\ttela=" + ctlTela() + "\t" + ctlInfo + "\tseg=" + (System.currentTimeMillis() - ctlT0) / 1000;
+        if (c.equals("info")) return "ok\tpid=" + ProcessHandle.current().pid() + "\ttela=" + ctlTela() + "\t" + ctlInfo + ctlUses() + "\tseg=" + (System.currentTimeMillis() - ctlT0) / 1000;
         if (c.equals("poweroff")) {   // botao de energia ACPI (desligamento limpo), igual ao botao da janela
             Pc[] ph = winPh;
             Pc p = ph == null ? null : ph[0];
@@ -74131,7 +74230,8 @@ class Vm{
     void listCmd() throws Exception {
         java.util.List<Long> pids = ctlPids();
         if (pids.isEmpty()) { System.out.println("[yvm] nenhuma VM em execucao"); return; }
-        System.out.println(String.format("%-8s %-10s %-14s %-4s %-7s %-6s %-9s %s", "PID", "TELA", "PERFIL", "CPU", "RAM", "ACCEL", "LIGADA", "DISCOS"));
+        java.util.ArrayList<String[]> rows = new java.util.ArrayList<>();   // PID, NAME, resto, discos (os extras vao nas linhas de baixo)
+        rows.add(new String[]{"PID", "NAME", String.format("%-10s %-14s %-4s %-7s %-9s", "TELA", "PERFIL", "CPU", "RAM", "LIGADA"), "DISCOS"});
         for (long pid : pids) {
             try {
                 String rep = ctlSend(pid, "info");
@@ -74139,12 +74239,56 @@ class Vm{
                 java.util.HashMap<String, String> m = ctlMap(rep);
                 long s = Long.parseLong(m.getOrDefault("seg", "0"));
                 String up = s >= 3600 ? s / 3600 + "h" + String.format("%02d", s % 3600 / 60) + "m" : s >= 60 ? s / 60 + "m" + String.format("%02d", s % 60) + "s" : s + "s";
-                System.out.println(String.format("%-8d %-10s %-14s %-4s %-7s %-6s %-9s %s", pid, m.getOrDefault("tela", "?"), m.getOrDefault("perfil", "?"),
-                    m.getOrDefault("cpu", "?"), m.getOrDefault("ram", "?"), m.getOrDefault("accel", "?"), up, m.getOrDefault("disco", "")));
+                rows.add(new String[]{"" + pid, m.getOrDefault("nome", "-"), String.format("%-10s %-14s %-4s %-7s %-9s", m.getOrDefault("tela", "?"), m.getOrDefault("perfil", "?"),
+                    m.getOrDefault("cpu", "?"), m.getOrDefault("ram", "?"), up), m.getOrDefault("disco", "")});
             } catch (Throwable e) {
-                System.out.println(String.format("%-8d (sem resposta: %s)", pid, e.getMessage()));
+                rows.add(new String[]{"" + pid, "-", "(sem resposta: " + e.getMessage() + ")", ""});
             }
         }
+        int w = 4;
+        for (String[] r : rows) w = Math.max(w, r[1].length());
+        for (String[] r : rows) {
+            String l = String.format("%-8s %-" + w + "s %s ", r[0], r[1], r[2]);
+            System.out.println(l + r[3].replace(";", "\n" + " ".repeat(l.length())));
+        }
+    }
+
+    String diskKey(String p) {
+        java.io.File f = new java.io.File(p);
+        try { p = f.getCanonicalPath(); } catch (java.io.IOException e) { p = f.getAbsolutePath(); }
+        return p.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    // algum -disco ja esta numa VM ligada (inclusive entre varios, ou inserido pela janela)? Diz como mostrar a tela dela e nao liga:
+    // duas VMs gravando no mesmo disco o corrompem. So passa quando as duas usam -snapshot.
+    boolean diskBusy(String[] a) {
+        java.util.HashSet<String> my = new java.util.HashSet<>();
+        for (int i = 0; i < a.length - 1; i++) if (a[i].equals("-disco")) my.add(diskKey(a[i + 1]));
+        if (my.isEmpty()) return false;
+        java.util.List<Long> pids;
+        try { pids = ctlPids(); } catch (Throwable e) { return false; }
+        boolean busy = false;
+        for (long pid : pids) {
+            try {
+                java.util.HashMap<String, String> m = ctlMap(ctlSend(pid, "info"));
+                if (hasArg(a, "-snapshot") && "1".equals(m.get("snap"))) continue;
+                boolean hit = false;
+                for (String d : m.containsKey("usa") ? m.get("usa").split("\\|") : m.getOrDefault("disco", "").split(";")) hit |= !d.isEmpty() && my.contains(diskKey(d));
+                if (!hit) continue;
+                busy = true;
+                if ("gui".equals(m.get("tela"))) System.out.println("tela ja em uso!");
+                else System.out.println("use para mostrar a tela ja em uso\ny vm gui " + pid);
+            } catch (Throwable e) { /* VM que nao responde: segue */ }
+        }
+        return busy;
+    }
+
+    // discos da VM (-disco e os inseridos pela janela), para o diskBusy de outra partida
+    String ctlDisks = "";
+    String ctlUses() {
+        StringBuilder sb = new StringBuilder(ctlDisks);
+        synchronized (hotDisks) { for (Object[] h : hotDisks) sb.append('|').append(diskKey((String) h[0])); }
+        return "\tsnap=" + (snapOn ? 1 : 0) + "\tusa=" + sb;
     }
 
     // y vm gui PID / nogui PID
@@ -74173,9 +74317,11 @@ class Vm{
         winPh = ph;
         hostEndHook();
         {
-            StringBuilder ds = new StringBuilder();
-            for (int i = 0; i < a.length - 1; i++) if (a[i].equals("-disco") || a[i].equals("-iso")) ds.append(ds.length() > 0 ? ";" : "").append(a[i + 1]);
-            ctlStart("perfil=" + (profile == null ? "boot" : profile) + "\tcpu=" + ncpu + "\tram=" + (ram / MiB) + "M\taccel=" + accel + "\tdisco=" + ds);
+            StringBuilder ds = new StringBuilder(), us = new StringBuilder();
+            for (int i = 0; i < a.length - 1; i++) if (a[i].equals("-disco")) us.append(us.length() > 0 ? "|" : "").append(diskKey(a[i + 1]));
+            ctlDisks = us.toString();
+            for (int i = 0; i < a.length - 1; i++) if (a[i].equals("-disco") || a[i].equals("-iso")) ds.append(ds.length() > 0 ? ";" : "").append(new java.io.File(a[i + 1]).getAbsoluteFile().toPath().normalize());
+            ctlStart((vmName == null ? "" : "nome=" + vmName + "\t") + "perfil=" + (profile == null ? "boot" : profile) + "\tcpu=" + ncpu + "\tram=" + (ram / MiB) + "M\taccel=" + accel + "\tdisco=" + ds);
         }
         System.out.println("[yvm] RAM " + (ram % (1024 * MiB) == 0 ? ram / (1024 * MiB) + " GB" : ram / MiB + " MB") + ", " + ncpu + (ncpu == 1 ? " CPU" : " CPUs"));
         System.out.println("[yvm] pid " + ProcessHandle.current().pid() + (noGui && shot == null ? " sem janela (-nogui). Mostrar: y vm gui " + ProcessHandle.current().pid() : ""));
