@@ -30,6 +30,7 @@
 # obs5: o install-to-disk.sh cria disco GPT que da boot em BIOS e em UEFI (bios_grub + EFI + raiz ext4)
 # obs6: tela e serial ttyS0 na ISO (menu do GRUB, gui e nogui) e no sistema instalado: serve para o
 #       qemu -nographic -serial mon:stdio (na entrada nogui e no modo nogui a serial e o console principal)
+# obs7: teclado ABNT2 (br): sudo bash apply-keyboard.sh   (fica na home, na live e no instalado, como o apply-network.sh)
 # obs4: versoes muito antigas pode nao funcionar, depende do repositorio
 set -euo pipefail
 
@@ -344,7 +345,8 @@ if [ -n "$APT_CMD" ]; then
   # ATENÇÃO: esta lista ESPELHA o 'apt-get install' do setup.sh (chroot).
   # Se mudar a lista lá, mude aqui também, senão o cache pré-aquecido diverge.
   APT_BASE_PKGS="linux-generic casper initramfs-tools grub-efi-amd64-signed \
-grub-pc-bin shim-signed systemd-resolved locales sudo curl"
+grub-pc-bin shim-signed systemd-resolved locales sudo curl \
+keyboard-configuration console-setup kbd"
 
   apt_remote_open() {   # $1=suite $2=mirror  -> prepara $APTROOT/$APTGET e roda 'update'
     local suite="$1" mir="$2" sec trust=""
@@ -652,7 +654,7 @@ apt-get install -y ${NO_RECO} \
   linux-generic casper initramfs-tools \
   grub-efi-amd64-signed grub-pc-bin shim-signed \
   \${RESOLVED_PKG} \
-  locales sudo curl \${EXTRA_FIXED} \
+  locales sudo curl keyboard-configuration console-setup kbd \${EXTRA_FIXED} \
   firefox-
 
 # locale
@@ -923,6 +925,8 @@ Esta e uma imagem LIVE (esta rodando da ISO, ainda nao instalada).
 # ou
 # sudo install-to-disk.sh /dev/sda
 # as vezes vem com /dev/vda
+# teclado ABNT2 (br), na live e de novo depois de instalar:
+# sudo bash apply-keyboard.sh
 # extra apos instalar
 # curl -fsSL "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/config_tap0.sh?$(date +%s)" | bash
 
@@ -1007,6 +1011,46 @@ echo "OK. Se uma placa nao pegou, confira com 'ip -brief link' (assumi ens3/ens4
 APPLYNET
 chmod +x "$CHROOT/etc/skel/apply-network.sh"
 
+# ---- apply-keyboard.sh na home (~) via /etc/skel ----------------------------
+# Poe o teclado em ABNT2 (br). Fica em ~/apply-keyboard.sh na live e no instalado.
+echo ">> Colocando apply-keyboard.sh em /etc/skel (vai pra ~)..."
+cat > "$CHROOT/etc/skel/apply-keyboard.sh" <<'APPLYKBD'
+#!/usr/bin/env bash
+# Poe o teclado em portugues do Brasil (ABNT2) e deixa salvo para os proximos boots.
+#   sudo bash apply-keyboard.sh        (assim nao precisa da tecla / , que em US sai na tecla ; do ABNT2)
+# Outro teclado:
+#   sudo KB_LAYOUT=us KB_MODEL=pc105 bash apply-keyboard.sh
+#   sudo KB_LAYOUT=us KB_MODEL=pc105 KB_VARIANT=intl bash apply-keyboard.sh
+# Na live vale ate desligar; no sistema instalado fica permanente.
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "ERRO: rode com sudo."; exit 1; }
+
+KB_LAYOUT="${KB_LAYOUT:-br}"
+KB_MODEL="${KB_MODEL:-abnt2}"
+KB_VARIANT="${KB_VARIANT:-}"
+
+command -v setupcon >/dev/null 2>&1 || {
+  echo "ERRO: falta o setupcon. Instale: apt install keyboard-configuration console-setup kbd"; exit 1; }
+
+echo ">> Teclado: layout=$KB_LAYOUT modelo=$KB_MODEL variante=${KB_VARIANT:-nenhuma}"
+cat > /etc/default/keyboard <<KBD
+XKBMODEL="${KB_MODEL}"
+XKBLAYOUT="${KB_LAYOUT}"
+XKBVARIANT="${KB_VARIANT}"
+XKBOPTIONS=""
+BACKSPACE="guess"
+KBD
+
+# --save-only: guarda o mapa para os proximos boots; --force: aplica ja, sem exigir estar num console
+setupcon --save-only || echo "AVISO: o setupcon nao guardou o mapa." >&2
+if setupcon --force; then
+  echo "OK. Teste no console: \\ | / ? ; :"
+else
+  echo "AVISO: salvo, mas nao aplicado agora (por SSH ou serial e normal). Vale no proximo boot." >&2
+fi
+echo "Na area de trabalho (GNOME), confira tambem em Configuracoes > Teclado."
+APPLYKBD
+chmod +x "$CHROOT/etc/skel/apply-keyboard.sh"
 cleanup; trap - EXIT   # desmonta antes de empacotar o squashfs
 
 # ----------------------------- 5) squashfs -----------------------------------
