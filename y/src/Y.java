@@ -357,7 +357,7 @@ cat buffer.log
 
     public void go(String[] args){    
         args=initEnvByParm(args);
-        System.setProperty("https.protocols", "TLSv1.1");
+        System.setProperty("https.protocols", "TLSv1.2,TLSv1.3"); // System.setProperty("https.protocols", "TLSv1.1");
         System.setProperty("line.separator", "\n");
         //REMOVED_GRAAL_START
         try_load_libraries();
@@ -59472,8 +59472,6 @@ exit 0
 
 //<editor-fold desc="Vm">
 class Vm{
-
-    // ---------- constantes ----------
     final int MiB = 1048576;
     final byte[] G_REGION_BAT = guid("2DC27766-F623-4200-9D64-115E9BFD4A08");
     final byte[] G_REGION_META = guid("8B7CA206-4790-4B9A-B8FE-575F050F886E");
@@ -59825,9 +59823,10 @@ class Vm{
                                  Sem ponte/compartilhamento no Windows o convidado so fala com o host (IP fixo nos dois lados).
                 -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP).
                                  Sem -comRede a placa existe com o cabo desligado: o botao de rede da janela liga a qualquer momento.
-                -comSom          sobe com a placa de som (vale em todos os perfis). Sem ele a VM nao tem som.
                                  -net none = sem placa. O Windows 11 ja tem o driver da e1000 (rede sem instalar nada).
                                  -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
+                -comSom          ja nasce com o som ligado (vale em todos os perfis).
+                                 Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
                 -nogui           inicia sem janela (nao usa a parte grafica; mostrar depois: y vm gui PID)
@@ -59879,7 +59878,7 @@ class Vm{
                 Todos os perfis: placa de som Intel HDA (so reproducao, sem microfone). O som do convidado sai pela
                 saida de audio padrao do host; o volume/mudo do convidado valem. Nada a instalar no Ubuntu (driver snd_hda_intel).
                 O som nao depende da janela: continua tocando com -nogui / nogui PID.
-                O botao de som da barra da janela cala/liga o som no host. O padrao e SEM placa de som: use -comSom. No Windows vale o driver "High Definition Audio" dele.
+                O botao de som da barra da janela cala/liga o som no host. A VM nasce calada; com -comSom ja nasce com som. No Windows vale o driver "High Definition Audio" dele.
             TOOLS NO CONVIDADO (o que instalar dentro da VM; equivale ao "VMware Tools")
                 O Vm nao tem pacote proprio de tools. O botao da caixa de ferramentas da janela ajuda a instalar (ver JANELA).
                 No Linux usa o que ele ja traz:
@@ -71473,7 +71472,7 @@ class Vm{
 
         // ================= som: Intel HDA (ICH6, 8086:2668) + codec de saida estereo (como o "hda-output" do QEMU, 1af4:0012) =================
         // Linux (snd_hda_intel) e Windows (hdaudio) ja trazem o driver. So reproducao (sem microfone). O som sai pela saida padrao
-        // do host (javax.sound.sampled), em thread propria (independe da janela). So existe com -comSom (ou YVM_SOM=1).
+        // do host (javax.sound.sampled), em thread propria (independe da janela). Sempre existe (YVM_SOM=0 tira); nasce calada sem -comSom.
         // YVM_SOMWAV=arq.wav (diagnostico): grava em arq o que foi tocado. Com -v sai "[som]".
         // Fluxos 0-3 = entrada (nunca usados: o codec nao tem ADC), 4-7 = saida. INTx (sem MSI).
         Hda hda;
@@ -71990,8 +71989,8 @@ class Vm{
             // area de transferencia (spice-vdagent): perfis -alpine, -ubuntu e -windows por padrao; YVM_VSERIAL=0 desliga, =1 liga em qualquer perfil. Sempre o ultimo slot (nao muda os outros)
             String vs = System.getenv("YVM_VSERIAL");
             if ("1".equals(vs) || (!"0".equals(vs) && ("alpine".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || "android".equals(profile)))) vser = new VirtioSerial(slot++);
-            // som (Intel HDA): so com -comSom (ou YVM_SOM=1), em qualquer perfil. Depois do virtio-serial (nao muda os outros slots)
-            if (withSnd || "1".equals(System.getenv("YVM_SOM"))) hda = new Hda(slot++);
+            // som (Intel HDA): em todos os perfis (YVM_SOM=0 = sem placa). Depois do virtio-serial (nao muda os outros slots)
+            if (withSnd) hda = new Hda(slot++);
             // VM sem controlador AHCI (disco pv, sem -iso): leitor de CD vazio num AHCI proprio, no ULTIMO slot (nao muda os outros)
             if (cdAhci == null && cdAlways) {
                 Ahci a2 = new Ahci(slot++);
@@ -73866,7 +73865,7 @@ class Vm{
     Jna jna;
     volatile java.util.function.Function<Boolean, String> winShow;   // posto pelo openWindow: true = mostra, false = esconde; devolve null ou o erro
     volatile java.awt.Frame winFr;
-    boolean withSnd;            // -comSom: VM com a placa de som (padrao: sem)
+    boolean withSnd;            // VM com a placa de som (padrao: sim; YVM_SOM=0 = sem)
     volatile boolean noGui, ctlWin, winMade;   // noGui = iniciou sem janela; ctlWin = pode ter janela; winMade = janela ja criada pelo "gui PID"
     volatile Pc[] winPh;
     Thread ctlThread;
@@ -74124,7 +74123,8 @@ class Vm{
         final Thread[] wt = {null};
         long end = to > 0 ? System.nanoTime() + to * 1000000000L : Long.MAX_VALUE;
         winDone = false;
-        withSnd = hasArg(a, "-comSom");
+        withSnd = !"0".equals(System.getenv("YVM_SOM"));
+        sndMute = !hasArg(a, "-comSom") && !"1".equals(System.getenv("YVM_SOM"));   // nasce calada; o botao de som da janela liga
         noGui = hasArg(a, "-nogui");
         ctlWin = shot == null;
         winMade = false; winShow = null; winFr = null;
