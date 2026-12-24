@@ -31,6 +31,7 @@
 # obs6: tela e serial ttyS0 na ISO (menu do GRUB, gui e nogui) e no sistema instalado: serve para o
 #       qemu -nographic -serial mon:stdio (na entrada nogui e no modo nogui a serial e o console principal)
 # obs7: teclado ABNT2 (br): sudo bash apply-keyboard.sh   (fica na home, na live e no instalado, como o apply-network.sh)
+# obs8: pasta compartilhada com o Windows (Samba): sudo bash apply-smb.sh   (fica na home tambem; precisa de internet)
 # obs4: versoes muito antigas pode nao funcionar, depende do repositorio
 set -euo pipefail
 
@@ -927,6 +928,8 @@ Esta e uma imagem LIVE (esta rodando da ISO, ainda nao instalada).
 # as vezes vem com /dev/vda
 # teclado ABNT2 (br), na live e de novo depois de instalar:
 # sudo bash apply-keyboard.sh
+# compartilhar /share com o Windows (Samba), depois de instalar:
+# sudo bash apply-smb.sh
 # extra apos instalar
 # curl -fsSL "https://raw.githubusercontent.com/ywanes/utility_y/master/y/src/config_tap0.sh?$(date +%s)" | bash
 
@@ -1051,6 +1054,97 @@ fi
 echo "Na area de trabalho (GNOME), confira tambem em Configuracoes > Teclado."
 APPLYKBD
 chmod +x "$CHROOT/etc/skel/apply-keyboard.sh"
+
+# ---- apply-smb.sh na home (~) via /etc/skel ---------------------------------
+# Instala o Samba e compartilha /share com o Windows. Fica em ~/apply-smb.sh na live e no instalado.
+echo ">> Colocando apply-smb.sh em /etc/skel (vai pra ~)..."
+cat > "$CHROOT/etc/skel/apply-smb.sh" <<'APPLYSMB'
+#!/usr/bin/env bash
+# Instala o Samba e compartilha uma pasta com o Windows (precisa de internet para o apt).
+#   sudo bash apply-smb.sh                    (pergunta a senha do compartilhamento)
+#   sudo SMB_PASS=minhasenha bash apply-smb.sh
+# Outro usuario, nome ou pasta:
+#   sudo SMB_USER=base SHARE_NAME=share SHARE_PATH=/share bash apply-smb.sh
+# No Windows, com o tap0 (rode antes o apply-network.sh):
+#   \\f100--200.ipv6-literal.net\share
+# Pode rodar de novo: refaz so a secao do compartilhamento e guarda o smb.conf original em smb.conf.antes-smb.
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "ERRO: rode com sudo."; exit 1; }
+
+SMB_USER="${SMB_USER:-${SUDO_USER:-}}"
+SMB_PASS="${SMB_PASS:-}"
+SHARE_NAME="${SHARE_NAME:-share}"
+SHARE_PATH="${SHARE_PATH:-/share}"
+CONF="/etc/samba/smb.conf"
+
+[ -n "$SMB_USER" ] && [ "$SMB_USER" != "root" ] || { echo "ERRO: diga o usuario: sudo SMB_USER=base bash apply-smb.sh"; exit 1; }
+id "$SMB_USER" >/dev/null 2>&1 || { echo "ERRO: o usuario '$SMB_USER' nao existe."; exit 1; }
+case "$SHARE_NAME" in ""|global|homes|printers|*[!A-Za-z0-9_-]*) echo "ERRO: SHARE_NAME invalido: '$SHARE_NAME'"; exit 1 ;; esac
+case "$SHARE_PATH" in /?*) ;; *) echo "ERRO: SHARE_PATH tem que comecar com / e nao pode ser a raiz."; exit 1 ;; esac
+SMB_GROUP="$(id -gn "$SMB_USER")"
+
+echo ">> Usuario : $SMB_USER"
+echo ">> Pasta   : $SHARE_PATH  (compartilhada como '$SHARE_NAME')"
+
+if ! command -v smbd >/dev/null 2>&1 || ! command -v testparm >/dev/null 2>&1; then
+  echo ">> Instalando o Samba ..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y samba
+fi
+
+# pasta nova fica do usuario; pasta que ja existe nao tem o dono trocado
+if [ ! -d "$SHARE_PATH" ]; then
+  mkdir -p "$SHARE_PATH"
+  chown "$SMB_USER:$SMB_GROUP" "$SHARE_PATH"
+fi
+
+[ -e "$CONF.antes-smb" ] || cp -p "$CONF" "$CONF.antes-smb"
+NEW="$(mktemp)"; trap 'rm -f "$NEW"' EXIT
+# tira a secao antiga deste compartilhamento e liga o 'disable netbios' no [global]
+awk -v s="$SHARE_NAME" '
+  /^[ \t]*\[/ { n=$0; gsub(/^[ \t]*\[|\].*$/, "", n); skip=(tolower(n)==tolower(s)); g=(tolower(n)=="global") }
+  skip { next }
+  g && /^[ \t]*disable netbios[ \t]*=/ { next }
+  { print }
+  g && /^[ \t]*\[/ { print "   disable netbios = yes" }
+' "$CONF" > "$NEW"
+cat >> "$NEW" <<SMB
+[$SHARE_NAME]
+   path = $SHARE_PATH
+   read only = no
+   valid users = $SMB_USER
+   force user = $SMB_USER
+   force group = $SMB_GROUP
+   oplocks = no
+   level2 oplocks = no
+SMB
+testparm -s "$NEW" >/dev/null 2>&1 || { echo "ERRO: smb.conf novo invalido; nada foi trocado."; testparm -s "$NEW" || true; exit 1; }
+cat "$NEW" > "$CONF"
+
+# a senha do Samba e separada da senha de login
+if [ -n "$SMB_PASS" ]; then
+  printf '%s\n%s\n' "$SMB_PASS" "$SMB_PASS" | smbpasswd -s -a "$SMB_USER"
+elif pdbedit -L -u "$SMB_USER" >/dev/null 2>&1; then
+  echo ">> Senha do Samba de '$SMB_USER' ja existe; mantida (para trocar: sudo smbpasswd $SMB_USER)."
+else
+  echo ">> Crie a senha do compartilhamento para '$SMB_USER':"
+  smbpasswd -a "$SMB_USER"
+fi
+
+systemctl disable --now nmbd 2>/dev/null || true    # so serve ao netbios, que fica desligado
+systemctl enable smbd
+systemctl restart smbd
+if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep -q '^Status: active'; then ufw allow 445/tcp; fi
+
+echo
+if systemctl is-active --quiet smbd; then
+  echo "OK. Samba ligado. No Windows:  \\\\f100--200.ipv6-literal.net\\$SHARE_NAME   (usuario $SMB_USER)"
+else
+  echo "ERRO: o smbd nao subiu. Veja: systemctl status smbd"; exit 1
+fi
+APPLYSMB
+chmod +x "$CHROOT/etc/skel/apply-smb.sh"
 cleanup; trap - EXIT   # desmonta antes de empacotar o squashfs
 
 # ----------------------------- 5) squashfs -----------------------------------

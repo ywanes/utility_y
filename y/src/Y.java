@@ -59881,7 +59881,7 @@ class Vm{
                 Ubuntu, instalar a partir da ISO:
                     y vm vhdxCreate D:\\vm\\ubuntu.vhdx 20G
                     y vm -ubuntu -iso D:\\iso\\ubuntu-live-server-amd64.iso -disco D:\\vm\\ubuntu.vhdx
-                Alpine ligado ao adaptador TAP do host chamado "tap0" (sem NAT):
+                Alpine com internet e tambem ligado ao adaptador TAP do host chamado "tap0" (2 placas):
                     y vm -alpine -disco D:\\vm\\alpine.vhdx -tap tap0
                 Testar sem gravar nada no disco:
                     y vm -ubuntu -disco D:\\vm\\ubuntu.vhdx -snapshot -tmp D:\\tmp
@@ -59914,8 +59914,10 @@ class Vm{
                 -snapshot        nao grava no disco (mudancas somem ao fechar; temporario em -tmp DIR, padrao c:\\tmp)
                 -net pv|e1000|none       placa de rede (NAT: o convidado sai para a internet pelo host)
                 -fwd H:V         porta H do host (127.0.0.1) -> porta V do convidado (pode repetir)
-                -tap [NOME]      em vez do NAT, liga a placa a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
+                -tap [NOME]      liga o convidado a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
                                  ou GUID; sem NOME = 1o adaptador TAP livre). Exige o driver tap-windows6 instalado no host.
+                                 No -ubuntu e no -alpine sao 2 placas: a 1a com internet (NAT; no Ubuntu, ens3) e a 2a no TAP (ens4).
+                                 No -windows e no -android a placa unica vai para o TAP, em vez do NAT.
                                  Sem ponte/compartilhamento no Windows o convidado so fala com o host (IP fixo nos dois lados).
                 -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP).
                                  Sem -comRede a placa existe com o cabo desligado: o botao de rede da janela liga a qualquer momento.
@@ -72104,9 +72106,15 @@ class Vm{
 
         VirtioNet vnet;   // placa de rede criada pelo initDisks (uma das duas ou nenhuma)
         E1000 e1k;
+        VirtioNet vnet2;  // com NAT e TAP juntos: a do TAP
+        E1000 e1k2;
         void initDisks() {
             boolean ah = diskCtl.equals("ahci");
             int slot = 3;
+            // NAT e TAP juntos (-tap no Linux): placas nos slots 3 e 4, antes dos discos, como no QEMU: ens3 = internet, ens4 = TAP
+            final boolean two = nat != null && tap != null;
+            if (two && netModel.equals("virtio")) { vnet = new VirtioNet(slot++, nat); vnet2 = new VirtioNet(slot++, tap); }
+            if (two && netModel.equals("e1000")) { e1k = new E1000(slot++, nat); e1k2 = new E1000(slot++, tap); }
             // leitor de CD: sempre existe (vazio sem -iso), para o botao ISO da janela trocar a midia. YVM_CDVAZIO=0 = so com -iso (como antes).
             final boolean cdAlways = !"0".equals(System.getenv("YVM_CDVAZIO"));
             if (cdrom != null || (ah && !diskList.isEmpty())) {
@@ -72122,7 +72130,7 @@ class Vm{
                 try { new VirtioBlk(slot++, vx.toLowerCase().endsWith(".vhdx") ? new BlkVhdx(vx, true) : new BlkRaw(vx, true)); System.out.println("[yvm] disco pv extra: " + vx); }
                 catch (Exception e) { throw new RuntimeException(e); }
             }
-            NetBack nb = tap != null ? tap : nat;
+            NetBack nb = two ? null : tap != null ? tap : nat;
             if (nb != null && netModel.equals("virtio")) vnet = new VirtioNet(slot++, nb);
             if (nb != null && netModel.equals("e1000")) { e1k = new E1000(slot++, nb); if (!netLink) e1k.linkSet(); }
             // area de transferencia (spice-vdagent): perfis -alpine, -ubuntu e -windows por padrao; YVM_VSERIAL=0 desliga, =1 liga em qualquer perfil. Sempre o ultimo slot (nao muda os outros)
@@ -73689,9 +73697,12 @@ class Vm{
             return;
         }
         if (tn != null) {
-            if (hasArg(a, "-fwd") || hasArg(a, "-nat-v")) throw new RuntimeException("-fwd e -nat-v so valem na rede NAT (sem -tap)");
+            // Linux: 2 placas, NAT + TAP (YVM_TAPNAT=0 = so a do TAP). Windows e Android: so a do TAP
+            boolean two = ("ubuntu".equals(profile) || "alpine".equals(profile)) && !"0".equals(System.getenv("YVM_TAPNAT"));
+            if (!two && (hasArg(a, "-fwd") || hasArg(a, "-nat-v"))) throw new RuntimeException("-fwd e -nat-v so valem na rede NAT (sem -tap)");
             tap = new Tap(tn, hasArg(a, "-v"));
-            return;
+            if (!two) return;
+            tap.guestMacCfg[5] = 0x57;   // MAC diferente da placa do NAT
         }
         nat = new Nat(f -> { });
         nat.verbose = hasArg(a, "-nat-v");
@@ -74281,6 +74292,22 @@ class Vm{
             } catch (Throwable e) { /* VM que nao responde: segue */ }
         }
         return busy;
+    }
+
+    // PID de outra VM ligada que ja usa este disco, ou 0 (disco inserido com a VM rodando). Mesma regra do diskBusy
+    long diskUser(String path) {
+        String k = diskKey(path);
+        java.util.List<Long> pids;
+        try { pids = ctlPids(); } catch (Throwable e) { return 0; }
+        for (long pid : pids) {
+            if (pid == ProcessHandle.current().pid()) continue;
+            try {
+                java.util.HashMap<String, String> m = ctlMap(ctlSend(pid, "info"));
+                if (snapOn && "1".equals(m.get("snap"))) continue;
+                for (String d : m.containsKey("usa") ? m.get("usa").split("\\|") : m.getOrDefault("disco", "").split(";")) if (!d.isEmpty() && k.equals(diskKey(d))) return pid;
+            } catch (Throwable e) { /* VM que nao responde: segue */ }
+        }
+        return 0;
     }
 
     // discos da VM (-disco e os inseridos pela janela), para o diskBusy de outra partida
@@ -75881,7 +75908,7 @@ class Vm{
     Blk cdrom;
     String diskCtl = "virtio";      // virtio | ahci
     Nat nat;                        // rede NAT (sobrevive ao reset); null = sem placa de rede
-    Tap tap;                        // rede TAP (-tap; sobrevive ao reset); quando existe, nat e null
+    Tap tap;                        // rede TAP (-tap; sobrevive ao reset); no -ubuntu/-alpine existe junto com o nat (2 placas), nos outros o nat e null
     String netModel = "none";       // virtio | e1000 | none
     // tela inicial do Android: a maior destas que cabe na area util do monitor do host (janela em 43,27 + barra de 30)
     volatile int[] androidSz;          // ultimo tamanho pedido pela janela (sobrevive ao reset)
@@ -75902,7 +75929,7 @@ class Vm{
     boolean netCable(Pc p, boolean up) {
         if (netModel.equals("none") || (nat == null && tap == null)) return false;
         netLink = up;
-        if (p != null) { if (p.vnet != null) p.vnet.linkSet(); if (p.e1k != null) p.e1k.linkSet(); }
+        if (p != null) { if (p.vnet != null) p.vnet.linkSet(); if (p.e1k != null) p.e1k.linkSet(); if (p.vnet2 != null) p.vnet2.linkSet(); if (p.e1k2 != null) p.e1k2.linkSet(); }
         System.out.println("[yvm] rede: cabo " + (up ? "ligado" : "desligado"));
         Runnable rp = barRepaint;
         if (rp != null) rp.run();
@@ -75918,9 +75945,11 @@ class Vm{
     String hdAdd(Pc p, String path) {
         if (p == null || p.cdAhci == null) return "VM sem controlador para disco extra";
         Pc.Ahci a = p.cdAhci;
+        String cp;
+        try { cp = new java.io.File(path).getCanonicalPath(); } catch (Throwable t) { cp = path; }
+        long up = diskUser(cp);   // fora do synchronized: a outra VM pode estar perguntando a esta ao mesmo tempo
+        if (up != 0) return "disco ja em uso pela VM " + up + ": " + cp;
         synchronized (hotDisks) {
-            String cp;
-            try { cp = new java.io.File(path).getCanonicalPath(); } catch (Throwable t) { cp = path; }
             for (Object[] h : hotDisks) if (((String) h[0]).equalsIgnoreCase(cp)) return "disco ja esta na VM: " + cp;
             int port = a.freePort();
             if (port < 0) return "sem porta livre para mais um disco";
