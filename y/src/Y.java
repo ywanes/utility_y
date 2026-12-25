@@ -44406,6 +44406,7 @@ class ArtCraft {
                 lightcraft = 'Adobe Lightroom'; pdfcraft = 'Adobe Acrobat'; effectcraft = 'Adobe After Effects'
                 designcraft = 'Adobe InDesign'; wordcraft = 'Microsoft Word'; gridcraft = 'Microsoft Excel'
                 deckcraft = 'Microsoft PowerPoint'; soundcraft = 'Avid Pro Tools'; cadcraft = 'Autodesk AutoCAD'; figcraft = 'Figma'
+                stencil = 'LightBurn'; material = 'Blender'
             }
 
             # de-para da categoria (texto do README em ingles -> portugues); categoria nova, fora daqui, fica em ingles
@@ -44424,6 +44425,7 @@ class ArtCraft {
                 'Recording, editing and mixing audio' = 'Gravação, edição e mixagem de áudio'
                 'Presentations and slide shows'       = 'Apresentações e slides'
                 'Computer-aided design and drafting'  = 'Desenho e projeto assistido por computador (CAD)'
+                'Cut preparation'                     = 'Preparação para corte'
                 'Spreadsheets and data'               = 'Planilhas e dados'
                 'See how any website, app or game works, then have AI build your own version' = 'Desenvolvimento com IA'
             }
@@ -48794,7 +48796,9 @@ class Particao {
     /**
      * Cresce, desmontado e como o resize2fs, o ext2/ext3/ext4 que comeca em off ate caber em bytes. Grupos novos levam
      * bitmaps e tabela de inodes (zerada) dentro do proprio grupo (vale com e sem flex_bg); o ultimo grupo antigo, se
-     * incompleto, ganha os blocos que faltavam; se a GDT precisar de mais blocos, usa os reservados do resize_inode (sem
+     * incompleto, ganha os blocos que faltavam. Com checksum nos descritores (uninit_bg ou metadata_csum) os bitmaps dos
+     * grupos novos nao sao gravados (BLOCK_UNINIT + INODE_UNINIT: o kernel os monta no primeiro uso), menos o do ultimo;
+     * gravados, alocavam um bloco do VHDX dinamico por grupo. Se a GDT precisar de mais blocos, usa os reservados do resize_inode (sem
      * eles: recusa e diz o maximo). Checksums: metadata_csum (crc32c) ou gdt_csum/uninit_bg (crc16).
      * Tudo e lido e validado antes; antes.rodar() (a GPT) e a primeira gravacao. Ordem: area nova (grupos novos), bitmap
      * do ultimo grupo antigo, copias da GDT e do superbloco, resize_inode, GDT primaria e por ultimo o superbloco primario.
@@ -48939,7 +48943,7 @@ class Particao {
             dPut32(gd, o, 8, 0x28, b64, pos + 2);
             dPut16(gd, o, 12, 0x2C, b64, tamG - usado);
             dPut16(gd, o, 14, 0x2E, b64, ipg);
-            put16(gd, o + 18, flagsNovo);
+            put16(gd, o + 18, flagsNovo != 0 && g < nng - 1 ? flagsNovo | 0x2 : flagsNovo);   // BLOCK_UNINIT, menos no ultimo
             if (flagsNovo != 0) dPut16(gd, o, 28, 0x32, b64, ipg);   // itable_unused
             byte[] bm = new byte[B];
             for (long b = 0; b < usado; b++) bitSet(bm, b);
@@ -49026,8 +49030,10 @@ class Particao {
             int o = (int) (g * ds);
             long ini = first + g * bpg, tab = off + d32(gd, o, 8, 0x28, b64) * B;
             for (long x = 0; x < itb * B; x += z.length) gravar(tab + x, z, 0, (int) Math.min(z.length, itb * B - x));
-            gravar(off + d32(gd, o, 0, 0x20, b64) * B, bmNovos.get(g), 0, B);
-            gravar(off + d32(gd, o, 4, 0x24, b64) * B, bmI, 0, B);
+            if ((le16(gd, o + 18) & 0x2) == 0) {                       // BLOCK_UNINIT: os bitmaps nao vao para o disco
+                gravar(off + d32(gd, o, 0, 0x20, b64) * B, bmNovos.get(g), 0, B);
+                gravar(off + d32(gd, o, 4, 0x24, b64) * B, bmI, 0, B);
+            }
             if (temSb.test(g)) gravar(off + ini * B, sbDoGrupo.apply(g), 0, 1024);
             gAtual[0] = g; gdtDoGrupo.rodar();
         }
@@ -52036,12 +52042,14 @@ class Particao {
 
     /**
      * ext4 vazio em off: bloco 4 KB, 1 inode a cada 16 KB, sparse_super, extents, dir_index, journal (inode 8) e
-     * lost+found; sem 64bit (ate 16 TB) e sem metadata_csum (os descritores levam o crc16 do uninit_bg). As tabelas de
+     * lost+found; sem 64bit (ate 16 TB) e sem metadata_csum (os descritores levam o crc16 do uninit_bg). flex_bg de 16
+     * grupos (como o mke2fs): bitmaps e tabelas de inodes dos 16 ficam juntos no 1o deles, a cada 2 GB; espalhados em
+     * cada grupo de 128 MB, alocavam um bloco do VHDX dinamico por grupo e o arquivo inchava. As tabelas de
      * inodes dos grupos 1+ nao sao zeradas aqui (INODE_UNINIT + itable_unused): o kernel zera em segundo plano na
      * primeira montagem, como o lazy_itable_init do mke2fs.
      */
     private void gerarExt4(long off, long bytes, String nome) throws Exception {
-        final int B = 4096, BPG = 32768, ISZ = 256, DESC = 32, LF = 4;
+        final int B = 4096, BPG = 32768, ISZ = 256, DESC = 32, LF = 4, FLEX = 16;
         long tot = bytes / B;
         if (tot > 0xFFFFFFFFL) throw new Exception("ext4 (sem 64bit) vai ate 16 TB.");
         long jb = tot < 32768 ? 1024 : tot < 262144 ? 4096 : tot < 524288 ? 8192 : tot < 4194304 ? 16384 : tot < 8388608 ? 32768 : 65536;
@@ -52055,12 +52063,21 @@ class Particao {
             if (ng > 1 && ultimo < (ext4Sb(ng - 1) ? 1 + gdt : 0) + 2 + itb + 50) tot = (long) (ng - 1) * BPG;
             else break;
         }
-        // layout de cada grupo: [superbloco + GDT] (so nos grupos com copia), bitmap de blocos, de inodes, tabela de inodes
-        long[] bb = new long[ng], fim = new long[ng], usado = new long[ng];
+        // layout de cada grupo: [superbloco + GDT] (so nos grupos com copia); no 1o de cada FLEX grupos vem depois os
+        // bitmaps de blocos, os de inodes e as tabelas de inodes de todos eles
+        long[] bb = new long[ng], bi = new long[ng], ti = new long[ng], fim = new long[ng], usado = new long[ng];
         for (int g = 0; g < ng; g++) {
             long ini = (long) g * BPG;
-            bb[g] = ini + (ext4Sb(g) ? 1 + gdt : 0);
-            usado[g] = bb[g] + 2 + itb;                        // fim do que esta ocupado (tudo contiguo desde o inicio do grupo)
+            usado[g] = ini + (ext4Sb(g) ? 1 + gdt : 0);        // fim do que esta ocupado (tudo contiguo desde o inicio do grupo)
+            if (g % FLEX == 0) {
+                int n = Math.min(FLEX, ng - g);
+                for (int k = 0; k < n; k++) {
+                    bb[g + k] = usado[g] + k;
+                    bi[g + k] = usado[g] + n + k;
+                    ti[g + k] = usado[g] + 2 * n + (long) k * itb;
+                }
+                usado[g] += (long) n * (2 + itb);
+            }
             fim[g] = Math.min(ini + BPG, tot);
             if (usado[g] > fim[g]) throw new Exception("pequena demais para ext4.");
         }
@@ -52094,7 +52111,7 @@ class Particao {
             int o = g * DESC;
             long livres = fim[g] - usado[g];
             livresB += livres;
-            put32(gd, o, (int) bb[g]); put32(gd, o + 4, (int) bb[g] + 1); put32(gd, o + 8, (int) bb[g] + 2);
+            put32(gd, o, (int) bb[g]); put32(gd, o + 4, (int) bi[g]); put32(gd, o + 8, (int) ti[g]);
             put16(gd, o + 12, (int) livres);
             put16(gd, o + 14, g == 0 ? ipg - 11 : ipg);
             put16(gd, o + 16, g == 0 ? 2 : 0);                 // raiz e lost+found
@@ -52143,7 +52160,7 @@ class Particao {
         put32(sb, 64, agora); put32(sb, 76, 1);                // lastcheck, rev 1 (dinamico)
         put32(sb, 84, 11); put16(sb, 88, ISZ);
         put32(sb, 92, 0x4 | 0x8 | 0x20);                       // compat: has_journal, ext_attr, dir_index
-        put32(sb, 96, 0x2 | 0x40);                             // incompat: filetype, extents
+        put32(sb, 96, 0x2 | 0x40 | 0x200);                     // incompat: filetype, extents, flex_bg
         put32(sb, 100, 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40);  // ro: sparse_super, large_file, huge_file, uninit_bg, dir_nlink, extra_isize
         System.arraycopy(uuid, 0, sb, 104, 16);
         if (nome != null) {                                    // s_volume_name (16 bytes)
@@ -52159,6 +52176,7 @@ class Particao {
         put32(sb, 268 + 60, (int) (jb * B >>> 32)); put32(sb, 268 + 64, (int) (jb * B));
         put16(sb, 348, 32); put16(sb, 350, 32);                // min/want extra_isize
         put32(sb, 352, 1);                                     // hash com sinal (char do x86)
+        sb[372] = (byte) Integer.numberOfTrailingZeros(FLEX);  // s_log_groups_per_flex
 
         // diretorios: raiz (., .., lost+found) e lost+found (., .. e 3 blocos vazios)
         byte[] dR = new byte[B], dL = new byte[LF * B];
@@ -52188,9 +52206,9 @@ class Particao {
             for (int i = ipg; i < 8 * B; i++) bmI[i / 8] |= (byte) (1 << (i % 8));   // fim do bitmap de inodes: 1
             if (g == 0) for (int i = 0; i < 11; i++) bmI[i / 8] |= (byte) (1 << (i % 8));
             gravar(off + bb[g] * B, bmB, 0, B);
-            gravar(off + (bb[g] + 1) * B, bmI, 0, B);
+            gravar(off + bi[g] * B, bmI, 0, B);
         }
-        long tab = off + (bb[0] + 2) * B;
+        long tab = off + ti[0] * B;
         for (long o = 0; o < (long) itb * B; o += z.length) gravar(tab + o, z, 0, (int) Math.min(z.length, (long) itb * B - o));
         gravar(tab, it, 0, B);
         gravar(off + raiz * B, dR, 0, B);
@@ -59933,6 +59951,8 @@ class Vm{
                                  -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
                 -comSom          ja nasce com o som ligado (vale em todos os perfis).
                                  Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
+                -comMic          ja nasce com o microfone ligado (o microfone padrao do host; vale em todos os perfis). Ver SOM.
+                                 Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
                 -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\config\\yvm\\names\\NOME; ligar de novo: y vm NOME
@@ -59940,7 +59960,7 @@ class Vm{
                 -nogui           inicia sem janela (nao usa a parte grafica; mostrar depois: y vm gui PID)
                 -v               mostra os parametros internos e a serial do convidado
             VMS EM EXECUCAO (outro terminal)
-                y vm list        lista as VMs ligadas neste host: PID, nome salvo, tela (gui/nogui), perfil, CPUs, RAM, discos; no fim, os nomes salvos
+                y vm list        lista as VMs ligadas neste host: comando que mostra a janela (y vm gui PID), nome salvo, tela (gui/nogui), perfil, CPUs, RAM, discos; no fim, os nomes salvos
                 y vm nogui PID   esconde a janela da VM (ela continua rodando)
                 y vm gui PID     mostra a janela de novo, no mesmo tamanho e posicao (iniciada com -nogui: tela padrao)
                                  VM ligada por outro usuario ou pelo SYSTEM: a janela abre na sua tela. Cada VM tem uma tela por vez: ela some
@@ -59988,10 +60008,14 @@ class Vm{
                 Com a VGA comum, o agente spice-vdagent (ver abaixo, so X11) troca a resolucao; sem ele a tela e so esticada.
                 YVM_WINRES=0 desliga a troca de resolucao. No -script: resize W H  (ex.: resize 1280 800).
             SOM
-                Todos os perfis: placa de som Intel HDA (so reproducao, sem microfone). O som do convidado sai pela
+                Todos os perfis: placa de som Intel HDA. O som do convidado sai pela
                 saida de audio padrao do host; o volume/mudo do convidado valem. Nada a instalar no Ubuntu (driver snd_hda_intel).
                 O som nao depende da janela: continua tocando com -nogui / nogui PID.
                 O botao de som da barra da janela cala/liga o som no host. A VM nasce calada; com -comSom ja nasce com som. No Windows vale o driver "High Definition Audio" dele.
+                Microfone: a VM nasce com ele mudo; com -comMic ja nasce ligado. O host so abre o microfone enquanto algum programa do convidado grava. O botao do microfone na
+                barra deixa mudo/liga (riscado = mudo: o convidado grava silencio e o microfone do host fica fechado); o botao de som nao mexe nele. Precisa estar liberado no Windows do host: Privacidade > Microfone > aplicativos da area de trabalho.
+                Ligue a VM com o usuario que esta logado: VM do SYSTEM nao deve enxergar o microfone dele, e o visor (y vm gui PID) nao transmite audio.
+                YVM_MIC=0 tira o microfone da placa de som.
             TOOLS NO CONVIDADO (o que instalar dentro da VM; equivale ao "VMware Tools")
                 O Vm nao tem pacote proprio de tools. O botao da caixa de ferramentas da janela ajuda a instalar (ver JANELA).
                 No Linux usa o que ele ja traz:
@@ -60236,12 +60260,38 @@ class Vm{
         return pinOrder;
     }
 
+    // Cada VM reserva as CPUs logicas das suas vCPUs, para duas VMs nao disputarem os mesmos nucleos: na ordem do pinOrder, a 1a livre; sem
+    // livres, divide. A reserva e uma trava de 1 byte (CPU * 64 + vez) em cpus.lock: o Windows a solta quando o processo termina, ate se ele cair.
+    // Vale ate a VM fechar (inclusive no reset: o AEHD exige a vCPU sempre no mesmo nucleo). YVM_PINBASE = escolha fixa antiga, sem reserva.
+    int[] pinMap;                               // vCPU -> posicao no pinOrder; null = a propria vCPU
+    java.nio.channels.FileChannel pinCh;        // aberto ate o fim do processo: fechar solta as travas
+
+    void pinReserve(int ncpu) {
+        if (pinMap != null || System.getenv("YVM_PINBASE") != null) return;
+        try {
+            loadNative();
+            int[] o = pinOrder();
+            if (o == null) return;
+            java.nio.file.Path p = java.nio.file.Path.of(TMPDIR, "cpus.lock");
+            java.nio.file.Files.createDirectories(p.getParent());
+            pinCh = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+            int[] m = new int[ncpu];
+            int n = 0;
+            for (int t = 0; t < 64 && n < ncpu; t++)
+                for (int k = 0; k < o.length && n < ncpu; k++)
+                    if (pinCh.tryLock(o[k] * 64L + t, 1, false) != null) m[n++] = k;
+            if (n == ncpu) { pinMap = m; return; }
+        } catch (Throwable e) { System.err.println("[yvm] CPUs nao reservadas (" + e + "): esta VM pode dividir nucleos com outra"); }
+        try { if (pinCh != null) pinCh.close(); } catch (java.io.IOException e) { /* fica a escolha fixa */ }
+        pinCh = null;
+    }
+
     // prende a thread atual na CPU logica da vCPU i; retorna a mascara anterior (0 = nao prendeu)
     long pinVcpu(int i, boolean verbose) {
         int[] o = pinOrder();
         if (o == null) return 0;
         String pb = System.getenv("YVM_PINBASE");   // desloca a escolha do nucleo: 2 VMs em paralelo (bancada) nao disputam a mesma CPU logica
-        int k = (i + (pb == null ? 0 : Integer.parseInt(pb.trim()))) % o.length;
+        int k = pinMap != null && i < pinMap.length ? pinMap[i] : (i + (pb == null ? 0 : Integer.parseInt(pb.trim()))) % o.length;
         long prev = nPin(1L << o[k]);
         if (verbose && prev != 0) System.out.println("[yvm] vCPU " + i + " presa na CPU logica " + o[k] + " (nucleo " + pinKind[k] + ")");
         return prev;
@@ -71852,10 +71902,12 @@ class Vm{
         }
 
         // ================= som: Intel HDA (ICH6, 8086:2668) + codec de saida estereo (como o "hda-output" do QEMU, 1af4:0012) =================
-        // Linux (snd_hda_intel) e Windows (hdaudio) ja trazem o driver. So reproducao (sem microfone). O som sai pela saida padrao
+        // Linux (snd_hda_intel) e Windows (hdaudio) ja trazem o driver. O som sai pela saida padrao
         // do host (javax.sound.sampled), em thread propria (independe da janela). Sempre existe (YVM_SOM=0 tira); nasce calada sem -comSom.
         // YVM_SOMWAV=arq.wav (diagnostico): grava em arq o que foi tocado. Com -v sai "[som]".
-        // Fluxos 0-3 = entrada (nunca usados: o codec nao tem ADC), 4-7 = saida. INTx (sem MSI).
+        // Fluxos 0-3 = entrada, 4-7 = saida. INTx (sem MSI). Com microfone (sempre; YVM_MIC=0 tira) o codec e o "hda-micro" do QEMU (1af4:0032): mais ADC (nid 4) e
+        // pino de microfone (nid 5); a entrada padrao do host so fica aberta enquanto o convidado grava.
+        // YVM_MICWAV=arq.wav (diagnostico, 16 bits estereo): o microfone le do arquivo, em laco, em vez do host.
         Hda hda;
         class Hda extends BarDev {
             final int NS = 8;
@@ -71865,10 +71917,14 @@ class Vm{
             final long wall0 = System.nanoTime();
             final int[] sCtl = new int[NS], sSts = new int[NS], sLpib = new int[NS], sCbl = new int[NS], sLvi = new int[NS], sFifow = new int[NS], sFmt = new int[NS], sBe = new int[NS];
             final long[] sBdl = new long[NS], sBp = new long[NS], sT0 = new long[NS], sDone = new long[NS];
-            // codec (nid 0 raiz, 1 grupo de audio, 2 DAC, 3 pino de saida)
+            // codec (nid 0 raiz, 1 grupo de audio, 2 DAC, 3 pino de saida, 4 ADC, 5 pino do microfone)
+            final boolean mic = withMic;
+            final int nids = mic ? 6 : 4, codecId = mic ? 0x1AF40032 : 0x1AF40012;
+            int aStream, aChan, aFmt, aPinctl, aCfg, aGainL, aGainR;
+            boolean aMuteL, aMuteR;
             int cStream, cChan, cFmt, cPinctl, cCfg, gainL, gainR;
             boolean muteL, muteR;
-            final int[] cPow = new int[4];
+            final int[] cPow = new int[6];
             final int[] gt = new int[128];
             // host
             volatile boolean quit;
@@ -71877,6 +71933,14 @@ class Vm{
             volatile int lineRate;
             volatile long lineBad;
             volatile boolean opening;
+            // microfone do host: micLine muda so com a trava micLock
+            final Object micLock = new Object();
+            javax.sound.sampled.TargetDataLine micLine;
+            int micRate, micCh;
+            boolean micOpening, micFill;
+            long micBad, micUsed, micBytes;
+            byte[] micWav;
+            int micPos;
             java.io.RandomAccessFile wav;
             long wavBytes, played;
             final String wavPath = System.getenv("YVM_SOMWAV");
@@ -71910,6 +71974,12 @@ class Vm{
                 codecReset();
                 for (int i = 0; i < NS; i++) sSts[i] = 0x20;
                 lineFor(48000);      // aquece a saida do host
+                String mw = System.getenv("YVM_MICWAV");
+                if (mic && mw != null && !mw.isEmpty()) {
+                    try { byte[] w = java.nio.file.Files.readAllBytes(java.nio.file.Path.of(mw)); micWav = java.util.Arrays.copyOfRange(w, 44, 44 + (w.length - 44) / 4 * 4); }
+                    catch (Exception e) { System.err.println("[mic] YVM_MICWAV: " + e); }
+                    if (micWav != null && micWav.length == 0) micWav = null;
+                }
                 th = new Thread(this::work, "som");
                 th.setDaemon(true);
                 th.start();
@@ -71917,13 +71987,15 @@ class Vm{
                     quit = true;
                     try { th.join(3000); } catch (InterruptedException e) { /* fim */ }
                     try { if (line != null) line.close(); } catch (Exception e) { /* fim */ }
+                    micClose();
                     wavClose();
-                    if (verbose) System.err.println("[som] fechado, " + played + " bytes tocados");
+                    if (verbose) System.err.println("[som] fechado, " + played + " bytes tocados" + (mic ? ", " + micBytes + " gravados" : ""));
                 });
             }
 
             void codecReset() {
                 cStream = 0; cChan = 0; cFmt = 0x11; cPinctl = 0x40; cCfg = 0x00004010; gainL = gainR = 0x4a; muteL = muteR = false;
+                aStream = 0; aChan = 0; aFmt = 0x11; aPinctl = 0x20; aCfg = 0x00A05020; aGainL = aGainR = 0x4a; aMuteL = aMuteR = false;
                 java.util.Arrays.fill(cPow, 0);
             }
 
@@ -71951,10 +72023,12 @@ class Vm{
             // ---- codec ----
             int param(int nid, int p) {
                 switch (nid) {
-                    case 0: return p == 0 ? 0x1AF40012 : p == 2 ? 0x00100101 : p == 4 ? 0x00010001 : 0;
-                    case 1: return p == 4 ? 0x00020002 : p == 5 ? 1 : p == 8 ? 0x0808 : p == 0x0A ? 0x20060 : p == 0x0B ? 1 : p == 0x0F ? 0x0F : 0;
+                    case 0: return p == 0 ? codecId : p == 2 ? 0x00100101 : p == 4 ? 0x00010001 : 0;
+                    case 1: return p == 4 ? 0x00020000 | (nids - 2) : p == 5 ? 1 : p == 8 ? 0x0808 : p == 0x0A ? 0x20060 : p == 0x0B ? 1 : p == 0x0F ? 0x0F : 0;
                     case 2: return p == 9 ? 0x1D : p == 0x0A ? 0x20060 : p == 0x0B ? 1 : p == 0x12 ? 0x80034A4A : 0;
                     case 3: return p == 9 ? 0x400101 : p == 0x0C ? 0x10 : p == 0x0E ? 1 : 0;
+                    case 4: return p == 9 ? 0x10011B : p == 0x0A ? 0x20060 : p == 0x0B ? 1 : p == 0x0D ? 0x80034A4A : p == 0x0E ? 1 : 0;
+                    case 5: return p == 9 ? 0x400001 : p == 0x0C ? 0x20 : 0;
                     default: return 0;
                 }
             }
@@ -71962,7 +72036,8 @@ class Vm{
             int verb(int v) {
                 int nid = (v >>> 20) & 0x7F, vb = (v >>> 8) & 0xFFF, pl;
                 if ((vb & 0xF00) == 0xF00 || (vb & 0xF00) == 0x700) pl = v & 0xFF; else { vb &= 0xF00; pl = v & 0xFFFF; }
-                if (nid > 3) return 0;
+                if (nid >= nids) return 0;
+                if (nid >= 4) return verbMic(nid, vb, pl);
                 switch (vb) {
                     case 0xF00: return param(nid, pl);
                     case 0xF02: return nid == 3 && pl == 0 ? 2 : 0;
@@ -71987,8 +72062,39 @@ class Vm{
                         return 0;
                     case 0xF05: return cPow[nid] | (cPow[nid] << 4);
                     case 0x705: cPow[nid] = pl & 3; return 0;
-                    case 0xF20: return nid == 1 ? 0x1AF40012 : 0;
+                    case 0xF20: return nid == 1 ? codecId : 0;
                     case 0x7FF: if (nid == 1) codecReset(); return 0;
+                    default: return 0;
+                }
+            }
+
+            // nid 4 = ADC, nid 5 = pino do microfone
+            int verbMic(int nid, int vb, int pl) {
+                boolean adc = nid == 4;
+                switch (vb) {
+                    case 0xF00: return param(nid, pl);
+                    case 0xF02: return adc && pl == 0 ? 5 : 0;
+                    case 0xF1C: return adc ? 0 : aCfg;
+                    case 0x71C: case 0x71D: case 0x71E: case 0x71F:
+                        if (!adc) { int sh = (vb - 0x71C) * 8; aCfg = (aCfg & ~(0xFF << sh)) | (pl << sh); }
+                        return 0;
+                    case 0xF07: return adc ? 0 : aPinctl;
+                    case 0x707: if (!adc) aPinctl = pl; return 0;
+                    case 0xA00: return adc ? aFmt : 0;
+                    case 0x200: if (adc) aFmt = pl; return 0;
+                    case 0xF06: return adc ? (aStream << 4) | aChan : 0;
+                    case 0x706: if (adc) { aStream = pl >> 4; aChan = pl & 15; } return 0;
+                    case 0xB00:
+                        if (!adc || (pl & 0x8000) != 0) return 0;
+                        return (pl & 0x2000) != 0 ? aGainL | (aMuteL ? 0x80 : 0) : aGainR | (aMuteR ? 0x80 : 0);
+                    case 0x300:
+                        if (adc && (pl & 0x4000) != 0) {
+                            if ((pl & 0x2000) != 0) { aGainL = pl & 0x7F; aMuteL = (pl & 0x80) != 0; }
+                            if ((pl & 0x1000) != 0) { aGainR = pl & 0x7F; aMuteR = (pl & 0x80) != 0; }
+                        }
+                        return 0;
+                    case 0xF05: return cPow[nid] | (cPow[nid] << 4);
+                    case 0x705: cPow[nid] = pl & 3; return 0;
                     default: return 0;
                 }
             }
@@ -72089,7 +72195,7 @@ class Vm{
                                     if (verbose) {
                                         int[] f = fmtOf(sFmt[i]);
                                         System.err.println("[som] fluxo " + i + ((nv & 2) != 0 ? " inicia: " + f[0] + " Hz, " + f[1] + " bytes/amostra, " + f[2] + " canais, tag " + ((nv >> 20) & 15)
-                                            + " (DAC na " + cStream + "), cbl=" + sCbl[i] + " lvi=" + sLvi[i] : " para, lpib=" + sLpib[i]));
+                                            + " (" + (i >= 4 ? "DAC na " + cStream : "ADC na " + aStream) + "), cbl=" + sCbl[i] + " lvi=" + sLvi[i] : " para, lpib=" + sLpib[i]));
                                     }
                                 }
                             }
@@ -72177,7 +72283,7 @@ class Vm{
                 if (ch) updateIntx();
             }
 
-            // move ate n bytes do fluxo i (saida: convidado -> buf; entrada: zeros -> convidado); chamar com a trava
+            // move ate n bytes do fluxo i (saida: convidado -> buf; entrada: buf -> convidado); chamar com a trava
             int xfer(int i, byte[] buf, int n, boolean out) {
                 long cbl = sCbl[i] & 0xFFFFFFFFL;
                 int ents = (sLvi[i] & 0xFF) + 1, done = 0, guard = 0;
@@ -72192,7 +72298,7 @@ class Vm{
                     if (c > 0) {
                         long h = hva(addr + sBp[i], (int) c);
                         if (out) { if (h != 0) nPeek(h, buf, done, (int) c); else java.util.Arrays.fill(buf, done, done + (int) c, (byte) 0); }
-                        else if (h != 0) nPoke(h, new byte[(int) c], 0, (int) c);
+                        else if (h != 0) nPoke(h, buf, done, (int) c);
                         lp += c; sBp[i] += c; done += (int) c;
                     }
                     if (sBp[i] >= ln) {
@@ -72268,15 +72374,109 @@ class Vm{
                 return null;
             }
 
+            void micClose() {
+                javax.sound.sampled.TargetDataLine l;
+                synchronized (micLock) { l = micLine; micLine = null; }
+                if (l == null) return;
+                try { l.close(); } catch (Exception e) { /* fim */ }
+                if (verbose) System.err.println("[mic] microfone do host fechado");
+            }
+
+            // abre o microfone padrao do host na taxa pedida, em thread propria (abrir demora); null = ainda nao ha (o convidado grava silencio)
+            javax.sound.sampled.TargetDataLine micFor(int rate) {
+                synchronized (micLock) {
+                    if (micLine != null && micRate == rate) return micLine;
+                    if (micOpening || quit || System.nanoTime() < micBad) return null;
+                    micOpening = true;
+                }
+                Thread t = new Thread(() -> {
+                    micClose();
+                    Throwable err = null;
+                    for (int ch = 2; ch >= 1; ch--) {
+                        javax.sound.sampled.TargetDataLine l = null;
+                        try {
+                            javax.sound.sampled.AudioFormat af = new javax.sound.sampled.AudioFormat(rate, 16, ch, true, false);
+                            l = javax.sound.sampled.AudioSystem.getTargetDataLine(af);
+                            l.open(af, rate / 2 * 2 * ch);      // 500 ms
+                            l.start();
+                            boolean late;
+                            synchronized (micLock) { late = quit; if (!late) { micLine = l; micRate = rate; micCh = ch; micFill = true; } micOpening = false; }
+                            if (late) l.close();
+                            else if (verbose) System.err.println("[mic] microfone do host aberto: " + rate + " Hz, " + ch + " canal(is)");
+                            return;
+                        } catch (Throwable e) {
+                            err = e;
+                            try { if (l != null) l.close(); } catch (Exception e2) { /* tenta mono */ }
+                        }
+                    }
+                    synchronized (micLock) { micBad = System.nanoTime() + 5000000000L; micOpening = false; }
+                    System.err.println("[mic] sem microfone no host (" + err + "): o convidado grava silencio");
+                }, "mic-abre");
+                t.setDaemon(true);
+                t.start();
+                return null;
+            }
+
+            // enche pcm com nf quadros do microfone (16 bits estereo); o que faltar vira silencio. Devolve a correcao de ritmo (ns) para sT0; MIN_VALUE = zerar o atraso
+            long micRead(byte[] pcm, int nf, int rate) {
+                if (micMute) { java.util.Arrays.fill(pcm, 0, nf * 4, (byte) 0); return 0; }     // botao do microfone
+                if (micWav != null) {
+                    for (int k = 0; k < nf * 4; k++) { pcm[k] = micWav[micPos]; if (++micPos >= micWav.length) micPos = 0; }
+                    return 0;
+                }
+                javax.sound.sampled.TargetDataLine l = micFor(rate);
+                int have = 0;
+                long adj = 0;
+                if (l != null) {
+                    int fs = 2 * micCh, av = l.available() / fs, target = rate / 20;
+                    if (av > rate / 4) {      // atraso acumulado: joga fora o som velho
+                        byte[] z = new byte[(av - target) * fs];
+                        l.read(z, 0, z.length);
+                        av = l.available() / fs;
+                        adj = Long.MIN_VALUE;
+                    }
+                    if (micFill && av >= target) { micFill = false; adj = Long.MIN_VALUE; }       // espera juntar ~50 ms antes de entregar
+                    if (!micFill) {
+                        if (av < nf) micFill = true;
+                        have = Math.max(0, l.read(pcm, 0, Math.min(av, nf) * fs)) / fs;
+                        if (micCh == 1) for (int k = have - 1; k >= 0; k--) { pcm[k * 4 + 2] = pcm[k * 4] = pcm[k * 2]; pcm[k * 4 + 3] = pcm[k * 4 + 1] = pcm[k * 2 + 1]; }
+                        if (adj == 0) adj = av > 2 * target ? -30000L : av < target / 2 ? 30000L : 0;
+                    }
+                }
+                java.util.Arrays.fill(pcm, have * 4, nf * 4, (byte) 0);
+                return adj;
+            }
+
+            // microfone -> buf no formato do fluxo do convidado
+            void micFrames(int i, byte[] buf, byte[] pcm, int nf, int[] f) {
+                long adj = micRead(pcm, nf, f[0]);
+                if (adj == Long.MIN_VALUE) { sT0[i] = System.nanoTime(); sDone[i] = 0; }     // som velho descartado: nao cobrar de novo esse tempo
+                else sT0[i] += adj;
+                int gl, gr, bs = f[1], cn = f[2];
+                synchronized (this) { gl = aMuteL ? 0 : gt[aGainL]; gr = aMuteR ? 0 : gt[aGainR]; }
+                for (int k = 0, p = 0; k < nf; k++) {
+                    int a = (int) (((long) smp(pcm, k * 4, 2) * gl) >> 16), b = (int) (((long) smp(pcm, k * 4 + 2, 2) * gr) >> 16);
+                    for (int c = 0; c < cn; c++, p += bs) {
+                        int v = c == 0 ? a : c == 1 ? b : 0;
+                        if (bs == 1) buf[p] = (byte) ((v >> 8) + 128);
+                        else {
+                            if (bs == 4) buf[p] = buf[p + 1] = 0;
+                            buf[p + bs - 2] = (byte) v; buf[p + bs - 1] = (byte) (v >> 8);
+                        }
+                    }
+                }
+                micBytes += (long) nf * f[1] * f[2];
+            }
+
             void work() {
                 byte[] buf = new byte[1 << 17], pcm = new byte[1 << 17];
                 while (!quit) {
-                    boolean paced = false;
+                    boolean paced = false, rec = false;
                     try {
                         for (int i = 0; i < NS; i++) {
                             int ctl, fm;
-                            boolean play;
-                            synchronized (this) { ctl = (gctl & 1) != 0 ? sCtl[i] : 0; fm = sFmt[i]; play = i >= 4 && ((ctl >> 20) & 15) != 0 && ((ctl >> 20) & 15) == cStream; }
+                            boolean play, in;
+                            synchronized (this) { ctl = (gctl & 1) != 0 ? sCtl[i] : 0; fm = sFmt[i]; play = i >= 4 && ((ctl >> 20) & 15) != 0 && ((ctl >> 20) & 15) == cStream; in = mic && i < 4 && ((ctl >> 20) & 15) != 0 && ((ctl >> 20) & 15) == aStream; }
                             if ((ctl & 2) == 0) continue;
                             if (slog && i >= 4) synchronized (this) { slScan(i); }
                             int[] f = fmtOf(fm);
@@ -72303,11 +72503,14 @@ class Vm{
                                 if (sT0[i] == 0) { sT0[i] = now; sDone[i] = 0; }
                                 long want = (now - sT0[i]) * rate / 1000000000L - sDone[i];
                                 if (want > rate / 5) { sT0[i] = now; sDone[i] = 0; want = 0; }
-                                frames = (int) want;
+                                frames = (int) (in ? Math.min(want, rate / 200) : want);     // gravando: atraso recuperado em passos de ate 5 ms (buffer curto do Windows)
                                 sDone[i] += frames;
                             }
+                            if (in) { rec = true; micUsed = System.nanoTime(); }
                             if (frames <= 0) continue;
                             int n = Math.min(frames * fb, buf.length / fb * fb), got;
+                            if (in) { n = Math.min(n, pcm.length / 4 * fb); micFrames(i, buf, pcm, n / fb, f); }
+                            else if (i < 4) java.util.Arrays.fill(buf, 0, n, (byte) 0);
                             boolean ch;
                             int gl, gr;
                             synchronized (this) {
@@ -72327,7 +72530,8 @@ class Vm{
                             played += nf * 4L;
                             if (l != null) l.write(pcm, 0, nf * 4);
                         }
-                        Thread.sleep(paced ? 1 : 9);
+                        if (mic && (micMute || !rec && System.nanoTime() - micUsed > 1000000000L)) micClose();     // mudo, ou ninguem grava ha 1 s: solta o microfone do host
+                        Thread.sleep(paced || rec ? 1 : 9);
                     } catch (InterruptedException e) {
                         return;
                     } catch (Throwable e) {
@@ -73312,17 +73516,17 @@ class Vm{
     // ---- a VM vista pela janela: na propria VM (TelaLocal) ou pelo pipe, na sessao de outro usuario (TelaPipe) ----
     // estado mostrado na barra; vai como 1 linha chave=valor pelo pipe
     class TelaSt {
-        boolean net, link, snd, mute, cd, tools, busy, rz;   // rz = o convidado aceita trocar de resolucao
+        boolean net, link, snd, mute, mic, micMute, cd, tools, busy, rz;   // rz = o convidado aceita trocar de resolucao
         String iso, prof = "";
         String[] hds = {};
         String text() {
-            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz
+            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tmic=" + mic + "\tmicmute=" + micMute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz
                 + "\tiso=" + (iso == null ? "" : iso) + "\tprof=" + prof + "\thds=" + String.join("|", hds);
         }
         TelaSt from(String s) {
             java.util.HashMap<String, String> m = ctlMap(s);
             java.util.function.Predicate<String> b = k -> "true".equals(m.get(k));
-            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz");
+            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); mic = b.test("mic"); micMute = b.test("micmute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz");
             iso = m.getOrDefault("iso", "").isEmpty() ? null : m.get("iso");
             prof = m.getOrDefault("prof", "");
             hds = m.getOrDefault("hds", "").isEmpty() ? new String[0] : m.get("hds").split("\\|");
@@ -73352,6 +73556,8 @@ class Vm{
         s.link = netLink;
         s.snd = p != null && p.hda != null;
         s.mute = sndMute;
+        s.mic = s.snd && p.hda.mic;
+        s.micMute = micMute;
         s.cd = p != null && p.cdAhci != null;
         s.tools = toolsHas();
         s.busy = toolsBusy;
@@ -73367,7 +73573,7 @@ class Vm{
         return p.vga.gpuResize(w, h) | r;
     }
 
-    // botoes da barra: energia, cabo, som, cad, tools, hd CAMINHO, hdoff CAMINHO, iso CAMINHO ("" = tira a midia)
+    // botoes da barra: energia, cabo, som, mic, cad, tools, hd CAMINHO, hdoff CAMINHO, iso CAMINHO ("" = tira a midia)
     void telaCmd(Pc[] ph, String c, String arg, java.util.function.Consumer<String> msg) {
         Pc p = ph[0];
         String er = null;
@@ -73381,6 +73587,7 @@ class Vm{
             }
             case "cabo": netCable(p, !netLink); return;
             case "som": if (p != null && p.hda != null) { sndMute = !sndMute; System.out.println("[yvm] som " + (sndMute ? "calado" : "ligado")); } return;
+            case "mic": if (p != null && p.hda != null && p.hda.mic) { micMute = !micMute; System.out.println("[yvm] microfone " + (micMute ? "mudo" : "ligado")); } return;
             case "cad": {
                 Thread ct = new Thread(() -> { try { ctrlAltDel(ph[0]); System.out.println("[yvm] Ctrl+Alt+Del enviado ao convidado"); } catch (InterruptedException x) { /* fim */ } }, "yvm-cad");
                 ct.setDaemon(true);
@@ -73886,7 +74093,8 @@ class Vm{
             // 7 tools (-windows: poe no CD o instalador dos drivers e do agente; -ubuntu: digita o comando do apt)
             // 8 Ctrl+Alt+Del para o convidado (o host nao deixa a janela receber essa combinacao)
             // 9 som (liga/cala o som do convidado no host)
-            final int[] role = own ? new int[]{3, 4, 9, 5, 6, 7, 8, 0, 1, 2} : new int[]{0};
+            // 10 microfone (mudo/ligado; nasce mudo sem -comMic)
+            final int[] role = own ? new int[]{3, 4, 9, 10, 5, 6, 7, 8, 0, 1, 2} : new int[]{0};
             final int BH = 30, BW = 46, nb = role.length;
             final int[] hov = {-1}, prs = {-1}, dr = new int[2];
             final boolean[] drag = {false};
@@ -73912,7 +74120,7 @@ class Vm{
                         tx = 34;
                     }
                     TelaSt ts = tl.st();
-                    boolean hasNet = ts.net, hasSnd = ts.snd, hasCd = ts.cd, netLink = ts.link, sndMute = ts.mute, toolsBusy = ts.busy;
+                    boolean hasNet = ts.net, hasSnd = ts.snd, hasCd = ts.cd, netLink = ts.link, sndMute = ts.mute, hasMic = ts.mic, micMute = ts.micMute, toolsBusy = ts.busy;
                     String isoP = ts.iso, profile = ts.prof;
                     int nHot = ts.hds.length;
                     String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? (tl.remota ? "Fechar a janela (a VM continua ligada)" : "Fechar (forca o desligamento)")
@@ -73921,6 +74129,7 @@ class Vm{
                         : hov[0] == 6 ? (!hasCd ? "Sem controlador para disco extra" : "Discos extras: " + nHot + " (clique insere ou remove)")
                         : hov[0] == 8 ? "Enviar Ctrl+Alt+Del ao convidado"
                         : hov[0] == 9 ? (!hasSnd ? "Sem placa de som" : sndMute ? "Som: calado (clique liga)" : "Som: ligado (clique cala)")
+                        : hov[0] == 10 ? (!hasMic ? "Sem microfone" : micMute ? "Microfone: mudo (clique liga)" : "Microfone: ligado (clique deixa mudo)")
                         : hov[0] == 7 ? (toolsBusy ? "Tools: preparando..." : "windows".equals(profile) ? "Tools: poe no CD o instalador dos drivers e do agente (clique)"
                             : "ubuntu".equals(profile) ? "Tools: digita no terminal do convidado o comando que instala o agente (clique)" : "Tools: so nos perfis -windows e -ubuntu")
                         : hov[0] == 5 ? (!hasCd ? "Sem leitor de CD" : isoP != null ? "ISO: " + new java.io.File(isoP).getName() + " (clique remove)" : "ISO: leitor vazio (clique insere)")
@@ -73935,7 +74144,7 @@ class Vm{
                     for (int k = 0; k < nb; k++) {
                         int i = role[k];
                         int x = w - (nb - k) * BW, cx = x + BW / 2, cy = h / 2;
-                        boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 9 && !hasSnd) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !ts.tools);
+                        boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 9 && !hasSnd) && !(i == 10 && !hasMic) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !ts.tools);
                         if (hv) { g.setColor(new java.awt.Color(i == 2 ? 0xE81123 : 0x2F3647)); g.fillRect(x, 0, BW, h); }
                         if (i == 8) {          // Ctrl+Alt+Del: 3 teclas (1 em cima, 2 embaixo) e seta para baixo
                             g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
@@ -73993,7 +74202,20 @@ class Vm{
                                 g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
                                 g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
                                 g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 8, cx + 8, cy - 8));
-                            }                        } else if (i == 4) {   // rede: 3 caixas ligadas; cabo desligado = apagado com risco; sem placa = apagado
+    }
+} else if (i == 10) {  // microfone: capsula, arco e pe; mudo = apagado com risco; sem microfone = apagado
+    g.setColor(new java.awt.Color(!hasMic ? 0x4A5163 : micMute ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
+    g.setStroke(new java.awt.BasicStroke(1.3f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+    g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 2.5, cy - 8, 5, 9.5, 5, 5));
+    g.draw(new java.awt.geom.Arc2D.Double(cx - 5.5, cy - 6.5, 11, 11, 180, 180, java.awt.geom.Arc2D.OPEN));
+    g.draw(new java.awt.geom.Line2D.Double(cx, cy + 4.5, cx, cy + 7.5));
+    g.draw(new java.awt.geom.Line2D.Double(cx - 3, cy + 7.5, cx + 3, cy + 7.5));
+    if (hasMic && micMute) {
+        g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
+        g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+        g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 8, cx + 8, cy - 8));
+    }
+} else if (i == 4) {   // rede: 3 caixas ligadas; cabo desligado = apagado com risco; sem placa = apagado
                             g.setColor(new java.awt.Color(!hasNet ? 0x4A5163 : !netLink ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
                             g.setStroke(new java.awt.BasicStroke(1.3f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
                             g.draw(new java.awt.geom.Rectangle2D.Double(cx - 2.5, cy - 8, 5, 4.5));
@@ -74079,6 +74301,7 @@ class Vm{
                         if (hide[0] != null) hide[0].run();
                     } else if (k == 4) { tl.cmd("cabo", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 9) { tl.cmd("som", ""); bar.repaint(); cv.requestFocus(); }
+                    else if (k == 10) { tl.cmd("mic", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 8) { cv.requestFocus(); tl.cmd("cad", ""); }
                     else if (k == 7) { tl.cmd("tools", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 6) {
@@ -74755,6 +74978,7 @@ class Vm{
     volatile java.util.function.Function<Boolean, String> winShow;   // posto pelo openWindow: true = mostra, false = esconde; devolve null ou o erro
     volatile java.awt.Frame winFr;
     boolean withSnd;            // VM com a placa de som (padrao: sim; YVM_SOM=0 = sem)
+    boolean withMic;            // a placa de som tem microfone (padrao: sim; YVM_MIC=0 = sem, codec antigo)
     volatile boolean noGui, ctlWin, winMade;   // noGui = iniciou sem janela; ctlWin = pode ter janela; winMade = janela ja criada pelo "gui PID"
     volatile Pc[] winPh;
     Thread ctlThread;
@@ -74967,8 +75191,8 @@ class Vm{
     void listCmd() throws Exception {
         java.util.List<Long> pids = ctlPids();
         if (pids.isEmpty()) { System.out.println("[yvm] nenhuma VM em execucao"); return; }
-        java.util.ArrayList<String[]> rows = new java.util.ArrayList<>();   // PID, NAME, resto, discos (os extras vao nas linhas de baixo)
-        rows.add(new String[]{"PID", "NAME", String.format("%-10s %-14s %-4s %-7s %-9s", "TELA", "PERFIL", "CPU", "RAM", "LIGADA"), "DISCOS"});
+        java.util.ArrayList<String[]> rows = new java.util.ArrayList<>();   // PEGAR (comando que mostra a janela), NAME, resto, discos (os extras vao nas linhas de baixo)
+        rows.add(new String[]{"PEGAR", "NAME", String.format("%-10s %-14s %-4s %-7s %-9s", "TELA", "PERFIL", "CPU", "RAM", "LIGADA"), "DISCOS"});
         for (long pid : pids) {
             try {
                 String rep = ctlSend(pid, "info");
@@ -74976,16 +75200,16 @@ class Vm{
                 java.util.HashMap<String, String> m = ctlMap(rep);
                 long s = Long.parseLong(m.getOrDefault("seg", "0"));
                 String up = s >= 3600 ? s / 3600 + "h" + String.format("%02d", s % 3600 / 60) + "m" : s >= 60 ? s / 60 + "m" + String.format("%02d", s % 60) + "s" : s + "s";
-                rows.add(new String[]{"" + pid, m.getOrDefault("nome", "-"), String.format("%-10s %-14s %-4s %-7s %-9s", m.getOrDefault("tela", "?"), m.getOrDefault("perfil", "?"),
+                rows.add(new String[]{"y vm gui " + pid, m.getOrDefault("nome", "-"), String.format("%-10s %-14s %-4s %-7s %-9s", m.getOrDefault("tela", "?"), m.getOrDefault("perfil", "?"),
                     m.getOrDefault("cpu", "?"), m.getOrDefault("ram", "?"), up), m.getOrDefault("disco", "")});
             } catch (Throwable e) {
-                rows.add(new String[]{"" + pid, "-", "(sem resposta: " + e.getMessage() + ")", ""});
+                rows.add(new String[]{"y vm gui " + pid, "-", "(sem resposta: " + e.getMessage() + ")", ""});
             }
         }
-        int w = 4;
-        for (String[] r : rows) w = Math.max(w, r[1].length());
+        int c = 0, w = 4;
+        for (String[] r : rows) { c = Math.max(c, r[0].length()); w = Math.max(w, r[1].length()); }
         for (String[] r : rows) {
-            String l = String.format("%-8s %-" + w + "s %s ", r[0], r[1], r[2]);
+            String l = String.format("%-" + c + "s  %-" + w + "s %s ", r[0], r[1], r[2]);
             System.out.println(l + r[3].replace(";", "\n" + " ".repeat(l.length())));
         }
     }
@@ -75069,6 +75293,9 @@ class Vm{
         long end = to > 0 ? System.nanoTime() + to * 1000000000L : Long.MAX_VALUE;
         winDone = false;
         withSnd = !"0".equals(System.getenv("YVM_SOM"));
+        withMic = !"0".equals(System.getenv("YVM_MIC"));
+        micMute = !hasArg(a, "-comMic");       // nasce mudo; o botao do microfone da janela liga
+        if (!micMute && !(withSnd && withMic)) System.out.println("[yvm] -comMic sem efeito: YVM_SOM=0 ou YVM_MIC=0 tira o microfone");
         sndMute = !hasArg(a, "-comSom") && !"1".equals(System.getenv("YVM_SOM"));   // nasce calada; o botao de som da janela liga
         noGui = hasArg(a, "-nogui");
         ctlWin = shot == null;
@@ -75084,6 +75311,7 @@ class Vm{
         }
         System.out.println("[yvm] RAM " + (ram % (1024 * MiB) == 0 ? ram / (1024 * MiB) + " GB" : ram / MiB + " MB") + ", " + ncpu + (ncpu == 1 ? " CPU" : " CPUs"));
         System.out.println("[yvm] pid " + ProcessHandle.current().pid() + (noGui && shot == null ? " sem janela (-nogui). Mostrar: y vm gui " + ProcessHandle.current().pid() : ""));
+        pinReserve(ncpu);
         while (true) {
             String why;
             try (Pc pc = new Pc(ncpu, ram, hasArg(a, "-v"))) {
@@ -76693,7 +76921,8 @@ class Vm{
         return new int[]{1024, 768};
     }
 
-    volatile boolean sndMute;          // som calado pelo botao da barra (o convidado continua tocando; so o host nao ouve)
+    volatile boolean micMute;          // microfone mudo pelo botao da barra (o convidado grava silencio; o microfone do host fica fechado)
+volatile boolean sndMute;          // som calado pelo botao da barra (o convidado continua tocando; so o host nao ouve)
     volatile boolean netLink = true;   // cabo de rede ligado (botao da barra / "cabo on|off" do script); sobrevive ao reset
     // liga/desliga o cabo de rede do convidado. false = VM sem placa de rede
     boolean netCable(Pc p, boolean up) {
