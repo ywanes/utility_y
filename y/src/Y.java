@@ -59956,6 +59956,8 @@ class Vm{
                                  Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
                 -comMic          ja nasce com o microfone ligado (o microfone padrao do host; vale em todos os perfis). Ver SOM.
                                  Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
+                -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android ja vem ligado.
+                                 So acelera se o convidado tiver driver 3D virtio-gpu: o Linux costuma ter; o Windows nao.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
                 -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\config\\yvm\\names\\NOME; ligar de novo: y vm NOME
@@ -69536,7 +69538,7 @@ class Vm{
                 if (vram == 0) throw new RuntimeException("sem memoria para a VRAM");
                 // virtio-vga: padrao no perfil -ubuntu (a tela acompanha a janela em X11 e Wayland); YVM_VGPU=0 desliga, =1 liga em qualquer perfil
                 String ge = System.getenv("YVM_VGPU");
-                vgpu = "1".equals(ge) || (!"0".equals(ge) && ("ubuntu".equals(profile) || "android".equals(profile) || ("windows".equals(profile) && !tcg)));
+                vgpu = with3D || "1".equals(ge) || (!"0".equals(ge) && ("ubuntu".equals(profile) || "android".equals(profile) || ("windows".equals(profile) && !tcg)));
                 if ("windows".equals(profile)) { gW = 1280; gH = 800; }
                 if ("android".equals(profile)) { int[] z = androidSize(); gW = z[0]; gH = z[1]; }
                 bar2Size = vgpu ? 0x8000 : 4096;
@@ -69563,8 +69565,8 @@ class Vm{
                         dev.msixCap = 0x84; dev.roHi = 0x90;
                         for (int k = 0; k < 3; k++) gMt[k * 4 + 3] = 1;
                     }
-                    String g3e = System.getenv("YVM_VIRGL");   // 3D: padrao no perfil -android (sem ele o Android nao desenha); =1 liga em outro perfil, =0 desliga
-                    if ("1".equals(g3e) || (!"0".equals(g3e) && "android".equals(profile))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
+                    String g3e = System.getenv("YVM_VIRGL");   // 3D: padrao no perfil -android (sem ele o Android nao desenha); =1 ou -3D liga em outro perfil, =0 desliga (-3D vence)
+                    if (with3D || "1".equals(g3e) || (!"0".equals(g3e) && "android".equals(profile))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
                         gEx = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-gl"); th.setDaemon(true); return th; });
                         int r3 = g3(() -> { glLoad(); return glInit(); });
                         if (r3 != 0) throw new RuntimeException("video 3D nao iniciou (etapa " + r3 + "): " + glError());
@@ -75200,6 +75202,7 @@ class Vm{
     volatile java.util.function.Function<Boolean, String> winShow;   // posto pelo openWindow: true = mostra, false = esconde; devolve null ou o erro
     volatile java.awt.Frame winFr;
     boolean withSnd;            // VM com a placa de som (padrao: sim; YVM_SOM=0 = sem)
+    boolean with3D;             // -3D: video 3D (virgl) em qualquer perfil; no -android ja e o padrao
     boolean withMic;            // a placa de som tem microfone (padrao: sim; YVM_MIC=0 = sem, codec antigo)
     volatile boolean noGui, ctlWin, winMade;   // noGui = iniciou sem janela; ctlWin = pode ter janela; winMade = janela ja criada pelo "gui PID"
     volatile Pc[] winPh;
@@ -75515,6 +75518,7 @@ class Vm{
         winDone = false;
         withSnd = !"0".equals(System.getenv("YVM_SOM"));
         withMic = !"0".equals(System.getenv("YVM_MIC"));
+        with3D = hasArg(a, "-3D");
         micMute = !hasArg(a, "-comMic");       // nasce mudo; o botao do microfone da janela liga
         if (!micMute && !(withSnd && withMic)) System.out.println("[yvm] -comMic sem efeito: YVM_SOM=0 ou YVM_MIC=0 tira o microfone");
         sndMute = !hasArg(a, "-comSom") && !"1".equals(System.getenv("YVM_SOM"));   // nasce calada; o botao de som da janela liga
