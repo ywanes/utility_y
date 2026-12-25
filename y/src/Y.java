@@ -3762,7 +3762,7 @@ cat buffer.log
             System.exit(1);
         }
         if ( port == -1 )
-            port = 222;
+            port = 2255;
         if ( pass == null ){
             System.err.println("Senha nao encontrada!");
             System.exit(1);
@@ -11582,7 +11582,7 @@ autoinstall:
     }
 
     public String capturarTokenDoChrome(String url) throws java.io.IOException, java.util.concurrent.ExecutionException, java.lang.InterruptedException {
-        int porta = 222;
+        int porta = 2266;
         java.util.concurrent.CompletableFuture<String> resultado = new java.util.concurrent.CompletableFuture<>();
         com.sun.net.httpserver.HttpServer servidor = com.sun.net.httpserver.HttpServer.create(
             new java.net.InetSocketAddress(porta), 0
@@ -19019,7 +19019,7 @@ while True:
             System.exit(1);
         }                
         if ( port == -1 )
-            port = 222;
+            port = 2244;
         if ( server )
             if ( !send )
                 print_after="# cliente command:\n# y speed -client -ip " + ip + " -port " + port + " -send";
