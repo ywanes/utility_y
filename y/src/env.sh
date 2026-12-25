@@ -96,79 +96,84 @@ alias u='/opt/.u'
 alias uu='/opt/.u_c'
 echo "" > /opt/.u_c
 
+avisa() {
+    printf '\r\033[K%s\n' "$1"
+    printf '%s' "${PS1@P}" | tr -d '\001\002'
+}
+
 ( (
-  if [ "$(whoami)" == "root" ]
-  then
-    (
-      if grep -qsE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list /etc/apt/sources.list.d/*.list
-      then
-        echo 'apt modernize-sources'
-      elif [ "$(apt-get -s autoremove 2>/dev/null | grep -c '^Remv')" -ge 1 ]
-      then
-        echo 'apt autoremove'
-      else
-        apt list --upgradable -a 2>/dev/null | while read linha
-        do
-          if [ "$linha" != "" ] && [ "$linha" != "Listing..." ] && [ "$linha" != "Listando..." ] && [ "$linha" != "Listagem..." ] && [ `echo "$linha" | grep ",now" | wc -l` -eq 0 ]
-          then
-            p1=`echo $linha | awk ' { print $1 } '`
-            echo "apt-get install --only-upgrade $p1"
-          else
-            echo ''
-          fi
-        done
-      fi
-    ) | grep -v ^$ | head -1 | while read linha
-    do
-      echo "$linha" > /opt/.u_c
-      chmod 777 /opt/.u_c
-      if [ `printf "$linha" | wc -c` -ne 0 ]
-      then
-        echo digite uu # esse script só carrega quando entrar em root, se precisar entre em root varias vezes
-      fi
-    done
-  fi
-
-  if [ "1" == "1" ] # verify new ubuntu and LTS
-  then
-    if [ "$(whoami)" == "root" ] && [ -e /etc/os-release ]
+    if [ "$(whoami)" == "root" ]
     then
-      # ultimas atualizacoes:
-      #    2025-10-17 mostrando disponivel
-      #    2026-06-07 espectativa era 2026-04-20
-      #    2026-10-15 mostrando indisponivel no list. no mesmo dia ficou disponivel para gerar iso. ainda aguardando para do-release-upgrade -d
-      #    2026-11-04 liberado para do-release-upgrade -d
-      v1=$(cat /etc/os-release | tr '"' ' ' | grep VERSION_ID | awk '{ print $2 }')
-      v2=$(curl --max-time 5 https://cdimage.ubuntu.com/daily-live/current/ 2>/dev/null | grep title | head -1 | awk '{ print $2 }')
-      v3=$(curl --max-time 5 http://changelogs.ubuntu.com/meta-release-development 2>/dev/null | grep "Version: " | tail -1 | awk '{ print $2 }')
-      if [ "$v1" != "$v2" ] && [ "$v2" == "$v3" ] && [ "$v3" != "" ]
-      then
-        echo "New ubuntu --> $v3"
-      fi
-
-      if [ -e /etc/update-manager/release-upgrades ] && [ "$(grep -c '^Prompt=normal$' /etc/update-manager/release-upgrades)" == 0 ]
-      then
-        echo "Alerta LTS, roda o comando abaixo!!:"
-        echo "sed -i 's/Prompt=lts/Prompt=normal/g' /etc/update-manager/release-upgrades"
-      fi
-
-      ip6m=2002:2002:2002:2002
-      ip6b=::100
-      ipn=renato
-      if [ "$(grep -c "${ip6m}${ip6b}" /etc/hosts)" -eq 0 ]
-      then
-        echo "${ip6m}${ip6b} ${ipn}" >> /etc/hosts
-      fi
-      ip6b=::ff:feb3:63e9
-      ipn=local
-      if [ "$(grep -c "${ip6m}${ip6b}" /etc/hosts)" -eq 0 ]
-      then
-        echo "${ip6m}${ip6b} ${ipn}" >> /etc/hosts
-      fi
+        (
+            if grep -qsE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list /etc/apt/sources.list.d/*.list
+            then
+                echo 'apt modernize-sources'
+            elif [ "$(apt-get -s autoremove 2>/dev/null | grep -c '^Remv')" -ge 1 ]
+            then
+                echo 'apt autoremove'
+            else
+                apt list --upgradable -a 2>/dev/null | while read linha
+                do
+                    if [ "$linha" != "" ] && [ "$linha" != "Listing..." ] && [ "$linha" != "Listando..." ] && [ "$linha" != "Listagem..." ] && [ `echo "$linha" | grep ",now" | wc -l` -eq 0 ]
+                    then
+                        p1=`echo $linha | awk ' { print $1 } '`
+                        echo "apt-get install --only-upgrade $p1"
+                    else
+                        echo ''
+                    fi
+                done
+            fi
+        ) | grep -v ^$ | head -1 | while read linha
+        do
+            echo "$linha" > /opt/.u_c
+            chmod 777 /opt/.u_c
+            if [ `printf "$linha" | wc -c` -ne 0 ]
+            then
+                avisa "digite uu" # esse script só carrega quando entrar em root, se precisar entre em root varias vezes
+            fi
+        done
     fi
-  else
-    echo "disable -> verify new ubuntu and LTS"
-  fi
+
+    if [ "1" == "1" ] # verify new ubuntu and LTS
+    then
+        if [ "$(whoami)" == "root" ] && [ -e /etc/os-release ]
+        then
+            # ultimas atualizacoes:
+            #    2025-10-17 mostrando disponivel
+            #    2026-06-07 espectativa era 2026-04-20
+            #    2026-10-15 mostrando indisponivel no list. no mesmo dia ficou disponivel para gerar iso. ainda aguardando para do-release-upgrade -d
+            #    2026-11-04 liberado para do-release-upgrade -d
+            v1=$(cat /etc/os-release | tr '"' ' ' | grep VERSION_ID | awk '{ print $2 }')
+            v2=$(curl --max-time 5 https://cdimage.ubuntu.com/daily-live/current/ 2>/dev/null | grep title | head -1 | awk '{ print $2 }')
+            v3=$(curl --max-time 5 http://changelogs.ubuntu.com/meta-release-development 2>/dev/null | grep "Version: " | tail -1 | awk '{ print $2 }')
+            if [ "$v1" != "$v2" ] && [ "$v2" == "$v3" ] && [ "$v3" != "" ]
+            then
+                avisa "New ubuntu --> $v3"
+            fi
+
+            if [ -e /etc/update-manager/release-upgrades ] && [ "$(grep -c '^Prompt=normal$' /etc/update-manager/release-upgrades)" == 0 ]
+            then
+                avisa "Alerta LTS, roda o comando abaixo!!:"
+                avisa "sed -i 's/Prompt=lts/Prompt=normal/g' /etc/update-manager/release-upgrades"
+            fi
+
+            ip6m=2002:2002:2002:2002
+            ip6b=::100
+            ipn=renato
+            if [ "$(grep -c "${ip6m}${ip6b}" /etc/hosts)" -eq 0 ]
+            then
+                echo "${ip6m}${ip6b} ${ipn}" >> /etc/hosts
+            fi
+            ip6b=::ff:feb3:63e9
+            ipn=local
+            if [ "$(grep -c "${ip6m}${ip6b}" /etc/hosts)" -eq 0 ]
+            then
+                echo "${ip6m}${ip6b} ${ipn}" >> /etc/hosts
+            fi
+        fi
+    else
+        avisa "disable -> verify new ubuntu and LTS"
+    fi
 ) & ) </dev/null
 
 alias u1='echo u1/u7..;apt update'
