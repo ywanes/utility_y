@@ -59945,7 +59945,7 @@ class Vm{
                                  Pode ser usado em varias VMs ao mesmo tempo, e junto com o -tap: uma placa para cada.
                                  No -ubuntu e no -alpine a 1a placa continua com a internet do NAT (ens3); a do bridge e a seguinte
                                  (ens4; com -tap, ens5). No -windows e no -android a placa unica vai para a rede local.
-                                 Convidado e o PROPRIO host: no Wi-Fi se falam (testado); no cabo podem nao se falar: ai use -fwd (Linux) ou -tap.
+                                 Convidado e o PROPRIO host: se falam no Wi-Fi e no cabo (testado); se em outra rede nao se falarem, use -fwd (Linux) ou -tap.
                                  No Wi-Fi o convidado sai com o MAC do host; alguns roteadores podem recusar.
                 -mac XX:XX:XX:XX:XX:XX   MAC da placa do -bridge (ou do -tap, sem -bridge). Sem -mac, no -bridge, cada VM tem o seu e ele nao muda.
                 -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP; com -bridge, a rede local).
@@ -71215,6 +71215,7 @@ class Vm{
             final Object wl = new Object();
             final java.util.ArrayDeque<byte[]> rxq = new java.util.ArrayDeque<>();
             volatile boolean kick, quit;
+            volatile long rxT;                        // recepcao ligada pelo driver: so entrega depois desta hora (nanoTime)
             Thread th;
             // contexto de transmissao
             int ipcss, ipcso, ipcse, tucss, tucso, tucse, hdrLen, mss, tucmd;
@@ -71264,7 +71265,8 @@ class Vm{
                 phy[0] = 0x1140; phy[1] = 0x796D; phy[2] = 0x0141; phy[3] = 0x0C20 /* M88E1011, o PHY que o driver do Windows exige na 82540EM (0x0C50 = recusado) */; phy[4] = 0x01E1; phy[5] = 0x45E1; phy[6] = 0x0005;
                 phy[9] = 0x0300; phy[10] = 0x3C00; phy[17] = 0xAC00;
                 reset();
-                n.out = f -> { if (!netLink) return; synchronized (wl) { if (rxq.size() < 512) rxq.add(f); wl.notifyAll(); } };
+                // recepcao desligada (RCTL.EN = 0): o quadro se perde, como na placa real
+                n.out = f -> { if (!netLink || (r[0x100 >> 2] & 2) == 0) return; synchronized (wl) { if (rxq.size() < 512) rxq.add(f); wl.notifyAll(); } };
                 th = new Thread(this::work, "e1000");
                 th.setDaemon(true);
                 th.start();
@@ -71394,7 +71396,9 @@ class Vm{
                     case 0xC8: raise(v); return;
                     case 0xD0: synchronized (this) { ims |= v; } irqRecheck(); return;
                     case 0xD8: synchronized (this) { ims &= ~v; } irqRecheck(); return;
-                    case 0x100: synchronized (this) { r[0x100 >> 2] = v; } wake(); return;
+                    // interrupcao de recepcao logo apos ligar a recepcao pega o driver do Windows despreparado e o trava no logotipo (com -bridge
+                    // sempre ha quadro chegando): espera 1 s, como o QEMU (e1000: Delay flush queue when receive RCTL)
+                    case 0x100: synchronized (this) { if ((v & ~r[0x100 >> 2] & 2) != 0) rxT = System.nanoTime() + 1000000000L; r[0x100 >> 2] = v; } wake(); return;
                     case 0x2818: synchronized (this) { r[0x2818 >> 2] = v; } wake(); return;
                     case 0x3818: synchronized (this) { r[0x3818 >> 2] = v; } txKick(); return;
                     case 0x2810: case 0x3810: synchronized (this) { r[o >> 2] = v & 0xFFFF; } return;
@@ -71476,7 +71480,7 @@ class Vm{
                 boolean got = false;
                 synchronized (this) {
                     int rctl = r[0x100 >> 2];
-                    if ((rctl & 2) == 0) return;
+                    if ((rctl & 2) == 0 || System.nanoTime() - rxT < 0) return;
                     long base = (r[0x2800 >> 2] & 0xFFFFFFFFL) | ((long) r[0x2804 >> 2] << 32);
                     int n = r[0x2808 >> 2] / 16;
                     if (n == 0) return;
@@ -75617,7 +75621,9 @@ class Vm{
                 pc.gwrite(RXR + 16L * i, d);
             }
             wg.accept(0x2800, (int) RXR); wg.accept(0x2804, 0); wg.accept(0x2808, 128); wg.accept(0x2810, 0); wg.accept(0x2818, 7);
+            n.out.accept(new byte[60]);                     // recepcao desligada: tem de sumir
             wg.accept(0x100, 2 | 0x8000 | 0x04000000);
+            long tOn = System.nanoTime();
             wg.accept(0x3800, (int) TXR); wg.accept(0x3804, 0); wg.accept(0x3808, 64); wg.accept(0x3810, 0); wg.accept(0x3818, 0);
             wg.accept(0x400, 2);
             wg.accept(0xD0, 0x80 | 1);
@@ -75640,6 +75646,7 @@ class Vm{
                 if ((rxd[12] & 1) != 0) break;
                 Thread.sleep(20);
             }
+            ck.accept("rx-espera-1s", System.nanoTime() - tOn > 900000000L);
             ck.accept("tx-desc-DD", (pc.gread(TXR, 16)[12] & 1) != 0 && rg.applyAsInt(0x3810) == 1);
             ck.accept("rx-desc-DD-EOP", rxd != null && (rxd[12] & 3) == 3);
             int rl = rxd == null ? 0 : le(rxd).getShort(8) & 0xFFFF;
@@ -76274,7 +76281,7 @@ class Vm{
     // ================= bridge: o convidado entra na rede local pela placa do host (driver Npcap; nao usa TAP nem ponte do Windows) =================
     // Cabo: o convidado aparece na rede com o MAC dele. Wi-Fi: o ponto de acesso so aceita o MAC do host; os quadros saem com ele e a volta e
     // separada pelo IP do convidado (ARP, DHCP e a descoberta de vizinhos do IPv6 sao ajustados). Cada VM abre a placa por conta propria.
-    // Convidado e o PROPRIO host: no Wi-Fi se falam (testado 25/12); no cabo nao foi testado (o switch nao devolve o quadro a mesma porta): -fwd ou -tap.
+    // Convidado e o PROPRIO host: se falam no Wi-Fi e no cabo (25/12, AEHD: Ubuntu, Alpine e Android; Windows no cabo nao testado). Se nao: -fwd ou -tap.
     class Bridge extends NetBack {
         final boolean verbose, wifi;
         final byte[] hostMac = new byte[6], gm = guestMacCfg;
