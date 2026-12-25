@@ -44399,14 +44399,14 @@ class ArtCraft {
             $cache = 'C:\\tmp\\artcraft'
             if ($null -eq $argv) { $argv = @($args) }
 
-            # o que cada app reimplementa, caso o README atual e o historico dele nao digam (os READMEs deixaram de citar
-            # o produto original em out/2026; estes valores sao os que os READMEs diziam antes)
+            # o que cada app reimplementa, usado quando o README atual nao diz (chave = nome do comando, ex.: pdf)
             $conhecidos = @{
-                photocraft = 'Adobe Photoshop'; vectorcraft = 'Adobe Illustrator'; filmcraft = 'Adobe Premiere Pro'
-                lightcraft = 'Adobe Lightroom'; pdfcraft = 'Adobe Acrobat'; effectcraft = 'Adobe After Effects'
-                designcraft = 'Adobe InDesign'; wordcraft = 'Microsoft Word'; gridcraft = 'Microsoft Excel'
-                deckcraft = 'Microsoft PowerPoint'; soundcraft = 'Avid Pro Tools'; cadcraft = 'Autodesk AutoCAD'; figcraft = 'Figma'
-                stencil = 'LightBurn'; material = 'Blender'
+                photo = 'Adobe Photoshop'; vector = 'Adobe Illustrator'; film = 'Adobe Premiere Pro'
+                light = 'Adobe Lightroom'; pdf = 'Adobe Acrobat'; effect = 'Adobe After Effects'
+                design = 'Adobe InDesign'; word = 'Microsoft Word'; grid = 'Microsoft Excel'
+                deck = 'Microsoft PowerPoint'; sound = 'Avid Pro Tools'; cad = 'Autodesk AutoCAD'; fig = 'Figma'
+                stencil = 'Silhouette Studio'; texture = 'Adobe Substance 3D Painter'; ani = 'Adobe Animate'
+                material = 'Adobe Substance 3D Designer'; 'craft-anything' = 'Ghidra / IDA Pro (engenharia reversa) + IA'
             }
 
             # de-para da categoria (texto do README em ingles -> portugues); categoria nova, fora daqui, fica em ingles
@@ -44458,37 +44458,6 @@ class ArtCraft {
                 $a = [regex]::Match($assets, 'href="([^"]*windows-x64-portable\\.zip)"')
                 if (-not $a.Success) { return $null }
                 [pscustomobject]@{ Versao = $tag; Url = 'https://github.com' + $a.Groups[1].Value }
-            }
-
-            # o produto que o app reimplementa, quando o README atual nao diz: procura a frase "reimplementation of" nas
-            # versoes antigas do README (do commit mais novo para o mais velho), senao usa $conhecidos. O que achar fica
-            # guardado em C:\\tmp\\artcraft\\implementa.txt e nao e buscado de novo.
-            function Get-Implementa($slug, $repo, $branch) {
-                $arq = Join-Path $cache 'implementa.txt'
-                if (Test-Path -LiteralPath $arq) {
-                    foreach ($l in Get-Content -LiteralPath $arq) {
-                        $p = $l -split '=', 2
-                        if ($p.Count -eq 2 -and $p[0] -eq $slug) { return $p[1] }
-                    }
-                }
-                $achado = $null
-                try {
-                    $hist = (Invoke-WebRequest "https://github.com/storytold/$repo/commits/$branch/README.md" -UseBasicParsing).Content
-                    $shas = [regex]::Matches($hist, "/storytold/$([regex]::Escape($repo))/commit/([0-9a-f]{40})") |
-                        ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique | Select-Object -First 40
-                    foreach ($s in $shas) {
-                        try {
-                            $antigo = (Invoke-WebRequest "https://raw.githubusercontent.com/storytold/$repo/$s/README.md" -UseBasicParsing).Content
-                            $m = [regex]::Match($antigo, 'reimplementation of ([^,<]+)')
-                            if ($m.Success) { $achado = $m.Groups[1].Value.Trim(); break }
-                        } catch {}
-                    }
-                } catch {}
-                if (-not $achado -and $conhecidos.ContainsKey($slug)) { $achado = $conhecidos[$slug] }
-                if (-not $achado) { return '?' }
-                New-Item -ItemType Directory -Force -Path $cache | Out-Null
-                Add-Content -LiteralPath $arq -Value "$slug=$achado"
-                return $achado
             }
 
             if ($argv.Count -gt 0) {
@@ -44560,11 +44529,9 @@ class ArtCraft {
                 $app = Get-App $slug
                 if ($app.Repo) {
                     $readme = $null
-                    $branchOk = 'main'
                     foreach ($branch in 'main', 'master') {
                         try {
                             $readme = (Invoke-WebRequest "https://raw.githubusercontent.com/storytold/$($app.Repo)/$branch/README.md" -UseBasicParsing).Content
-                            $branchOk = $branch
                             break
                         } catch {}
                     }
@@ -44581,7 +44548,8 @@ class ArtCraft {
                         $m = [regex]::Match($readme, 'reimplementation of ([^,<]+)')
                         if ($m.Success) { $implementa = $m.Groups[1].Value.Trim() }
                     }
-                    if ($implementa -eq '?') { $implementa = Get-Implementa $slug $app.Repo $branchOk }
+                    $curto = $slug -replace 'craft$', ''
+                    if ($implementa -eq '?' -and $conhecidos.ContainsKey($curto)) { $implementa = $conhecidos[$curto] }
                     try {
                         $rel = Get-Release $app.Repo
                         if ($rel) { $versao = $rel.Versao; $portable = $rel.Url }
