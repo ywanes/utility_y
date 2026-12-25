@@ -59605,7 +59605,7 @@ class Vm{
             return;
         }
         if (a[0].equals("-h") || a[0].equals("--help") || a[0].equals("help")) { help(); return; }
-        if (a[0].equals("-accel") && (a.length == 1 || a[1].equals("install_aehd") || a[1].equals("deinstall_aehd"))) { accelCmd(a); return; }
+        if (a[0].equals("-accel") && (a.length == 1 || a[1].equals("install_aehd") || a[1].equals("uninstall_aehd"))) { accelCmd(a); return; }
         accel = strArg(a, "-accel", System.getenv("YVM_ACCEL") != null ? System.getenv("YVM_ACCEL") : "aehd");
         if (!accel.equals("aehd") && !accel.equals("tcg")) throw new RuntimeException("-accel invalido: " + accel + " (aehd)");
         if (hasArg(a, "-nome")) a = nameArg(a);
@@ -59627,6 +59627,26 @@ class Vm{
             }
             case "uninstallAehd": {
                 uninstallAehd();
+                return;
+            }
+            case "install_bridge": case "install_npcap": {
+                installNpcap();
+                return;
+            }
+            case "install_tap": {
+                installTap();
+                return;
+            }
+            case "uninstall_bridge": case "uninstall_npcap": {
+                uninstallNpcap();
+                return;
+            }
+            case "uninstall_tap": {
+                uninstallTap();
+                return;
+            }
+            case "install_aehd": case "uninstall_aehd": {
+                accelCmd(new String[]{"-accel", a[0]});
                 return;
             }
             case "pcTest": {
@@ -59687,6 +59707,10 @@ class Vm{
             }
             case "netTest": {
                 new NetT().run();
+                return;
+            }
+            case "bridgeTest": {
+                new BridgeT().run();
                 return;
             }
             case "vgaTest": {
@@ -59771,7 +59795,7 @@ class Vm{
     // ---------- nomes salvos: c:\tmp\yvm\names\NOME = 1 linha com o comando (y vm -PERFIL ...) ----------
     final String NAMEDIR = "c:\\config\\yvm\\names";
     final String NAMECMDS = " list gui nogui poweroff help boot fontes installaehd uninstallaehd pctest jittest extracttest acltest e1000test cputest tcgbench irqtest"
-        + " difftest fpntest mmxtest nettest vgatest aehdtest virgltest vhdxcreate vhdxinfo vhdxtoraw vhdxfromraw vhdxread vhdxwrite vhdxcompact ";
+        + " difftest fpntest mmxtest nettest bridgetest install_bridge uninstall_bridge install_npcap install_tap install_aehd uninstall_npcap uninstall_tap uninstall_aehd vgatest aehdtest virgltest vhdxcreate vhdxinfo vhdxtoraw vhdxfromraw vhdxread vhdxwrite vhdxcompact ";
     String nameSave;        // -nome: nome a gravar quando os discos abrirem sem erro
     String nameLine;
     String vmName;          // nome desta VM no y vm list (-nome NOME ou y vm NOME)
@@ -59874,6 +59898,8 @@ class Vm{
                     y vm -ubuntu -iso D:\\iso\\ubuntu-live-server-amd64.iso -disco D:\\vm\\ubuntu.vhdx
                 Alpine com internet e tambem ligado ao adaptador TAP do host chamado "tap0" (2 placas):
                     y vm -alpine -disco D:\\vm\\alpine.vhdx -tap tap0
+                Ubuntu com IP proprio na rede local, como outro computador da casa (bridge; exige o Npcap no host):
+                    y vm -ubuntu -disco D:\\vm\\ubuntu.vhdx -bridge
                 Testar sem gravar nada no disco:
                     y vm -ubuntu -disco D:\\vm\\ubuntu.vhdx -snapshot -tmp D:\\tmp
                 Android x86 instalado (video 3D pela placa de video do host):
@@ -59909,11 +59935,20 @@ class Vm{
                 -net pv|e1000|none       placa de rede (NAT: o convidado sai para a internet pelo host)
                 -fwd H:V         porta H do host (127.0.0.1) -> porta V do convidado (pode repetir)
                 -tap [NOME]      liga o convidado a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
-                                 ou GUID; sem NOME = 1o adaptador TAP livre). Exige o driver tap-windows6 instalado no host.
+                                 ou GUID; sem NOME = 1o adaptador TAP livre). Exige o driver tap-windows6 no host: y vm install_tap
                                  No -ubuntu e no -alpine sao 2 placas: a 1a com internet (NAT; no Ubuntu, ens3) e a 2a no TAP (ens4).
                                  No -windows e no -android a placa unica vai para o TAP, em vez do NAT.
                                  Sem ponte/compartilhamento no Windows o convidado so fala com o host (IP fixo nos dois lados).
-                -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP).
+                -bridge [NOME]   poe o convidado na rede local pela placa do host: ele pega IP do roteador, como outro computador.
+                                 NOME = nome da conexao de rede ou GUID; sem NOME = a placa em uso (cabo ou Wi-Fi).
+                                 Exige o driver Npcap no host: y vm install_bridge. Nao precisa do TAP nem de ponte no Windows.
+                                 Pode ser usado em varias VMs ao mesmo tempo, e junto com o -tap: uma placa para cada.
+                                 No -ubuntu e no -alpine a 1a placa continua com a internet do NAT (ens3); a do bridge e a seguinte
+                                 (ens4; com -tap, ens5). No -windows e no -android a placa unica vai para a rede local.
+                                 Convidado e o PROPRIO host: no Wi-Fi se falam (testado); no cabo podem nao se falar: ai use -fwd (Linux) ou -tap.
+                                 No Wi-Fi o convidado sai com o MAC do host; alguns roteadores podem recusar.
+                -mac XX:XX:XX:XX:XX:XX   MAC da placa do -bridge (ou do -tap, sem -bridge). Sem -mac, no -bridge, cada VM tem o seu e ele nao muda.
+                -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP; com -bridge, a rede local).
                                  Sem -comRede a placa existe com o cabo desligado: o botao de rede da janela liga a qualquer momento.
                                  -net none = sem placa. O Windows 11 ja tem o driver da e1000 (rede sem instalar nada).
                                  -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
@@ -59943,9 +59978,16 @@ class Vm{
                 VmCache.java desta versao para c:\\config\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
             ACELERADORES DO HOST
                 y vm -accel                  mostra o estado de aehd, haxm e whpx neste computador
-                y vm -accel install_aehd     instala e inicia o driver aehd (exige terminal de administrador);
+                y vm install_aehd            instala e inicia o driver aehd (exige terminal de administrador);
                                              ele passa a iniciar sozinho com o Windows
-                y vm -accel deinstall_aehd   desinstala o driver aehd (exige terminal de administrador)
+                y vm uninstall_aehd          desinstala o driver aehd (exige terminal de administrador; VMs desligadas)
+            DRIVERS DE REDE DO HOST (so para -bridge e -tap; a rede NAT nao precisa de nada)
+                y vm install_bridge  driver do -bridge: baixa o Npcap 1.90 (npcap.com), confere e abre o instalador dele: aceite a licenca e siga ate o fim
+                y vm install_tap     baixa o tap-windows 9.24.7 (openvpn.net), confere, instala e deixa o adaptador com o nome tap0
+                y vm uninstall_bridge  desinstala o Npcap (outros programas podem usar, como o Wireshark)
+                y vm uninstall_tap     remove o adaptador tap0; o driver so sai se nao houver outro adaptador TAP (ex.: do OpenVPN)
+                Todos pedem a permissao de administrador do Windows. A rede do host pode cair por alguns segundos: desligue as VMs antes.
+                Instalar de novo nao mexe no que ja estiver instalado. Desinstalar com VM ligada e recusado.
             JANELA
                 Clique na tela captura o mouse; Ctrl+Alt libera. Com o mouse capturado a tecla Windows vai para o convidado.
                 Botao de energia = desligar limpo (ACPI). X = desliga na hora (como puxar a tomada).
@@ -60139,6 +60181,12 @@ class Vm{
     native int nTapRead(long h, byte[] dst, int ms);  // 1 quadro Ethernet; 0 = nada no prazo
     native int nTapWrite(long h, byte[] src, int len);
     native void nTapClose(long h);
+    native long nBrOpen(String want, byte[] info);    // ponte pelo Npcap: ponteiro (>0), -126 = sem Npcap, -1168 = sem placa, -1 = erro (texto em info)
+    native String nBrFilter(long h, String expr);     // filtro de captura; null = ok, senao o erro
+    native int nBrRead(long h, byte[] dst);           // 1 quadro Ethernet; 0 = nada no prazo; < 0 = erro
+    native int nBrWrite(long h, byte[] src, int len);
+    native int nBrWriteN(long h, byte[] src, int[] lens, int n);   // n quadros de uma vez; 0 = todos enviados
+    native void nBrClose(long h);
     // ---- video 3D (yvmgl.dll: virglrenderer + OpenGL do host por WGL). Tudo pela MESMA thread que chamou glInit ----
     native int nGlBind();       // liga as funcoes gl* da yvmgl.dll a esta classe (0 = ok)
     native int glInit();        // 0 = ok; senao a etapa que falhou (texto em glError)
@@ -60314,9 +60362,7 @@ class Vm{
         System.out.println("[yvm] baixando " + CACHE_URL);
         byte[] b;
         try {
-            java.net.HttpURLConnection con = (java.net.HttpURLConnection) java.net.URI.create(CACHE_URL).toURL().openConnection();
-            con.setConnectTimeout(15000); con.setReadTimeout(120000);
-            try (java.io.InputStream in = con.getInputStream()) { b = in.readAllBytes(); }
+            b = httpGet(CACHE_URL);
         } catch (Exception e) {
             throw new RuntimeException("faltam os arquivos fixos do Vm: nao foi possivel baixar " + CACHE_URL + " (" + e + "). Copie o " + CACHE_FILENAME + " desta versao para " + std.getPath());
         }
@@ -60584,6 +60630,128 @@ class Vm{
         }
     }
 
+    // ---- drivers de rede do host (-bridge e -tap): baixados do site oficial na versao fixa e conferidos por SHA-256 ----
+    final String NPCAP_URL = "https://npcap.com/dist/npcap-1.90.exe";
+    final String NPCAP_SHA = "682b57e1c05ef375931975c9d6ded40888f4bfdf9f4b11571e654f962f1199b6";
+    final String TAPDRV_URL = "https://build.openvpn.net/downloads/releases/tap-windows-9.24.7-I601-Win10.exe";
+    final String TAPDRV_SHA = "1c44e77ab148ddfb174de8041100efc38c4f23500183faff88f9badac5782e3c";
+    
+    // todo download do Vm passa por aqui. O Y.java poe https.protocols=TLSv1.1, que os sites recusam ("No appropriate protocol"):
+    // vale TLS 1.3/1.2 so durante o download, depois volta o que estava
+    byte[] httpGet(String url) throws java.io.IOException {
+        String old = System.getProperty("https.protocols");
+        System.setProperty("https.protocols", "TLSv1.3,TLSv1.2");
+        try {
+            java.net.HttpURLConnection con = (java.net.HttpURLConnection) java.net.URI.create(url).toURL().openConnection();
+            con.setConnectTimeout(15000); con.setReadTimeout(120000);
+            try (java.io.InputStream in = con.getInputStream()) { return in.readAllBytes(); }
+        } finally { if (old == null) System.clearProperty("https.protocols"); else System.setProperty("https.protocols", old); }
+    }
+
+    // arquivo em TMPDIR com o SHA-256 pedido; baixa se faltar
+    String fetch(String url, String sha) throws Exception {
+        String fn = url.substring(url.lastIndexOf('/') + 1);
+        java.io.File f = new java.io.File(TMPDIR, fn);
+        if (f.isFile() && shaOf(java.nio.file.Files.readAllBytes(f.toPath())).equalsIgnoreCase(sha)) return f.getPath();
+        System.out.println("[yvm] baixando " + url);
+        byte[] b;
+        try { b = httpGet(url); }
+        catch (java.io.IOException e) {
+            throw new RuntimeException("nao foi possivel baixar " + url + " (" + e + "). Copie o " + fn + " para " + f.getPath());
+        }
+        if (!shaOf(b).equalsIgnoreCase(sha)) throw new RuntimeException(fn + " baixado nao e o esperado (SHA-256 diferente): " + url);
+        f.getParentFile().mkdirs();
+        java.nio.file.Files.write(f.toPath(), b);
+        return f.getPath();
+    }
+    
+    String psEnc(String s) { return java.util.Base64.getEncoder().encodeToString(s.getBytes(java.nio.charset.StandardCharsets.UTF_16LE)); }
+    int ps(String s) throws Exception { return run(false, "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", psEnc("$ProgressPreference='SilentlyContinue'; " + s)); }
+    
+    // roda um programa como administrador (o Windows pede a permissao) e espera; 1223 = permissao negada
+    int runAdmin(String exe, String args, boolean hidden) throws Exception {
+        return ps("try { $p = Start-Process -FilePath '" + exe + "' -ArgumentList '" + args + "' -Verb RunAs -PassThru -Wait" + (hidden ? " -WindowStyle Hidden" : "")
+            + " -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }");
+    }
+    
+    boolean npcapOk() { return new java.io.File(System.getenv("SystemRoot"), "System32\\Npcap\\wpcap.dll").isFile(); }
+    
+    // y vm install_npcap: a edicao gratuita do Npcap nao instala em silencio; o usuario aceita a licenca na janela dele
+    void installNpcap() throws Exception {
+        if (npcapOk()) { System.out.println("npcap  ja instalado, " + svcState("npcap")); return; }
+        String exe = fetch(NPCAP_URL, NPCAP_SHA);
+        System.out.println("[yvm] abrindo o instalador do Npcap: permita, aceite a licenca e siga ate o fim (a rede pode cair por alguns segundos)");
+        int r = runAdmin(exe, "/admin_only=no /winpcap_mode=no", false);
+        if (r == 1223) throw new RuntimeException("o Windows nao liberou a permissao de administrador: nada foi instalado");
+        if (!npcapOk()) throw new RuntimeException("o Npcap nao foi instalado (instalador fechado ou com erro, codigo " + r + ")");
+        System.out.println("npcap  instalado, " + svcState("npcap") + "   (usar: -bridge)");
+    }
+    
+    // y vm install_tap: driver tap-windows6 + adaptador com o nome tap0. Com um driver TAP ja no host (ex.: do OpenVPN) so cria mais um adaptador
+    void installTap() throws Exception {
+        String is = "(\"$($_.ComponentID)\" -like '*tap0901')";
+        int st = ps("$a = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue; if ($a | Where-Object { $_.Name -eq 'tap0' -and " + is + " }) { exit 10 }; "
+            + "if ($a | Where-Object { $_.Name -eq 'tap0' }) { exit 11 }; if ($a | Where-Object { " + is + " }) { exit 12 }; exit 13");
+        if (st == 10) { System.out.println("tap0  ja existe   (usar: -tap tap0)"); return; }
+        if (st == 11) throw new RuntimeException("ja existe uma conexao de rede tap0 que nao e um adaptador TAP-Windows: mude o nome dela antes");
+        if (st != 12 && st != 13) throw new RuntimeException("nao foi possivel listar as placas de rede (codigo " + st + ")");
+        String make;
+        if (st == 13) make = "$p = Start-Process -FilePath '" + fetch(TAPDRV_URL, TAPDRV_SHA) + "' -ArgumentList '/S' -PassThru -Wait; if ($p.ExitCode -ne 0) { exit 2 }; ";
+        else make = "$c = 'C:\\Program Files\\OpenVPN\\bin\\tapctl.exe'; $i = 'C:\\Program Files\\TAP-Windows\\bin\\tapinstall.exe'; "
+            + "if (Test-Path $c) { & $c create --hwid root\\tap0901 | Out-Null } "
+            + "elseif (Test-Path $i) { & $i install 'C:\\Program Files\\TAP-Windows\\driver\\OemVista.inf' tap0901 | Out-Null } else { exit 4 }; if ($LASTEXITCODE -ne 0) { exit 2 }; ";
+        System.out.println("[yvm] instalando o adaptador TAP: permita quando o Windows perguntar (a rede pode cair por alguns segundos)");
+        int r = runAdmin("powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + psEnc("$ProgressPreference='SilentlyContinue'; "
+            + "$b = @(Get-NetAdapter -IncludeHidden | ForEach-Object { $_.InterfaceGuid }); " + make
+            + "for ($k = 0; $k -lt 20; $k++) { $n = Get-NetAdapter -IncludeHidden | Where-Object { " + is + " -and $b -notcontains $_.InterfaceGuid } | Select-Object -First 1; if ($n) { break }; Start-Sleep 1 }; "
+            + "if (-not $n) { exit 3 }; try { $n | Rename-NetAdapter -NewName 'tap0' -ErrorAction Stop } catch { exit 5 }; exit 0"), true);
+        if (r == 0) { System.out.println("tap0  instalado   (usar: -tap tap0)"); return; }
+        throw new RuntimeException(r == 1223 ? "o Windows nao liberou a permissao de administrador: nada foi instalado"
+            : r == 2 ? "o instalador do adaptador TAP deu erro"
+            : r == 3 ? "o driver foi instalado, mas o adaptador novo nao apareceu"
+            : r == 4 ? "ja ha um adaptador TAP com outro nome (veja em ncpa.cpl): use -tap NOME, ou mude o nome dele para tap0"
+            : r == 5 ? "o adaptador TAP foi criado, mas nao aceitou o nome tap0 (mude em ncpa.cpl)" : "codigo " + r);
+    }
+    
+    void noVms() {
+        if (!ctlPids().isEmpty()) throw new RuntimeException("ha VM ligada (veja: y vm list): desligue antes de desinstalar");
+    }
+    
+    void uninstallNpcap() throws Exception {
+        if (!npcapOk()) { System.out.println("npcap  nao instalado"); return; }
+        noVms();
+        java.io.File u = new java.io.File(System.getenv("ProgramFiles"), "Npcap\\uninstall.exe");
+        if (!u.isFile()) throw new RuntimeException("desinstalador nao encontrado: " + u.getPath() + " (use Configuracoes > Aplicativos do Windows)");
+        System.out.println("[yvm] desinstalando o Npcap: permita quando o Windows perguntar (a rede pode cair por alguns segundos)");
+        if (runAdmin(u.getPath(), "/S", false) == 1223) throw new RuntimeException("o Windows nao liberou a permissao de administrador: nada foi removido");
+        // o desinstalador continua numa copia dele mesmo: espera o arquivo sumir
+        for (int i = 0; i < 90 && npcapOk(); i++) Thread.sleep(1000);
+        if (npcapOk()) throw new RuntimeException("o Npcap ainda esta instalado (desinstalador fechado, com erro ou pedindo para reiniciar)");
+        System.out.println("npcap  desinstalado");
+    }
+    
+    // tira so o adaptador tap0; o driver tap-windows6 sai junto quando nenhum outro adaptador TAP precisa dele
+    void uninstallTap() throws Exception {
+        String is = "(\"$($_.ComponentID)\" -like '*tap0901')";
+        String get = "Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { " + is;
+        int st = ps("if (" + get + " -and $_.Name -eq 'tap0' }) { exit 10 }; exit 13");
+        if (st == 13) { System.out.println("tap0  nao existe"); return; }
+        if (st != 10) throw new RuntimeException("nao foi possivel listar as placas de rede (codigo " + st + ")");
+        noVms();
+        System.out.println("[yvm] removendo o adaptador tap0: permita quando o Windows perguntar (a rede pode cair por alguns segundos)");
+        int r = runAdmin("powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + psEnc("$ProgressPreference='SilentlyContinue'; "
+            + "$d = " + get + " -and $_.Name -eq 'tap0' } | Select-Object -First 1; if (-not $d) { exit 3 }; "
+            + "pnputil /remove-device $d.PnPDeviceID | Out-Null; if ($LASTEXITCODE -eq 3010) { exit 4 }; if ($LASTEXITCODE -ne 0) { exit 2 }; Start-Sleep 2; "
+            + "if (" + get + " }) { exit 20 }; $u = 'C:\\Program Files\\TAP-Windows\\Uninstall.exe'; if (-not (Test-Path $u)) { exit 21 }; "
+            + "$p = Start-Process -FilePath $u -ArgumentList '/S' -PassThru -Wait; for ($k = 0; $k -lt 30 -and (Test-Path $u); $k++) { Start-Sleep 1 }; if (Test-Path $u) { exit 22 }; exit 0"), true);
+        if (r == 0) System.out.println("tap0  removido, driver TAP desinstalado");
+        else if (r == 20) System.out.println("tap0  removido (driver mantido: ha outro adaptador TAP no host)");
+        else if (r == 21) System.out.println("tap0  removido (o driver nao veio do instalador tap-windows: continua guardado no Windows, sem uso)");
+        else if (r == 22) System.out.println("tap0  removido, mas o desinstalador do driver TAP nao terminou (veja em Configuracoes > Aplicativos)");
+        else if (r == 4) System.out.println("tap0  sai quando o Windows reiniciar");
+        else throw new RuntimeException(r == 1223 ? "o Windows nao liberou a permissao de administrador: nada foi removido" : "o Windows nao removeu o tap0 (codigo " + r + ")");
+    }
+    
     // estado de um servico/driver do Windows pelo "sc query": "nao instalado", "instalado, rodando", "instalado, parado", ...
     String svcState(String svc) {
         try {
@@ -60598,11 +60766,11 @@ class Vm{
         } catch (Throwable e) { return "erro (" + e.getMessage() + ")"; }
     }
 
-    // y vm -accel [install_aehd | deinstall_aehd]: sem nada, mostra o estado dos aceleradores do host
+    // y vm -accel [install_aehd | uninstall_aehd]: sem nada, mostra o estado dos aceleradores do host
     void accelCmd(String[] a) throws Exception {
         if (!System.getProperty("os.name", "").startsWith("Windows")) throw new RuntimeException("-accel so existe no Windows");
         if (a.length > 1) {
-            if (a[1].equals("install_aehd")) installAehd(); else uninstallAehd();
+            if (a[1].equals("install_aehd")) installAehd(); else { noVms(); uninstallAehd(); }
             System.out.println("aehd  " + svcState("aehd"));
             return;
         }
@@ -60673,7 +60841,7 @@ class Vm{
             loadNative();
             dev = nOpen("\\\\.\\aehd");
             if (dev <= 0) dev = nOpen("\\\\.\\gvm");
-            if (dev <= 0) throw new RuntimeException("aehd nao instalado, rode y vm installAehd");
+            if (dev <= 0) throw new RuntimeException("aehd nao instalado, rode y vm install_aehd");
         }
 
         byte[] ioc(long h, int fn, byte[] in, byte[] out) {
@@ -71263,6 +71431,7 @@ class Vm{
                             if ((cmd & 1) != 0) {
                                 byte[] fr = txBuf.toByteArray();
                                 txBuf.reset();
+                                nt.mss = txTse ? mss : 0;              // a rede de verdade (Tap, Bridge) corta em segmentos e refaz as somas
                                 if (txTse && hdrLen > 0) fr = fixTso(fr);
                                 txPopts = 0; txTse = false;
                                 if (fr.length >= 14) { sent = true; if (netLink) nt.fromGuest(fr); }
@@ -71281,6 +71450,7 @@ class Vm{
             // o NAT nao confere somas nem tem MTU: so corrige o tamanho do IP e remove o bit de TSO
             byte[] fixTso(byte[] f) {
                 if (f.length < ipcss + 20) return f;
+                if ((f[ipcss] & 0xF0) == 0x60) { nt.put16(f, ipcss + 4, f.length - ipcss - 40); return f; }   // IPv6
                 nt.put16(f, ipcss + 2, f.length - ipcss);
                 nt.put16(f, ipcss + 10, 0);
                 nt.put16(f, ipcss + 10, nt.fold(nt.sum16(f, ipcss, (f[ipcss] & 15) * 4, 0)));
@@ -72516,17 +72686,20 @@ class Vm{
             }
         }
 
-        VirtioNet vnet;   // placa de rede criada pelo initDisks (uma das duas ou nenhuma)
-        E1000 e1k;
-        VirtioNet vnet2;  // com NAT e TAP juntos: a do TAP
-        E1000 e1k2;
+        // placas de rede criadas pelo initDisks: uma por rede, na ordem NAT, TAP, bridge
+        final java.util.ArrayList<VirtioNet> vnets = new java.util.ArrayList<>();
+        final java.util.ArrayList<E1000> e1ks = new java.util.ArrayList<>();
+        void addNic(int slot, NetBack n) {
+            if (netModel.equals("virtio")) vnets.add(new VirtioNet(slot, n));
+            else { E1000 e = new E1000(slot, n); e1ks.add(e); if (!netLink) e.linkSet(); }
+        }
         void initDisks() {
             boolean ah = diskCtl.equals("ahci");
             int slot = 3;
-            // NAT e TAP juntos (-tap no Linux): placas nos slots 3 e 4, antes dos discos, como no QEMU: ens3 = internet, ens4 = TAP
-            final boolean two = nat != null && tap != null;
-            if (two && netModel.equals("virtio")) { vnet = new VirtioNet(slot++, nat); vnet2 = new VirtioNet(slot++, tap); }
-            if (two && netModel.equals("e1000")) { e1k = new E1000(slot++, nat); e1k2 = new E1000(slot++, tap); }
+            // mais de uma rede (-tap/-bridge no Linux): placas a partir do slot 3, antes dos discos, como no QEMU: ens3 = internet, ens4 = TAP ou
+            // bridge (com os dois: ens4 = TAP, ens5 = bridge)
+            final java.util.List<NetBack> nets = nets();
+            if (nets.size() > 1) for (NetBack n : nets) addNic(slot++, n);
             // leitor de CD: sempre existe (vazio sem -iso), para o botao ISO da janela trocar a midia. YVM_CDVAZIO=0 = so com -iso (como antes).
             final boolean cdAlways = !"0".equals(System.getenv("YVM_CDVAZIO"));
             if (cdrom != null || (ah && !diskList.isEmpty())) {
@@ -72542,9 +72715,7 @@ class Vm{
                 try { new VirtioBlk(slot++, vx.toLowerCase().endsWith(".vhdx") ? new BlkVhdx(vx, true) : new BlkRaw(vx, true)); System.out.println("[yvm] disco pv extra: " + vx); }
                 catch (Exception e) { throw new RuntimeException(e); }
             }
-            NetBack nb = two ? null : tap != null ? tap : nat;
-            if (nb != null && netModel.equals("virtio")) vnet = new VirtioNet(slot++, nb);
-            if (nb != null && netModel.equals("e1000")) { e1k = new E1000(slot++, nb); if (!netLink) e1k.linkSet(); }
+            if (nets.size() == 1) addNic(slot++, nets.get(0));
             // area de transferencia (spice-vdagent): perfis -alpine, -ubuntu e -windows por padrao; YVM_VSERIAL=0 desliga, =1 liga em qualquer perfil. Sempre o ultimo slot (nao muda os outros)
             String vs = System.getenv("YVM_VSERIAL");
             if ("1".equals(vs) || (!"0".equals(vs) && ("alpine".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || "android".equals(profile)))) vser = new VirtioSerial(slot++);
@@ -73520,7 +73691,7 @@ class Vm{
 
     TelaSt telaSt(Pc p) {
         TelaSt s = new TelaSt();
-        s.net = !netModel.equals("none") && (nat != null || tap != null);
+        s.net = !nets().isEmpty();
         s.link = netLink;
         s.snd = p != null && p.hda != null;
         s.mute = sndMute;
@@ -74596,6 +74767,7 @@ class Vm{
             cdrom = null;
             if (nat != null) { nat.close(); nat = null; }
             if (tap != null) { tap.close(); tap = null; }
+            if (bridge != null) { bridge.close(); bridge = null; }
         }
         // depois de fechar os discos: daqui em diante e seguro mexer neles ou ligar outra VM
         System.out.println("[yvm] VM encerrada: " + ("poweroff".equals(endWhy) ? "o convidado desligou" : endWhy));
@@ -74604,23 +74776,34 @@ class Vm{
 
     // -net virtio|e1000|none (padrao virtio), -fwd HOST:VM (repetivel; 127.0.0.1:HOST -> porta VM do convidado), -nat-v
     void openNet(String[] a) throws Exception {
-        String tn = null;   // -tap [NOME]: adaptador TAP-Windows do host em vez do NAT (sem NOME = 1o adaptador TAP livre)
-        for (int i = 0; i < a.length; i++) if (a[i].equals("-tap")) tn = i + 1 < a.length && !a[i + 1].startsWith("-") ? a[i + 1] : "";
+        String tn = optArg(a, "-tap");       // -tap [NOME]: adaptador TAP-Windows do host (sem NOME = 1o adaptador TAP livre)
+        String bn = optArg(a, "-bridge");    // -bridge [NOME]: direto na placa de rede do host, pelo Npcap (sem NOME = a placa em uso)
         netModel = strArg(a, "-net", "virtio"); if (netModel.equals("pv")) netModel = "virtio";
         if (!netModel.equals("virtio") && !netModel.equals("e1000") && !netModel.equals("none")) throw new RuntimeException("-net deve ser pv, e1000 ou none");
         if (nat != null) { nat.close(); nat = null; }
         if (tap != null) { tap.close(); tap = null; }
+        if (bridge != null) { bridge.close(); bridge = null; }
+        boolean ext = tn != null || bn != null;
+        if (hasArg(a, "-mac") && !ext) throw new RuntimeException("-mac so vale com -bridge ou -tap");
         if (netModel.equals("none")) {
-            if (tn != null) throw new RuntimeException("-tap exige uma placa de rede (-net pv ou -net e1000; no -windows use -comRede)");
+            if (ext) throw new RuntimeException((tn != null ? "-tap" : "-bridge") + " exige uma placa de rede (-net pv ou -net e1000; no -windows use -comRede)");
             return;
         }
-        if (tn != null) {
-            // Linux: 2 placas, NAT + TAP (YVM_TAPNAT=0 = so a do TAP). Windows e Android: so a do TAP
+        if (ext) {
+            // Linux: NAT + TAP e/ou bridge, uma placa para cada (YVM_TAPNAT=0 = sem a do NAT). Windows e Android: sem a do NAT
             boolean two = ("ubuntu".equals(profile) || "alpine".equals(profile)) && !"0".equals(System.getenv("YVM_TAPNAT"));
-            if (!two && (hasArg(a, "-fwd") || hasArg(a, "-nat-v"))) throw new RuntimeException("-fwd e -nat-v so valem na rede NAT (sem -tap)");
-            tap = new Tap(tn, hasArg(a, "-v"));
+            if (!two && (hasArg(a, "-fwd") || hasArg(a, "-nat-v"))) throw new RuntimeException("-fwd e -nat-v so valem na rede NAT (sem -tap e sem -bridge)");
+            if (tn != null) {
+                tap = new Tap(tn, hasArg(a, "-v"));
+                if (two) tap.guestMacCfg[5] = 0x57;   // MAC diferente da placa do NAT
+                if (bn == null && hasArg(a, "-mac")) macPick(tap, a, "");
+            }
+            if (bn != null) {
+                bridge = new Bridge(bn, hasArg(a, "-v"));
+                macPick(bridge, a, macStr(bridge.hostMac));
+                bridge.start();
+            }
             if (!two) return;
-            tap.guestMacCfg[5] = 0x57;   // MAC diferente da placa do NAT
         }
         nat = new Nat(f -> { });
         nat.verbose = hasArg(a, "-nat-v");
@@ -74629,6 +74812,51 @@ class Vm{
             String[] p = a[i + 1].split(":");
             nat.hostFwd(Integer.parseInt(p[0]), Integer.parseInt(p[p.length > 1 ? 1 : 0]));
         }
+    }
+
+    // valor opcional: null = sem a opcao, "" = opcao sem valor
+    String optArg(String[] a, String flag) {
+        String r = null;
+        for (int i = 0; i < a.length; i++) if (a[i].equals(flag)) r = i + 1 < a.length && !a[i + 1].startsWith("-") ? a[i + 1] : "";
+        return r;
+    }
+
+    String macStr(byte[] m) { return String.format("%02x:%02x:%02x:%02x:%02x:%02x", m[0] & 255, m[1] & 255, m[2] & 255, m[3] & 255, m[4] & 255, m[5] & 255); }
+
+    // MAC da placa ligada a rede de verdade: o do -mac, ou um calculado do 1o disco e da placa do host (o mesmo a cada partida: o roteador mantem o IP).
+    // Cada VM reserva o seu por uma trava em macs.lock (como as CPUs): VM ligada ao mesmo tempo com o mesmo disco (-snapshot) recebe o seguinte.
+    java.nio.channels.FileChannel macCh;        // aberto ate o fim do processo: fechar solta a trava
+    void macPick(NetBack nb, String[] a, String host) throws Exception {
+        byte[] m = nb.guestMacCfg;
+        String want = null, seed = null;
+        for (int i = 0; i < a.length; i++) {
+            if (a[i].equals("-mac")) want = i + 1 < a.length ? a[i + 1] : "";
+            if (a[i].equals("-disco") && seed == null && i + 1 < a.length) seed = new java.io.File(a[i + 1]).getCanonicalPath().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (want != null) {
+            String x = want.replaceAll("[:-]", "");
+            if (!want.matches("(?i)[0-9a-f]{2}([:-]?[0-9a-f]{2}){5}") || x.matches("0+") || (Integer.parseInt(x.substring(0, 2), 16) & 1) != 0)
+                throw new RuntimeException("-mac invalido: " + want + " (ex.: 52:54:00:aa:bb:01; o 1o par precisa ser par)");
+            System.arraycopy(unhex(x), 0, m, 0, 6);
+        }
+        if (seed == null) seed = "sem disco " + ProcessHandle.current().pid();
+        java.nio.file.Path p = java.nio.file.Path.of(TMPDIR, "macs.lock");
+        java.nio.file.Files.createDirectories(p.getParent());
+        if (macCh == null) macCh = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+        for (int k = 0; k < 256; k++) {
+            if (want == null) {
+                byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest((host + "|" + seed + "|" + k).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                m[0] = 0x52; m[1] = 0x54;
+                System.arraycopy(d, 0, m, 2, 4);
+                m[2] |= (byte) 0x80;             // nunca igual aos MACs fixos das outras placas (52:54:00:...)
+            }
+            long pos = 0;
+            for (byte b : m) pos = pos << 8 | (b & 255);
+            try { if (macCh.tryLock(pos, 1, false) != null) return; }
+            catch (java.nio.channels.OverlappingFileLockException e) { /* reservado por este mesmo processo: como o de outra VM */ }
+            if (want != null) throw new RuntimeException("-mac " + want + " ja esta em uso por outra VM deste computador");
+        }
+        throw new RuntimeException("sem MAC livre para a placa de rede");
     }
 
     String profile;       // perfil ativo (null = comando boot de desenvolvimento)
@@ -74651,7 +74879,7 @@ class Vm{
         boolean winNet = !"0".equals(System.getenv("YVM_WINNET"));
         // placa padrao do -windows = e1000 (o Windows ja traz o driver: rede sem instalar nada); `-net pv` = a paravirtual (mais rapida, pede driver)
         def.accept("-net", andr ? "e1000" : win ? (hasArg(a, "-comRede") || winNet ? "e1000" : "none") : "virtio");
-        if (win && winNet && !hasArg(a, "-comRede") && !hasArg(a, "-tap") && !hasArg(a, "-net")) netLink = false;
+        if (win && winNet && !hasArg(a, "-comRede") && !hasArg(a, "-tap") && !hasArg(a, "-bridge") && !hasArg(a, "-net")) netLink = false;
         if (win && !netLink) System.out.println("[yvm] subiu SEM rede (cabo desligado). Para subir com rede use -comRede, ou ligue pelo botao de rede da janela");
         if (!hasArg(a, "-v")) System.out.println("[yvm] use -v para ver os parametros internos");
         else System.out.println("[yvm] perfil=" + p + " accel=" + accel + " cpu=" + strArg(b.toArray(new String[0]), "-cpu", "2") + " ram=" + strArg(b.toArray(new String[0]), "-ram", "?")
@@ -74987,11 +75215,10 @@ class Vm{
         java.io.File dir = new java.io.File("c:\\y_lib"), cache = new java.io.File(dir, JNA_FILENAME);
         if (cache.isFile() && cache.length() == JNA_SIZE) return cache;
         dir.mkdirs();
-        java.net.HttpURLConnection con = (java.net.HttpURLConnection) java.net.URI.create(JNA_URL).toURL().openConnection();
-        con.setConnectTimeout(15000); con.setReadTimeout(120000);
+        byte[] jar = httpGet(JNA_URL);
         java.io.File tmp = new java.io.File(cache.getPath() + ".part" + ProcessHandle.current().pid());
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-        try (java.io.InputStream in = con.getInputStream(); java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+        try (java.io.InputStream in = new java.io.ByteArrayInputStream(jar); java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
             byte[] b = new byte[16384]; int n;
             while ((n = in.read(b)) > 0) { out.write(b, 0, n); md.update(b, 0, n); }
         }
@@ -75896,7 +76123,7 @@ class Vm{
         }
     }
 
-    // ================= fundo de rede: o que as placas (VirtioNet/E1000) usam; implementado por Nat e Tap =================
+    // ================= fundo de rede: o que as placas (VirtioNet/E1000) usam; implementado por Nat, Tap e Bridge =================
     abstract class NetBack {
         volatile java.util.function.Consumer<byte[]> out = f -> { };   // quadro Ethernet para o convidado (a placa troca)
         final byte[] guestMacCfg = {0x52, 0x54, 0, 0x12, 0x34, 0x56};  // MAC que a placa apresenta
@@ -75915,6 +76142,66 @@ class Vm{
         }
 
         void put16(byte[] b, int o, int v) { b[o] = (byte) (v >> 8); b[o + 1] = (byte) v; }
+        void put32(byte[] b, int o, int v) { put16(b, o, v >>> 16); put16(b, o + 2, v & 0xFFFF); }
+        int get16(byte[] b, int o) { return ((b[o] & 255) << 8) | (b[o + 1] & 255); }
+        int get32(byte[] b, int o) { return (get16(b, o) << 16) | get16(b, o + 2); }
+
+        int mss = -1;   // posto pela e1000 antes de cada fromGuest: >= 0 = somas por fazer; > 0 = tambem cortar em segmentos deste tamanho (TSO)
+
+        // refaz a soma TCP/UDP/ICMPv6 do pacote (l4 = inicio, end = fim, dentro do quadro)
+        void sumL4(byte[] f, int l4, int end, int proto) {
+            int co = l4 + (proto == 6 ? 16 : proto == 17 ? 6 : 2);
+            if (co + 2 > end) return;
+            boolean v6 = get16(f, 12) == 0x86DD;
+            put16(f, co, 0);
+            int c = fold(sum16(f, l4, end - l4, sum16(f, v6 ? 22 : 26, v6 ? 32 : 8, proto + end - l4)));
+            put16(f, co, proto == 17 && c == 0 ? 0xFFFF : c);
+        }
+
+        // o que uma placa real faz por hardware: somas IP/TCP/UDP e corte de TCP maior que o quadro de 1514 bytes. O resto passa como veio
+        java.util.List<byte[]> wire(byte[] f, int seg) {
+            java.util.List<byte[]> one = java.util.List.of(f);
+            if (f.length < 34) return one;
+            int type = get16(f, 12), l4, end, proto;
+            if (type == 0x0800) {
+                l4 = 14 + (f[14] & 15) * 4;
+                end = 14 + get16(f, 16);
+                proto = f[23] & 255;
+                if (l4 < 34 || end > f.length || end < l4) return one;
+                put16(f, 24, 0);
+                put16(f, 24, fold(sum16(f, 14, l4 - 14, 0)));
+                if ((get16(f, 20) & 0x3FFF) != 0) return one;       // fragmento
+            } else if (type == 0x86DD && f.length >= 54) {
+                l4 = 54;
+                end = 54 + get16(f, 18);
+                proto = f[20] & 255;
+                if (end > f.length) return one;
+            } else return one;
+            if (proto != 6 && proto != 17) return one;
+            int hdr = proto == 6 && l4 + 20 <= end ? l4 + ((f[l4 + 12] >> 4) & 15) * 4 : 0;
+            int max = 1514 - hdr;
+            if (seg > 0) max = Math.min(max, seg);
+            if (hdr < l4 + 20 || hdr > end || max <= 0 || (end <= 1514 && end - hdr <= max)) { sumL4(f, l4, end, proto); return one; }
+            java.util.ArrayList<byte[]> l = new java.util.ArrayList<>();
+            int seq = get32(f, l4 + 4), id = get16(f, 18), fl = f[l4 + 13];
+            for (int p = hdr; p < end; p += max) {
+                int n = Math.min(max, end - p);
+                byte[] g = new byte[hdr + n];
+                System.arraycopy(f, 0, g, 0, hdr);
+                System.arraycopy(f, p, g, hdr, n);
+                put32(g, l4 + 4, seq + p - hdr);
+                g[l4 + 13] = (byte) (fl & (p + n < end ? ~9 : ~0) & (p > hdr ? ~0x80 : ~0));   // FIN e PSH so no ultimo, CWR so no primeiro
+                if (type == 0x0800) {
+                    put16(g, 16, g.length - 14);
+                    put16(g, 18, id + l.size());
+                    put16(g, 24, 0);
+                    put16(g, 24, fold(sum16(g, 14, l4 - 14, 0)));
+                } else put16(g, 18, g.length - 54);
+                sumL4(g, l4, g.length, 6);
+                l.add(g);
+            }
+            return l;
+        }
     }
 
     // ================= TAP-Windows: o convidado fica ligado a um adaptador TAP do host (quadros crus, sem NAT) =================
@@ -75932,7 +76219,7 @@ class Vm{
             loadNative();
             byte[] info = new byte[400];
             h = nTapOpen(want, info);
-            if (h == -1168) throw new RuntimeException(want.isEmpty() ? "-tap: nenhum adaptador TAP-Windows no host (instale o driver tap-windows6 / TAP-Windows Adapter V9)" : "-tap: adaptador TAP \"" + want + "\" nao encontrado (use o nome da conexao de rede ou o GUID)");
+            if (h == -1168) throw new RuntimeException(want.isEmpty() ? "-tap: nenhum adaptador TAP-Windows no host (instalar: y vm install_tap)" : "-tap: adaptador TAP \"" + want + "\" nao encontrado (use o nome da conexao de rede ou o GUID)");
             if (h <= 0) throw new RuntimeException("-tap: nao abriu o adaptador TAP" + (want.isEmpty() ? "" : " \"" + want + "\"") + " (erro " + (-h) + " do Windows" + (h == -5 ? ": acesso negado" : h == -32 || h == -31 || h == -170 ? ": em uso por outro programa" : "") + ")");
             System.arraycopy(info, 0, hostMac, 0, 6);
             int z = 6;
@@ -75963,6 +76250,10 @@ class Vm{
 
         synchronized void fromGuest(byte[] f) {
             if (quit || f.length < 14) return;
+            if (mss >= 0) { for (byte[] s : wire(f, mss)) put(s); } else put(f);
+        }
+
+        void put(byte[] f) {
             byte[] g = f.length < 60 ? java.util.Arrays.copyOf(f, 60) : f;   // quadro minimo Ethernet
             long t0 = System.nanoTime();
             int n = nTapWrite(h, g, g.length);
@@ -75977,6 +76268,277 @@ class Vm{
             try { th.join(3000); } catch (InterruptedException e) { /* fim */ }
             if (!th.isAlive()) nTapClose(h);
             if (verbose) System.err.println("[tap] fechado: " + nRx + " quadros recebidos, " + nTx + " enviados, " + nErr + " erros, escrita " + (nTx > 0 ? nsW / nTx / 1000 : 0) + " us por quadro, leituras vazias " + nIdle);
+        }
+    }
+
+    // ================= bridge: o convidado entra na rede local pela placa do host (driver Npcap; nao usa TAP nem ponte do Windows) =================
+    // Cabo: o convidado aparece na rede com o MAC dele. Wi-Fi: o ponto de acesso so aceita o MAC do host; os quadros saem com ele e a volta e
+    // separada pelo IP do convidado (ARP, DHCP e a descoberta de vizinhos do IPv6 sao ajustados). Cada VM abre a placa por conta propria.
+    // Convidado e o PROPRIO host: no Wi-Fi se falam (testado 25/12); no cabo nao foi testado (o switch nao devolve o quadro a mesma porta): -fwd ou -tap.
+    class Bridge extends NetBack {
+        final boolean verbose, wifi;
+        final byte[] hostMac = new byte[6], gm = guestMacCfg;
+        String guid = "", name = "";
+        long h;                                    // so a thread rx abre e fecha (dentro do hl)
+        volatile boolean quit, fDirty = true;
+        volatile byte[][] ips = {};                // enderecos do convidado (4 ou 16 bytes), aprendidos do que ele envia (so Wi-Fi)
+        final java.util.ArrayDeque<long[]> sent = new java.util.ArrayDeque<>();   // {resumo, hora} do que saiu ha pouco: o Npcap devolve a copia
+        long nRx, nTx, nErr, nEcho, nLot;
+        Thread th, tt;
+        java.net.MulticastSocket mc;               // so segura os grupos de join()
+        final java.util.HashSet<String> groups = new java.util.HashSet<>();
+        final Object hl = new Object();            // uso do h para enviar x trocar/fechar
+        final java.util.concurrent.ArrayBlockingQueue<byte[]> txq = new java.util.concurrent.ArrayBlockingQueue<>(512);   // cheia: o convidado espera
+
+        // teste (bridgeTest): sem driver
+        Bridge(byte[] hm, boolean wifi) {
+            this.wifi = wifi;
+            verbose = false;
+            System.arraycopy(hm, 0, hostMac, 0, 6);
+        }
+
+        Bridge(String want, boolean verbose) throws Exception {
+            this.verbose = verbose;
+            loadNative();
+            byte[] info = new byte[600];
+            h = nBrOpen(want, info);
+            int z = 8;
+            while (z < info.length && info[z] != 0) z++;
+            String s = new String(info, 8, z - 8, java.nio.charset.StandardCharsets.UTF_8);
+            if (h == -1168) throw new RuntimeException(want.isEmpty() ? "-bridge: nenhuma placa de rede do host conectada (cabo ou Wi-Fi com gateway)" : "-bridge: placa de rede \"" + want + "\" nao encontrada no host (use o nome da conexao de rede ou o GUID)");
+            if (h == -126) throw new RuntimeException("-bridge exige o driver Npcap no host (instalar: y vm install_bridge); sem ele use -tap ou a rede NAT com -fwd");
+            if (h <= 0) throw new RuntimeException("-bridge: o Npcap nao abriu a placa: " + s.trim() + " (se ele foi instalado so para administradores, abra o terminal como administrador)");
+            System.arraycopy(info, 0, hostMac, 0, 6);
+            wifi = info[6] != 0;
+            String[] p = s.split("\n", 2);
+            guid = p[0];
+            name = p.length > 1 ? p[1] : "";
+            if (info[7] == 0) System.out.println("[yvm] aviso: a placa \"" + name + "\" esta desconectada");
+        }
+
+        void start() {
+            System.out.println("[yvm] rede bridge: placa \"" + name + "\"" + (wifi ? " (Wi-Fi)" : "") + " mac da VM " + macStr(gm));
+            th = new Thread(this::rx, "bridge-rx");
+            th.setDaemon(true);
+            th.start();
+            tt = new Thread(this::tx, "bridge-tx");
+            tt.setDaemon(true);
+            tt.start();
+        }
+
+        // so sobe do driver o que interessa ao convidado: o trafego do proprio host nao passa pelo Java
+        String filter() {
+            if (!wifi) return "not ether src " + macStr(gm) + " and (ether dst " + macStr(gm) + " or ether multicast)";
+            StringBuilder sb = new StringBuilder("ether multicast or (ether dst " + macStr(hostMac) + " and (arp or udp dst port 68");
+            try { for (byte[] ip : ips) sb.append(" or dst host ").append(java.net.InetAddress.getByAddress(ip).getHostAddress()); }
+            catch (java.net.UnknownHostException e) { /* tamanho sempre 4 ou 16 */ }
+            return sb.append("))").toString();
+        }
+
+        void rx() {
+            byte[] b = new byte[70000], info = new byte[600];
+            while (!quit) {
+                if (h <= 0) {                      // a placa sumiu (suspensao, Wi-Fi trocado): tenta de novo
+                    try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                    if (quit) return;
+                    long n = nBrOpen(guid, info);
+                    if (n <= 0) continue;
+                    synchronized (hl) { h = n; }
+                    leave();
+                    fDirty = true;
+                    System.out.println("[yvm] rede bridge: placa \"" + name + "\" de volta");
+                }
+                if (fDirty) {
+                    fDirty = false;
+                    if (wifi) join();
+                    String e = nBrFilter(h, filter());
+                    if (e != null) System.err.println("[bridge] filtro recusado: " + e);
+                }
+                int n = nBrRead(h, b);
+                if (n > 0) { nRx++; fromWire(java.util.Arrays.copyOf(b, n)); }
+                else if (n < 0) {
+                    System.err.println("[bridge] a placa \"" + name + "\" parou de responder; tentando de novo");
+                    synchronized (hl) { nBrClose(h); h = 0; }
+                }
+            }
+        }
+
+        // Wi-Fi: a pergunta "quem tem este IPv6" chega num grupo multicast proprio de cada endereco, e a placa so aceita os grupos em que o host entrou
+        void join() {
+            for (byte[] ip : ips) {
+                if (ip.length != 16) continue;
+                String g = String.format("ff02::1:ff%02x:%02x%02x", ip[13], ip[14], ip[15]);
+                if (!groups.add(g)) continue;
+                try {
+                    if (mc == null) mc = new java.net.MulticastSocket(new java.net.InetSocketAddress("::1", 0));   // nao recebe nada de fora
+                    int k = 0;
+                    for (java.net.NetworkInterface i : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                        if (!java.util.Arrays.equals(i.getHardwareAddress(), hostMac) || !i.isUp() || i.inetAddresses().noneMatch(x -> x instanceof java.net.Inet6Address)) continue;
+                        mc.joinGroup(new java.net.InetSocketAddress(g, 0), i);
+                        k++;
+                    }
+                    if (verbose) System.out.println("[bridge] grupo IPv6 " + g + " em " + k + " placa(s)");
+                } catch (java.io.IOException e) { System.err.println("[bridge] grupo IPv6 " + g + " recusado: " + e.getMessage()); }
+            }
+        }
+
+        void leave() {
+            if (mc != null) mc.close();
+            mc = null;
+            groups.clear();
+        }
+
+        boolean eq(byte[] a, int ao, byte[] b) { return java.util.Arrays.equals(a, ao, ao + b.length, b, 0, b.length); }
+
+        boolean mine(byte[] f, int o, int n) {
+            for (byte[] ip : ips) if (ip.length == n && eq(f, o, ip)) return true;
+            return false;
+        }
+
+        void learn(byte[] f, int o, int n) {
+            if (mine(f, o, n)) return;
+            byte[] ip = java.util.Arrays.copyOfRange(f, o, o + n);
+            if (java.util.Arrays.equals(ip, new byte[n]) || (n == 4 && (ip[0] & 255) >= 224) || (n == 16 && ip[0] == -1)) return;
+            java.util.ArrayList<byte[]> l = new java.util.ArrayList<>(java.util.Arrays.asList(ips));
+            if (l.size() >= 16) l.remove(0);
+            l.add(ip);
+            ips = l.toArray(new byte[0][]);
+            fDirty = true;
+            try { if (verbose) System.out.println("[bridge] endereco da VM: " + java.net.InetAddress.getByAddress(ip).getHostAddress()); }
+            catch (java.net.UnknownHostException e) { /* tamanho sempre 4 ou 16 */ }
+        }
+
+        // posicao da mensagem DHCP para a porta dada, ou -1
+        int dhcp(byte[] f, int port) {
+            if (get16(f, 12) != 0x0800 || f.length < 34 || f[23] != 17 || (get16(f, 20) & 0x1FFF) != 0) return -1;
+            int u = 14 + (f[14] & 15) * 4;
+            return f.length >= u + 8 + 34 && get16(f, u + 2) == port ? u + 8 : -1;
+        }
+
+        // Wi-Fi, convidado -> rede: o MAC do host no lugar do MAC do convidado
+        void toAir(byte[] f) {
+            int type = get16(f, 12);
+            System.arraycopy(hostMac, 0, f, 6, 6);
+            if (type == 0x0806 && f.length >= 42) {
+                learn(f, 28, 4);
+                if (eq(f, 22, gm)) System.arraycopy(hostMac, 0, f, 22, 6);
+            } else if (type == 0x0800 && f.length >= 34) {
+                learn(f, 26, 4);
+                int d = dhcp(f, 67);
+                if (d > 0) { f[d + 10] |= (byte) 0x80; put16(f, d - 2, 0); }     // pede a resposta em broadcast; soma UDP 0 = sem soma
+            } else if (type == 0x86DD && f.length >= 54) {
+                learn(f, 22, 16);
+                int end = 54 + get16(f, 18), t = f.length > 54 ? f[54] & 255 : 0;
+                if (f[20] != 58 || t < 133 || t > 137 || end > f.length) return;
+                if (t == 135 && end >= 78 && java.util.Arrays.equals(java.util.Arrays.copyOfRange(f, 22, 38), new byte[16])) learn(f, 62, 16);   // teste de endereco repetido
+                for (int o = 54 + (t == 133 ? 8 : t == 134 ? 16 : t == 137 ? 40 : 24); o + 8 <= end && f[o + 1] != 0; o += (f[o + 1] & 255) * 8)
+                    if ((f[o] == 1 || f[o] == 2) && eq(f, o + 2, gm)) System.arraycopy(hostMac, 0, f, o + 2, 6);
+                sumL4(f, 54, end, 58);
+            }
+        }
+
+        // Wi-Fi, rede -> convidado: false = o quadro e do host ou de outra VM
+        boolean fromAir(byte[] f) {
+            if ((f[0] & 1) != 0) return true;
+            if (!eq(f, 0, hostMac)) return false;
+            int type = get16(f, 12);
+            if (type == 0x0806) {
+                if (f.length < 42 || !mine(f, 38, 4)) return false;
+                if (eq(f, 32, hostMac)) System.arraycopy(gm, 0, f, 32, 6);
+            } else if (type == 0x0800) {
+                if (f.length < 34) return false;
+                int d = dhcp(f, 68);
+                if (!mine(f, 30, 4) && !(d > 0 && eq(f, d + 28, gm))) return false;
+            } else if (type != 0x86DD || f.length < 54 || !mine(f, 38, 16)) return false;
+            System.arraycopy(gm, 0, f, 0, 6);
+            return true;
+        }
+
+        long digest(byte[] f) {
+            long x = 0xcbf29ce484222325L;
+            for (byte c : f) x = (x ^ (c & 255)) * 0x100000001b3L;
+            return x;
+        }
+
+        boolean echo(byte[] f) {
+            long d = digest(f), now = System.nanoTime();
+            synchronized (sent) {
+                while (!sent.isEmpty() && now - sent.peek()[1] > 2000000000L) sent.poll();
+                for (long[] e : sent) if (e[0] == d) return true;
+            }
+            return false;
+        }
+
+        void fromWire(byte[] f) {
+            if (quit || f.length < 14) return;
+            boolean own = eq(f, 6, hostMac);
+            if (wifi) {
+                if (own && echo(f)) { nEcho++; return; }
+                if (!fromAir(f)) return;
+            } else if (eq(f, 6, gm) || ((f[0] & 1) == 0 && !eq(f, 0, gm))) return;
+            // do proprio host as somas vem por fazer; e a placa pode juntar segmentos TCP (RSC) num quadro maior que o convidado aceita
+            if (own || f.length > 1514) for (byte[] g : wire(f, 0)) out.accept(g);
+            else out.accept(f);
+        }
+
+        synchronized void fromGuest(byte[] f) {
+            if (quit || f.length < 14) return;
+            for (byte[] s : mss < 0 ? java.util.List.of(f) : wire(f, mss)) {
+                if (wifi) toAir(s);
+                byte[] g = s.length < 60 ? java.util.Arrays.copyOf(s, 60) : s;   // quadro minimo Ethernet
+                if (wifi && ((g[0] & 1) != 0 || eq(g, 0, hostMac))) synchronized (sent) {
+                    if (sent.size() >= 4096) sent.poll();
+                    sent.add(new long[]{digest(g), System.nanoTime()});
+                }
+                send(g);
+            }
+        }
+
+        void send(byte[] g) {
+            try { while (!quit && !txq.offer(g, 100, java.util.concurrent.TimeUnit.MILLISECONDS)) { /* espera a placa */ } }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+
+        // manda junto tudo o que ja esta na fila: confirmar quadro por quadro limitava o Wi-Fi a ~2 MB/s
+        void tx() {
+            java.util.ArrayList<byte[]> l = new java.util.ArrayList<>();
+            int[] n = new int[64];
+            try {
+                while (!quit) {
+                    byte[] g = txq.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (g == null) continue;
+                    l.clear();
+                    l.add(g);
+                    txq.drainTo(l, n.length - 1);
+                    int k = 0;
+                    for (byte[] x : l) { n[k++] = x.length; }
+                    byte[] all = g;
+                    if (k > 1) {
+                        int p = 0;
+                        for (byte[] x : l) p += x.length;
+                        all = new byte[p];
+                        p = 0;
+                        for (byte[] x : l) { System.arraycopy(x, 0, all, p, x.length); p += x.length; }
+                    }
+                    int r;
+                    synchronized (hl) {
+                        if (h <= 0) continue;
+                        r = k > 1 ? nBrWriteN(h, all, n, k) : nBrWrite(h, g, g.length) < 0 ? -1 : 0;
+                    }
+                    nLot++;
+                    if (r == 0) nTx += k;
+                    else if (nErr++ < 5 || verbose) System.err.println("[bridge] envio de " + k + " quadro(s) falhou (" + r + ")");
+                }
+            } catch (InterruptedException e) { /* fim */ }
+        }
+
+        void close() {
+            if (quit) return;
+            quit = true;
+            try { if (th != null) th.join(4000); if (tt != null) tt.join(4000); } catch (InterruptedException e) { /* fim */ }
+            synchronized (hl) { if ((th == null || !th.isAlive()) && h > 0) { nBrClose(h); h = 0; } }
+            if (th == null || !th.isAlive()) leave();
+            if (verbose) System.err.println("[bridge] fechado: " + nRx + " quadros recebidos, " + nTx + " enviados em " + nLot + " lotes, " + nEcho + " copias descartadas, " + nErr + " erros");
         }
     }
 
@@ -76020,10 +76582,7 @@ class Vm{
             }
         }
 
-        // ---- montagem de pacotes (sum16/fold/put16 estao no NetBack) ----
-        void put32(byte[] b, int o, int v) { put16(b, o, v >>> 16); put16(b, o + 2, v & 0xFFFF); }
-        int get16(byte[] b, int o) { return ((b[o] & 255) << 8) | (b[o + 1] & 255); }
-        int get32(byte[] b, int o) { return (get16(b, o) << 16) | get16(b, o + 2); }
+        // ---- montagem de pacotes (sum16/fold/put16/get16... estao no NetBack) ----
 
         byte[] ipPacket(int proto, int src, int dst, byte[] payload) {
             byte[] p = new byte[20 + payload.length];
@@ -76869,12 +77428,197 @@ class Vm{
         }
     }
 
+    // teste do bridge sem driver nem convidado: "ar"/"cabo" falso que devolve cada quadro a todas as VMs, inclusive a que enviou (como o Npcap)
+    class BridgeT {
+        final byte[] hm = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60}, rt = {0x02, 1, 1, 1, 1, 1}, bc = {-1, -1, -1, -1, -1, -1};
+        final java.util.ArrayList<Bridge> vms = new java.util.ArrayList<>();
+        final java.util.ArrayList<byte[]> bus = new java.util.ArrayList<>();
+        final java.util.ArrayList<java.util.ArrayList<byte[]>> got = new java.util.ArrayList<>();
+        int fails;
+
+        void ck(String name, boolean ok) { System.out.println((ok ? "OK     " : "FALHA  ") + name); if (!ok) fails++; }
+
+        void setup(boolean wifi) {
+            vms.clear(); got.clear(); bus.clear();
+            for (int i = 0; i < 3; i++) {
+                Bridge b = new Bridge(hm, wifi) {
+                    void send(byte[] g) { bus.add(g.clone()); for (Bridge o : vms) o.fromWire(g.clone()); }
+                };
+                b.gm[5] = (byte) (0x70 + i);
+                java.util.ArrayList<byte[]> l = new java.util.ArrayList<>();
+                b.out = l::add;
+                vms.add(b); got.add(l);
+            }
+        }
+
+        void clear() { bus.clear(); got.forEach(l -> l.clear()); }
+        void wire(byte[] f) { for (Bridge o : vms) o.fromWire(f.clone()); }
+        byte[] ip(int n) { return new byte[]{(byte) 192, (byte) 168, 0, (byte) n}; }
+
+        byte[] eth(byte[] d, byte[] s, int type, byte[] pl) {
+            byte[] f = new byte[14 + pl.length];
+            System.arraycopy(d, 0, f, 0, 6); System.arraycopy(s, 0, f, 6, 6);
+            vms.get(0).put16(f, 12, type);
+            System.arraycopy(pl, 0, f, 14, pl.length);
+            return f;
+        }
+
+        byte[] arp(byte[] d, int op, byte[] sha, byte[] spa, byte[] tha, byte[] tpa) {
+            byte[] p = {0, 1, 8, 0, 6, 4, 0, (byte) op, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            System.arraycopy(sha, 0, p, 8, 6); System.arraycopy(spa, 0, p, 14, 4); System.arraycopy(tha, 0, p, 18, 6); System.arraycopy(tpa, 0, p, 24, 4);
+            return eth(d, sha, 0x0806, p);
+        }
+
+        byte[] ip4(byte[] d, byte[] s, int proto, byte[] src, byte[] dst, byte[] l4) {
+            byte[] p = new byte[20 + l4.length];
+            p[0] = 0x45; p[8] = 64; p[9] = (byte) proto;
+            vms.get(0).put16(p, 2, p.length);
+            System.arraycopy(src, 0, p, 12, 4); System.arraycopy(dst, 0, p, 16, 4); System.arraycopy(l4, 0, p, 20, l4.length);
+            return eth(d, s, 0x0800, p);
+        }
+
+        byte[] tcp(int data, int seq) {
+            byte[] s = new byte[20 + data];
+            Bridge n = vms.get(0);
+            n.put16(s, 0, 80); n.put16(s, 2, 5000); n.put32(s, 4, seq);
+            s[12] = 0x50; s[13] = 0x19;
+            for (int i = 0; i < data; i++) s[20 + i] = (byte) (i * 7 + (i >> 8));
+            return s;
+        }
+
+        boolean sums(byte[] f) {
+            Bridge n = vms.get(0);
+            boolean v6 = n.get16(f, 12) == 0x86DD;
+            int l4 = v6 ? 54 : 34, end = v6 ? 54 + n.get16(f, 18) : 14 + n.get16(f, 16), pr = (v6 ? f[20] : f[23]) & 255;
+            if (!v6 && n.fold(n.sum16(f, 14, 20, 0)) != 0) return false;
+            return n.fold(n.sum16(f, l4, end - l4, n.sum16(f, v6 ? 22 : 26, v6 ? 32 : 8, pr + end - l4))) == 0;
+        }
+
+        boolean mac(byte[] f, int o, byte[] m) { return java.util.Arrays.equals(f, o, o + 6, m, 0, 6); }
+        boolean only(int vm) { for (int i = 0; i < 3; i++) if (got.get(i).size() != (i == vm ? 1 : 0)) return false; return true; }
+
+        boolean split(java.util.List<byte[]> l, int data, int max) {
+            Bridge n = vms.get(0);
+            byte[] ref = tcp(data, 0);
+            int pos = 0;
+            for (byte[] f : l) {
+                int l4 = n.get16(f, 12) == 0x86DD ? 54 : 34, k = f.length - l4 - 20;
+                boolean last = pos + k == data;
+                if (f.length > 1514 || k > max || !sums(f) || n.get32(f, l4 + 4) != 1000 + pos || (f[l4 + 13] & 9) != (last ? 9 : 0)) return false;
+                if (!java.util.Arrays.equals(f, l4 + 20, f.length, ref, 20 + pos, 20 + pos + k)) return false;
+                pos += k;
+            }
+            return pos == data;
+        }
+
+        void run() throws Exception {
+            for (boolean wifi : new boolean[]{false, true}) {
+                String t = wifi ? "wifi " : "cabo ";
+                setup(wifi);
+                Bridge a = vms.get(0), b = vms.get(1);
+                // 3 VMs anunciam o endereco (192.168.0.10, .11, .12)
+                for (int i = 0; i < 3; i++) vms.get(i).fromGuest(arp(bc, 1, vms.get(i).gm.clone(), ip(10 + i), new byte[6], ip(10 + i)));
+                ck(t + "cada anuncio chega as outras 2 VMs e nunca volta a propria", got.get(0).size() == 2 && got.get(1).size() == 2 && got.get(2).size() == 2);
+                boolean ok = true;
+                for (int i = 0; i < 3; i++) { byte[] f = bus.get(i), m = wifi ? hm : vms.get(i).gm; ok &= mac(f, 6, m) && mac(f, 22, m) && f.length == 60; }
+                ck(t + "MAC de origem no quadro e no ARP", ok);
+                clear();
+                // resposta do roteador ao ARP da VM 1
+                wire(arp(wifi ? hm : b.gm, 2, rt, ip(1), wifi ? hm : b.gm, ip(11)));
+                ck(t + "resposta ARP so para a VM certa", only(1) && mac(got.get(1).get(0), 0, b.gm) && mac(got.get(1).get(0), 32, b.gm));
+                clear();
+                // VM 0 -> VM 1
+                a.fromGuest(ip4(wifi ? hm : b.gm, a.gm, 6, ip(10), ip(11), tcp(100, 1)));
+                ck(t + "VM para VM", only(1) && mac(got.get(1).get(0), 0, b.gm));
+                clear();
+                // trafego do host nao entra em nenhuma VM
+                wire(ip4(hm, rt, 6, ip(1), ip(2), tcp(10, 1)));
+                ck(t + "trafego do host ignorado", got.get(0).isEmpty() && got.get(1).isEmpty() && got.get(2).isEmpty());
+                clear();
+                // DHCP
+                byte[] boot = new byte[8 + 300];
+                a.put16(boot, 0, 68); a.put16(boot, 2, 67); a.put16(boot, 4, boot.length); a.put16(boot, 6, 0x1234);
+                boot[8] = 1; System.arraycopy(a.gm, 0, boot, 8 + 28, 6);
+                a.fromGuest(ip4(bc, a.gm, 17, new byte[4], bc.length == 6 ? new byte[]{-1, -1, -1, -1} : null, boot));
+                byte[] q = bus.get(0);
+                ck(t + "pedido DHCP", mac(q, 42 + 28, a.gm) && (wifi ? (q[42 + 10] & 0x80) != 0 && a.get16(q, 40) == 0 : q[42 + 10] == 0 && a.get16(q, 40) == 0x1234));
+                clear();
+                byte[] rep = boot.clone();
+                a.put16(rep, 0, 67); a.put16(rep, 2, 68);
+                wire(ip4(wifi ? hm : a.gm, rt, 17, ip(1), ip(77), rep));
+                ck(t + "resposta DHCP direta, IP ainda desconhecido", only(0));
+                clear();
+                // IPv6: teste de endereco repetido (NS com origem ::) e resposta NA com o MAC
+                byte[] v6 = new byte[40 + 32];
+                v6[0] = 0x60; v6[5] = 32; v6[6] = 58; v6[7] = -1;
+                v6[24] = -1; v6[25] = 2; v6[39] = 1;
+                v6[40] = (byte) 135; v6[48] = (byte) 0xFE; v6[49] = (byte) 0x80; v6[63] = 0x55;
+                v6[64] = 1; v6[65] = 1; System.arraycopy(a.gm, 0, v6, 66, 6);
+                byte[] ns = eth(new byte[]{0x33, 0x33, 0, 0, 0, 1}, a.gm, 0x86DD, v6);
+                a.sumL4(ns, 54, 86, 58);
+                a.fromGuest(ns);
+                ck(t + "IPv6: NS com o MAC certo, soma certa e sem volta a propria VM", mac(bus.get(0), 80, wifi ? hm : a.gm) && sums(bus.get(0)) && got.get(0).isEmpty() && got.get(1).size() == 1);
+                clear();
+                byte[] na = new byte[40 + 24];
+                na[0] = 0x60; na[5] = 24; na[6] = 58; na[24] = (byte) 0xFE; na[25] = (byte) 0x80; na[39] = 0x55; na[40] = (byte) 136;
+                wire(eth(wifi ? hm : a.gm, rt, 0x86DD, na));
+                ck(t + "IPv6: resposta direta so para a VM certa", only(0));
+                clear();
+                // quadro juntado pela placa do host (RSC)
+                byte[] big = ip4(wifi ? hm : b.gm, rt, 6, ip(1), ip(11), tcp(9000, 1000));
+                wire(big);
+                ck(t + "quadro grande recebido e cortado", split(got.get(1), 9000, 1460) && got.get(1).size() == 7 && got.get(0).isEmpty());
+                clear();
+                // e1000: TSO e somas por fazer
+                a.mss = 1400;
+                a.fromGuest(ip4(rt, a.gm, 6, ip(10), ip(1), tcp(20000, 1000)));
+                ck(t + "TSO da e1000 cortado no mss do convidado", split(bus, 20000, 1400) && bus.size() == 15);
+                clear();
+                a.mss = 0;
+                a.fromGuest(ip4(rt, a.gm, 6, ip(10), ip(1), tcp(100, 1000)));
+                ck(t + "somas da e1000 refeitas", split(bus, 100, 1460));
+                a.mss = -1;
+                System.out.println("       filtro: " + b.filter());
+            }
+            // IPv6 com TSO
+            byte[] p6 = new byte[40 + 20 + 5000];
+            p6[0] = 0x60; p6[6] = 6; p6[7] = 64; p6[8] = 0x20; p6[24] = 0x20; p6[39] = 9;
+            vms.get(0).put16(p6, 4, 5020);
+            System.arraycopy(tcp(5000, 1000), 0, p6, 40, 5020);
+            ck("IPv6: TSO cortado", split(vms.get(0).wire(eth(rt, hm, 0x86DD, p6), 1440), 5000, 1440));
+            // MACs
+            String[] l = {"-ubuntu", "-disco", "D:\\nao\\existe.vhdx"};
+            Bridge x = vms.get(0), y = vms.get(1), z = vms.get(2);
+            macPick(x, l, "h"); macPick(y, l, "h"); macPick(z, new String[]{"-ubuntu", "-disco", "D:\\nao\\outro.vhdx"}, "h");
+            ck("MAC proprio por VM", !java.util.Arrays.equals(x.gm, y.gm) && !java.util.Arrays.equals(x.gm, z.gm) && !java.util.Arrays.equals(y.gm, z.gm) && (x.gm[0] & 3) == 2);
+            String m1 = macStr(x.gm);
+            macCh.close(); macCh = null;
+            macPick(x, l, "h");
+            ck("MAC igual na partida seguinte", m1.equals(macStr(x.gm)));
+            macPick(y, new String[]{"-mac", "52-54-00-AA-BB-01"}, "h");
+            ck("-mac", macStr(y.gm).equals("52:54:00:aa:bb:01"));
+            for (String bad : new String[]{"52:54:00:aa:bb:01", "53:54:00:aa:bb:01", "00:00:00:00:00:00", "52:54:00", ""}) {
+                String e = null;
+                try { macPick(z, new String[]{"-mac", bad}, "h"); } catch (RuntimeException r) { e = r.getMessage(); }
+                ck("-mac recusado: " + e, e != null);
+            }
+            macCh.close(); macCh = null;
+            System.out.println(fails == 0 ? "BRIDGETEST: TUDO OK" : "BRIDGETEST: " + fails + " falha(s)");
+        }
+    }
+
     // configuracao de armazenamento lida pelo Pc ao criar o hardware (objetos externos: sobrevivem ao reset)
     java.util.ArrayList<Blk> diskList = new java.util.ArrayList<>();
     Blk cdrom;
     String diskCtl = "virtio";      // virtio | ahci
     Nat nat;                        // rede NAT (sobrevive ao reset); null = sem placa de rede
     Tap tap;                        // rede TAP (-tap; sobrevive ao reset); no -ubuntu/-alpine existe junto com o nat (2 placas), nos outros o nat e null
+    Bridge bridge;                  // ponte com a placa de rede do host (-bridge; sobrevive ao reset); convive com o nat e o tap como o tap
+    java.util.List<NetBack> nets() {
+        java.util.ArrayList<NetBack> l = new java.util.ArrayList<>();
+        if (!netModel.equals("none")) for (NetBack n : new NetBack[]{nat, tap, bridge}) if (n != null) l.add(n);
+        return l;
+    }
     String netModel = "none";       // virtio | e1000 | none
     // tela inicial do Android: a maior destas que cabe na area util do monitor do host (janela em 43,27 + barra de 30)
     volatile int[] androidSz;          // ultimo tamanho pedido pela janela (sobrevive ao reset)
@@ -76894,9 +77638,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     volatile boolean netLink = true;   // cabo de rede ligado (botao da barra / "cabo on|off" do script); sobrevive ao reset
     // liga/desliga o cabo de rede do convidado. false = VM sem placa de rede
     boolean netCable(Pc p, boolean up) {
-        if (netModel.equals("none") || (nat == null && tap == null)) return false;
+        if (nets().isEmpty()) return false;
         netLink = up;
-        if (p != null) { if (p.vnet != null) p.vnet.linkSet(); if (p.e1k != null) p.e1k.linkSet(); if (p.vnet2 != null) p.vnet2.linkSet(); if (p.e1k2 != null) p.e1k2.linkSet(); }
+        if (p != null) { p.vnets.forEach(n -> n.linkSet()); p.e1ks.forEach(n -> n.linkSet()); }
         System.out.println("[yvm] rede: cabo " + (up ? "ligado" : "desligado"));
         Runnable rp = barRepaint;
         if (rp != null) rp.run();
@@ -76981,9 +77725,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         System.out.println("[yvm] baixando " + TOOLS_URL);
         byte[] b;
         try {
-            java.net.HttpURLConnection con = (java.net.HttpURLConnection) java.net.URI.create(TOOLS_URL).toURL().openConnection();
-            con.setConnectTimeout(15000); con.setReadTimeout(120000);
-            try (java.io.InputStream in = con.getInputStream()) { b = in.readAllBytes(); }
+            b = httpGet(TOOLS_URL);
         } catch (Exception e) {
             throw new RuntimeException("nao foi possivel baixar " + TOOLS_URL + " (" + e + "). Copie o " + TOOLS_FILENAME + " para " + std.getPath());
         }
@@ -77500,7 +78242,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
             case "aehd.inf": return "7d0162ace31044dfd0a0a9866564f831cf8e041d9f6d7f0379cfc5cfd3c9c570";
             case "aehd.cat": return "a5ca8f88fab638c56373686471a096aa431d6842bef66b5baff5e5afd30a658c";
-            case "yvm.dll": return "5af5dc1a3a73c72a7e30b4a361b0eda963024afb843e05937cdcbe6b0a142134";
+            case "yvm.dll": return "70cba91dff0f08c2ec0bc5834cbab9141da1cd331daa8bd66088ba3d7e9d10ed";
             case "ovmf-code.fd": return "ff08218269c64d2a8868190cf414e2ffe3e096b3ef10e05d6185a0e9160c28c0";
             case "ovmf-vars.fd": return "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e";
             case "smbios-tables.bin": return "d98eb4dbae0c262a50ed9140bf583f569af00be8ef74b87f505fb77ed677f191";
@@ -77629,13 +78371,14 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         StringBuilder sb = new StringBuilder();
         switch (n) {
             case "yvm.dll":
-                sb.append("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");
-                sb.append("JGiLhCTYAAAAifJIidlMiWwkMIlEJChIi4Qk0AAAAEiJRCQg/xU+iwAAhcB0GkiLTCRo/xUPiwAAkEiDxHhbXl9dQVxBXcOQ/xU6iwAAPeUDAAB12UG5AQAAAE2J6EyJ4kiJ2f8VLosAAOvCkGZmLg8fhAAAAAAAQVRVV1ZTSIPsQEiLAUyJx0iJzkUxwEiJ+v+QSAUAAEUxyUUxwLoAAADASYnESInBSMdEJDAAAAAAx0QkKIAAAADHRCQgAgAAAP8VkYoAAEiJxf8VuIoAAE2J4EiJ+kiJ8YnDSIsG/5BQBQAAidhI99hIg/3/SInDSInoSA9Ew0iDxEBbXl9dQVzDZg8fRAAASIPsKEyJwf8VM4oAAIXAuAAAAAB0CkiDxCjDDx9EAAD/FVqKAAD32EiDxCjDDx8AQVZBVUFUVVdWU0iD7GBIi7wkwAAAAEiLrCTIAAAAx0QkXAAAAABIictMicZFicxIhf8PhEgBAABIiwFFMcBIifr/kMAFAABIifpIidlJicVIiwP/kFgFAABBicFIhe0PhLMAAABIiwNEiUwkTEUxwEiJ6kiJ2f+QwAUAAEiJ6kiJ2UmJxkiLA/+QWAUAAEiNVCRcSInxTYnoRItMJExIiVQkMESJ4kjHRCQ4AAAAAIlEJChMiXQkIP8VcokAAEGJxP8ViYkAAE2J6EiJ+kiJ2YnGSIsDQbkCAAAA/5AABgAASIsDRTHJTYnwSInqSInZ/5AABgAAifD32EWF5A9FRCRcSIPEYFteX11BXEFdQV7DDx+AAAAAAEiNVCRcSInxQYnBTYnoSIlUJDBEieJIx0QkOAAAAADHRCQoAAAAAEjHRCQgAAAAAP8V4ogAAEGJxP8V+YgAAInGSIX/dJhIiwNBuQIAAABNiehIifpIidn/kAAGAADpe////w8fRAAARTHtMcBIhe10jkiLA0UxwEiJ6kiJ2f+QwAUAAEiJ6kiJ2UmJxkiLA/+QWAUAAEiJ8UUxyUUxwEiNVCRciUQkKEiJVCQwRIniSMdEJDgAAAAATIl0JCD/FVSIAABBicT/FWuIAACJxun1/v//Dx9AAEG5BAAAADHJTInCQbgAMAAASP8lqIgAAA8fhAAAAAAAMdJMicFBuACAAABI/yWWiAAADx8AZmYuDx+EAAAAAABIiwFNicJMicpEi0QkKESLTCQwTIlUJChIi4BABgAASP/gDx8AZmYuDx+EAAAAAABIiwFNicJMicpEi0QkKESLTCQwTIlUJChIi4CABgAASP/gDx8AZmYuDx+EAAAAAABTSIPsIEyJw/8VqocAAEiJ2kiJwUiDxCBbSP8l+IcAAEFXQVZXVlNIgewgAQAASInLSI0NbzQAAP8ViocAAEiNFW80AABIicH/FYqHAADHRCRMAAAAAEiJxkiFwHQgSIs9Q4cAAP/XSI1UJFBMjUQkWEiJwf8VZocAAIXAdSJIiwMx0kiJ2f+QgAUAAEiBxCABAABbXl9BXkFfww8fRAAA/9dMjUQkTDHSMcnHRCQgAAAAAEmJwf/WRItEJExFhcB0vEiLBR+HAABEiUQkOEmJx//QRItEJDgx0kiJwf8VDYcAAEmJxkiFwHST/9eLVCRMTI1EJExMifHHRCQgAAAAAEmJwf/WhcAPhPIAAACLTCRMMfZMAfFJOc4Pg4wAAABMi1QkUEyJ8EUxyQ8fRAAAixCF0nRyRItABEWFwHVhZoN4DAB1WkQPtkAOQYD4P3dPTQ+jwnNJR40cSUaIRBxgTInaRY1DAUQPtlgSg8ICRohcBGAPtnAPQDhwDg+URBRgixBBg8EBSAHQSDnIcxlBg/lAdZu+wAAAAOsQDx9AAEgB0Eg5yHKIQ400SUH/102J8DHSSInB/xU7hgAASIsDifJIidn/kIAFAABMixNBifFFMcBIjVQkYEiJRCQ4SInZSIlUJCBIicJB/5KABgAASItEJDjpkv7//2YPH0QAAEH/102J8DHSSInB/xXnhQAA6Wj+//9mLg8fhAAAAAAAQblAAAAAMclMicJBuAAwAABI/yXohQAADx+EAAAAAABMiclJ/+BmLg8fhAAAAAAAugAAAABIjQUU9f//RYXASA9FwsOQZmYuDx+EAAAAAABTSIPsQEiNDVMyAABEicP/FXuFAABIhcB0VkiNFUkyAABIicH/FT6FAABIiUQkMEiFwHQ8/xUGhQAAiVwkJEiNVCQgSI0N1vf//4lEJCDHRCQoAAAAAP8VXIYAAItEJChIg8RAW8NmLg8fhAAAAAAAMcBIg8RAW8MPH4QAAAAAAEFXQVZBVUFUVVdWU0iB7IgOAAC7/wAAAEiLAUmJz0yJxkyJwkyJjCToDgAA/5AgBQAASInyTIn5TI20JOADAAA9/wAAAA9O2EmLB0UxwEyJdCQgQYnZSGPb/5DgBgAARTHSSI1EJEhBuRkAAgBmRImUXOADAABFMcBIjRWAMQAASMfBAgAAgEiJRCQg/xXmgwAASGP4SPffhcAPhUwCAABMibwk0A4AAEiLLbmDAAAx20iNdCRATIsls4MAAEjHx3D7//+QZmYuDx+EAAAAAADHRCRAQAAAAEiLTCRISYnxidpIx0QkOAAAAABMjUQkUEjHRCQwAAAAAEjHRCQoAAAAAEjHRCQgAAAAAP/VPQMBAAAPhMkBAACFwA+FAAIAAEiJdCQwSItMJEhMjawkUAEAAEG5AgAAAMdEJEAAAQAATI0FVTEAAEiNVCRQTIlsJChIx0QkIAAAAABB/9SFwA+FuwEAAEyJ6f8VooQAAEiNFT8xAABMienomw8AAEiFwA+EggEAAEiJdCQwSItMJEhMjawk0AAAAEG5AgAAAMdEJECAAAAATI0FOzEAAEiNVCRQTIlsJChIx0QkIAAAAABB/9SFwA+FVQEAAEUxwEyNDTsxAAC6AAIAAEyJbCQgZkSJhCTgBQAASI2MJIAKAABMjQW5MQAA/xWjHwAARTHJSIl0JDBIjYQk4AUAAGZEiYwkfg4AAEyNBbkxAABBuQIAAABIjZQkgAoAAMdEJEAAAgAASMfBAgAAgEiJRCQoSMdEJCAAAAAAQf/UhcB0CjHJZomMJOAFAABmg7wk4AMAAAAPhdAAAABNielMjQVuMQAAugACAABIjYwkgAoAAP8VGx8AADHSRTHJRTHAZomUJH4OAABIjYwkgAoAALoAAADASMdEJDAAAAAAx0QkKAQAAEDHRCQgAwAAAP8V54EAAEiD+P8PhZ0AAAD/Ff+BAACJx0j332aDvCTgAwAAAHQ/SItMJEj/FXSBAABIifhIgcSIDgAAW15fXUFcQV1BXkFfww8fRAAASI0VuS8AAEyJ6egBDgAASIXAD4Vm/v//g8MBgfsAEAAAD4Wh/f//67APH4AAAAAATIs9yYIAAEiNlCTgBQAATInxQf/XhcAPhBP///9MiepMifFB/9eFwA+EAv///+u4uhgAAAC5AQAAAEiJx0yLvCTQDgAA6KYNAABFMclFMcAxyUiLNQeBAABIicO6AQAAAMdEJEQBAAAASIk4/9ZFMclFMcAxyboBAAAASIlDCP/WSI20JFACAAAx0kG4kAEAAEiJQxBIifHokw0AAEiJdCQgSYnwSIn5x0QkKAYAAABBuQYAAAC6BAAiAOj49P//TI1EJERBuQQAAABIiflMiUQkILoYACIAx0QkKAQAAADo0/T//0iNhCTgBQAATYnpTI0F1y8AALpKAQAASI2MJOAHAABIiUQkIP8VWR0AADHAMdJBuf////9miYQkcgoAAEiNhCRWAgAATI2EJOAHAAC56f0AAEjHRCQ4AAAAAEjHRCQwAAAAAMdEJCiJAQAASIlEJCD/FcWAAACFwH8IxoQkVgIAAABIg7wk6A4AAAB0PkmLB0iLlCToDgAATIn5/5BYBQAAQbmQAQAATYsfTIn5RDnISIl0JCBIi5Qk6A4AAEQPTshFMcBB/5OABgAASInf6fH9//9BVLhgQAAAVVdWU+jACwAA");
-                sb.append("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");
-                sb.append("AADpeQAAAJBRUEg9ABAAAEiNTCQYchlIgekAEAAASIMJAEgtABAAAEg9ABAAAHfnSCnBSIMJAFhZw5CQkJCQkJCQkJCQkJCQuAEAAADDkJCQkJCQkJCQkP8lgnQAAJCQ/yWCdAAAkJD/JWJ0AACQkP8lUnQAAJCQ/yWidAAAkJD/JZJ0AACQkP8lgnQAAJCQ/yVydAAAkJD/JWJ0AACQkP8lUnQAAJCQ/yWCdAAAkJD/Jap0AACQkP8lmnQAAJCQ/yWKdAAAkJBVV1ZTSIPsSEiNrCSIAAAASInLSInWTInHTImMJIgAAABIiWwkOOjVAAAASYn5SYnwSInaSIsISIlsJChIx0QkIAAAAABIg8kB6KIAAABIg8RIW15fXcOQkJCQkJCQkJBXVlNIg+xASI18JHBIictIidZMiUQkcEyJTCR4SIl8JDjoegAAAEUxyUmJ8EiJ2kiLCEiJfCQg6FwAAABIg8RAW15fw5CQkJCQkJCQkJCQkFdWU0iD7DBIictIidZMicfoOwAAAEUxyUmJ8EiJ2kiLCEiJfCQg6B0AAABIg8QwW15fw5CQkJCQkJCQkJCQkJD/JYJzAACQkP8lcnMAAJCQSI0FKQ8AAMOQkJCQkJCQkP8l2nIAAJCQ/yXKcgAAkJD/JbpyAACQkP8lqnIAAJCQ/yWacgAAkJD/JYpyAACQkP8lenIAAJCQ/yVqcgAAkJD/JVpyAACQkP8lSnIAAJCQ/yU6cgAAkJD/JSpyAACQkP8lGnIAAJCQ/yUKcgAAkJD/JfpxAACQkP8l6nEAAJCQ/yXacQAAkJD/JcpxAACQkP8lunEAAJCQ/yWqcQAAkJD/JZpxAACQkP8linEAAJCQ/yV6cQAAkJD/JWpxAACQkP8lWnEAAJCQ/yVKcQAAkJD/JTpxAACQkP8lKnEAAJCQ/yUacQAAkJD/JQpxAACQkP8l8nAAAJCQ/yXicAAAkJD/JdJwAACQkP8lwnAAAJCQ/yXCcgAAkJD/JbJyAACQkP8lonIAAJCQ/yWScgAAkJD/JYJyAACQkP8lcnIAAJCQ/yVicgAAkJD/JVJyAACQkP8lQnIAAJCQDx+EAAAAAADpa+D//5CQkJCQkJCQkJCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKBZzeICAAAAAAAAAAAAAADwL83iAgAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAABAAAAAAAAAAAAAABTdW5Bd3QAa2VybmVsMzIuZGxsAEdldFN5c3RlbUNwdVNldEluZm9ybWF0aW9uAGR3bWFwaS5kbGwARHdtU2V0V2luZG93QXR0cmlidXRlAFMAWQBTAFQARQBNAFwAQwB1AHIAcgBlAG4AdABDAG8AbgB0AHIAbwBsAFMAZQB0AFwAQwBvAG4AdAByAG8AbABcAEMAbABhAHMAcwBcAHsANABEADMANgBFADkANwAyAC0ARQAzADIANQAtADEAMQBDAEUALQBCAEYAQwAxAC0AMAA4ADAAMAAyAEIARQAxADAAMwAxADgAfQAAAEMAbwBtAHAAbwBuAGUAbgB0AEkAZAAAAHQAYQBwADAAOQAwADEAAAAAAAAAdABhAHAAXwBvAHYAcABuAGMAbwBuAG4AZQBjAHQAAABOAGUAdABDAGYAZwBJAG4AcwB0AGEAbgBjAGUASQBkAAAAAAAAAAAAUwBZAFMAVABFAE0AXABDAHUAcgByAGUAbgB0AEMAbwBuAHQAcgBvAGwAUwBlAHQAXABDAG8AbgB0AHIAbwBsAFwATgBlAHQAdwBvAHIAawBcAHsANABEADMANgBFADkANwAyAC0ARQAzADIANQAtADEAMQBDAEUALQBCAEYAQwAxAC0AMAA4ADAAMAAyAEIARQAxADAAMwAxADgAfQAAACUAbABzAFwAJQBsAHMAXABDAG8AbgBuAGUAYwB0AGkAbwBuAAAATgBhAG0AZQAAAFwAXAAuAFwARwBsAG8AYgBhAGwAXAAlAGwAcwAuAHQAYQBwAAAAJQBsAHMACgAlAGwAcwAAAHl2bWdsLmRsbABKYXZhX1l2bV8AZ2xJbml0ACgpSQBnbEVycm9yACgpTGphdmEvbGFuZy9TdHJpbmc7AGdsSW5mbwBnbENsb3NlACgpVgBnbENhcEluZm8AKElbSSlWAGdsQ2FwcwAoSUlbQilWAGdsUmVzQ3JlYXRlAChbSSlJAGdsUmVzVW5yZWYAKEkpVgBnbEF0dGFjaAAoSVtKSSlJAGdsRGV0YWNoAGdsQ3R4Q3JlYXRlAChJW0JJKUkAZ2xDdHhEZXN0cm95AGdsQ3R4UmVzAChJSVopVgBnbFN1Ym1pdAAoSVtCSUkpSQBnbFhmZXIAKElbSUopSQBnbFJlYWRTY2FuAChJW0lJSSlJAGdsUmVzZXQAAJpSzeICAAAAoVLN4gIAAAClUs3iAgAAAK1SzeICAAAAwlLN4gIAAACtUs3iAgAAAMlSzeICAAAA0VLN4gIAAADVUs3iAgAAAN9SzeICAAAA5lLN4gIAAADtUs3iAgAAAPVSzeICAAAAAVPN4gIAAAAHU83iAgAAABJTzeICAAAAF1PN4gIAAAAgU83iAgAAAChTzeICAAAAElPN4gIAAAAxU83iAgAAAD1TzeICAAAARVPN4gIAAAASU83iAgAAAFJTzeICAAAAW1PN4gIAAABiU83iAgAAAGtTzeICAAAAdFPN4gIAAAB7U83iAgAAAINTzeICAAAAjlPN4gIAAACXU83iAgAAANFSzeICAAAAAAAAAAAAAAAAAAAAAAAAAE1pbmd3LXc2NCBydW50aW1lIGZhaWx1cmU6CgAAAAAA");
-                sb.append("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AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQYDAAZiAjABYAAAAQcEAAdSAzACYAFwAQAAAAEAAAABEAkAECIMMAtgCnAJUAjABtAE4ALwAAABBgMABuICMAFgAAABAAAAAQwHAAziCDAHYAZwBVAEwALQAAABCgYACnIGMAVgBHADUALAAQQBAARCAAABDggADrIKMAlgCHAHUAbABNAC4AEAAAABAAAAAQAAAAEAAAABBQIABTIBMAEOBwAOASQABzAGYAVwBOAC8AAAAQAAAAEAAAABAAAAAQUCAAVyATABEwoAEwHRAQwwC2AKcAlQCMAG0ATgAvABEwcAEwEMCAswCmAJcAhQAsAAAAETBwATAQwICzAKYAlwCFACwAAAAQYDAAaCAjABYAAAAQYDAAbCAjABYAAAARsMABtoIAATAUMADDALYApwCVAIwAbQBOAC8AEEAQAEQgAAAQYDAAZCAjABYAAAAQYDAAZiAjABYAAAAQYDAAaiAjABYAAAARMJRRMDDnIKMAlgCHAHwAXQA+ABUAAAAQAAAAEAAAABAAAAAQgFAAiCBDADYAJwAVAAAAEHBAAHcgMwAmABcAEHBAAHUgMwAmABcAEAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAzZEsawAAAADmkAAAAQAAABMAAAATAAAAKJAAAHSQAADAkAAA4BoAAMAdAADAGAAAoBsAAKAdAAAAGwAAkCcAANAdAADwGAAAMBgAAFAbAACAGwAAIBsAAPAdAAAAJgAAcB4AAGAjAACwJAAAgCYAAO6QAAD9kAAAC5EAABqRAAArkQAAPpEAAEyRAABckQAAbJEAAHuRAACJkQAAl5EAAKSRAACykQAAwZEAANORAADkkQAA9ZEAAAeSAAAAAAEAAgADAAQABQAGAAcACAAJAAoACwAMAA0ADgAPABAAEQASAHl2bS5kbGwASmF2YV9WbV9uQWxsb2MASmF2YV9WbV9uQ2FsbABKYXZhX1ZtX25DbG9zZQBKYXZhX1ZtX25DcHVTZXRzAEphdmFfVm1fbkV4ZWNBbGxvYwBKYXZhX1ZtX25GcmVlAEphdmFfVm1fbkdsQmluZABKYXZhX1ZtX25IZWxwZXIASmF2YV9WbV9uSW9jdGwASmF2YV9WbV9uT3BlbgBKYXZhX1ZtX25QZWVrAEphdmFfVm1fblBpbgBKYXZhX1ZtX25Qb2tlAEphdmFfVm1fblJvdW5kAEphdmFfVm1fblRhcENsb3NlAEphdmFfVm1fblRhcE9wZW4ASmF2YV9WbV9uVGFwUmVhZABKYXZhX1ZtX25UYXBXcml0ZQBKYXZhX1ZtX25XaW5LZXkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-                sb.append("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuKAAAAAAAAAAAAAA6KgAANCiAADgoAAAAAAAAAAAAABwqQAA+KIAANihAAAAAAAAAAAAAIipAADwowAA8KEAAAAAAAAAAAAAsKkAAAikAAAIogAAAAAAAAAAAADsqQAAIKQAAECiAAAAAAAAAAAAAByqAABYpAAAYKIAAAAAAAAAAAAASKoAAHikAACAogAAAAAAAAAAAACQqgAAmKQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOikAAAAAAAA9qQAAAAAAAAGpQAAAAAAABalAAAAAAAAAAAAAAAAAAAmpQAAAAAAADSlAAAAAAAAQqUAAAAAAABSpQAAAAAAAGClAAAAAAAAbqUAAAAAAACApQAAAAAAAJSlAAAAAAAAqqUAAAAAAAC+pQAAAAAAAM6lAAAAAAAA4qUAAAAAAAD4pQAAAAAAAAqmAAAAAAAAJKYAAAAAAAA2pgAAAAAAAEKmAAAAAAAATqYAAAAAAABepgAAAAAAAGqmAAAAAAAAeKYAAAAAAACQpgAAAAAAAKCmAAAAAAAArqYAAAAAAADApgAAAAAAANCmAAAAAAAA5qYAAAAAAAD8pgAAAAAAAAinAAAAAAAAFKcAAAAAAAAAAAAAAAAAACCnAAAAAAAAKqcAAAAAAAAAAAAAAAAAADKnAAAAAAAAPKcAAAAAAAAAAAAAAAAAAEanAAAAAAAAXqcAAAAAAAB6pwAAAAAAAIanAAAAAAAAlKcAAAAAAACwpwAAAAAAAAAAAAAAAAAAuKcAAAAAAADKpwAAAAAAAOSnAAAAAAAAAAAAAAAAAAAAqAAAAAAAAAyoAAAAAAAAFqgAAAAAAAAAAAAAAAAAACCoAAAAAAAAMqgAAAAAAABGqAAAAAAAAFSoAAAAAAAAZKgAAAAAAACAqAAAAAAAAJyoAAAAAAAArKgAAAAAAADAqAAAAAAAAAAAAAAAAAAA6KQAAAAAAAD2pAAAAAAAAAalAAAAAAAAFqUAAAAAAAAAAAAAAAAAACalAAAAAAAANKUAAAAAAABCpQAAAAAAAFKlAAAAAAAAYKUAAAAAAABupQAAAAAAAIClAAAAAAAAlKUAAAAAAACqpQAAAAAAAL6lAAAAAAAAzqUAAAAAAADipQAAAAAAAPilAAAAAAAACqYAAAAAAAAkpgAAAAAAADamAAAAAAAAQqYAAAAAAABOpgAAAAAAAF6mAAAAAAAAaqYAAAAAAAB4pgAAAAAAAJCmAAAAAAAAoKYAAAAAAACupgAAAAAAAMCmAAAAAAAA0KYAAAAAAADmpgAAAAAAAPymAAAAAAAACKcAAAAAAAAUpwAAAAAAAAAAAAAAAAAAIKcAAAAAAAAqpwAAAAAAAAAAAAAAAAAAMqcAAAAAAAA8pwAAAAAAAAAAAAAAAAAARqcAAAAAAABepwAAAAAAAHqnAAAAAAAAhqcAAAAAAACUpwAAAAAAALCnAAAAAAAAAAAAAAAAAAC4pwAAAAAAAMqnAAAAAAAA5KcAAAAAAAAAAAAAAAAAAACoAAAAAAAADKgAAAAAAAAWqAAAAAAAAAAAAAAAAAAAIKgAAAAAAAAyqAAAAAAAAEaoAAAAAAAAVKgAAAAAAABkqAAAAAAAAICoAAAAAAAAnKgAAAAAAACsqAAAAAAAAMCoAAAAAAAAAAAAAAAAAABmAlJlZ0Nsb3NlS2V5AIUCUmVnRW51bUtleUV4VwCMAlJlZ0dldFZhbHVlVwAAlwJSZWdPcGVuS2V5RXhXAIMAQ2FuY2VsSW9FeAAAlwBDbG9zZUhhbmRsZQDVAENyZWF0ZUV2ZW50VwAA2gBDcmVhdGVGaWxlQQDiAENyZWF0ZUZpbGVXADwBRGV2aWNlSW9Db250cm9sAD0CR2V0Q3VycmVudFByb2Nlc3MAPgJHZXRDdXJyZW50UHJvY2Vzc0lkAEECR2V0Q3VycmVudFRocmVhZAAAjQJHZXRMYXN0RXJyb3IAAKMCR2V0TW9kdWxlSGFuZGxlQQAAyQJHZXRPdmVybGFwcGVkUmVzdWx0AN8CR2V0UHJvY0FkZHJlc3MAAOACR2V0UHJvY2Vzc0FmZmluaXR5TWFzawAA5gJHZXRQcm9jZXNzSGVhcAAAfgNIZWFwQWxsb2MAhANIZWFwRnJlZQAA/QNMb2FkTGlicmFyeUEAALYEUmVhZEZpbGUAAOYEUmVzZXRFdmVudAAAhQVTZXRUaHJlYWRBZmZpbml0eU1hc2sA/gVWaXJ0dWFsQWxsb2MAAAEGVmlydHVhbEZyZWUABAZWaXJ0dWFsUHJvdGVjdAAABgZWaXJ0dWFsUXVlcnkAAA8GV2FpdEZvclNpbmdsZU9iamVjdAA7BldpZGVDaGFyVG9NdWx0aUJ5dGUATwZXcml0ZUZpbGUAbAZsc3RyY2F0QQAAdQZsc3RyY3B5QQAAGABjYWxsb2MAABkAZnJlZQAAQARtZW1jcHkAAEoEd2Nzc3RyAAAiAF9leGVjdXRlX29uZXhpdF90YWJsZQA1AF9pbml0aWFsaXplX29uZXhpdF90YWJsZQAAOQBfaW5pdHRlcm0AOgBfaW5pdHRlcm1fZQA+AF9yZWdpc3Rlcl9vbmV4aXRfZnVuY3Rpb24AVwBhYm9ydAAAAF9fYWNydF9pb2JfZnVuYwADAF9fc3RkaW9fY29tbW9uX3ZmcHJpbnRmABEAX19zdGRpb19jb21tb25fdnN3cHJpbnRmAABfAF93Y3NpY21wAABkAF93Y3Nsd3IAoABtZW1zZXQAAB4AQ2FsbE5leHRIb29rRXgAALoARGlzcGF0Y2hNZXNzYWdlQQAACAFFbnVtV2luZG93cwAuAUdldENsYXNzTmFtZUEA7wFHZXRXaW5kb3dUaHJlYWRQcm9jZXNzSWQAAH0CTXNnV2FpdEZvck11bHRpcGxlT2JqZWN0cwCUAlBlZWtNZXNzYWdlQQAAaQNTZXRXaW5kb3dzSG9va0V4QQCYA1VuaG9va1dpbmRvd3NIb29rRXgAAAAAoAAAAKAAAACgAAAAoAAAQURWQVBJMzIuZGxsAAAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAAEtFUk5FTDMyLmRsbAAAAAAooAAAKKAAAGFwaS1tcy13aW4tY3J0LWhlYXAtbDEtMS0wLmRsbAAAPKAAADygAABhcGktbXMtd2luLWNydC1wcml2YXRlLWwxLTEtMC5kbGwAAABQoAAAUKAAAFCgAABQoAAAUKAAAFCgAABhcGktbXMtd2luLWNydC1ydW50aW1lLWwxLTEtMC5kbGwAAABkoAAAZKAAAGSgAABhcGktbXMtd2luLWNydC1zdGRpby1sMS0xLTAuZGxsAHigAAB4oAAAeKAAAGFwaS1tcy13");
-                sb.append("aW4tY3J0LXN0cmluZy1sMS0xLTAuZGxsAAAAAIygAACMoAAAjKAAAIygAACMoAAAjKAAAIygAACMoAAAjKAAAFVTRVIzMi5kbGwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAwAAAAAoBCgAFAAAGAAAACgo6ijsKO4o8CjyKPQo9ij4KPoo/Cj+KMApAikEKQYpCCkKKQwpDikQKRIpFCkWKRgpGikcKR4pICkiKSQpJikoKSopCCmMKZAplCmYKZwpoCmkKagpoipAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+                sb.append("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");
+                sb.append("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");
+                sb.append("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");
+                sb.append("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");
+                sb.append("6bMAAABmZi4PH4QAAAAAAEiJykiNDQZGAADpgQAAAJBRUEg9ABAAAEiNTCQYchlIgekAEAAASIMJAEgtABAAAEg9ABAAAHfnSCnBSIMJAFhZw5CQkJCQkJCQkJCQkJCQuAEAAADDkJCQkJCQkJCQkP8lEmkAAJCQ/yUSaQAAkJD/JfJoAACQkP8l4mgAAJCQ/yXSaAAAkJD/JSppAACQkP8lGmkAAJCQ/yUKaQAAkJD/JfpoAACQkP8l6mgAAJCQ/yXaaAAAkJD/JQppAACQkP8lQmkAAJCQ/yUyaQAAkJD/JSJpAACQkP8lEmkAAJCQVVdWU0iD7EhIjawkiAAAAEiJy0iJ1kyJx0yJjCSIAAAASIlsJDjoRQEAAEmJ+UmJ8EiJ2kiLCEiJbCQoSMdEJCAAAAAASIPJAegKAQAASIPESFteX13DkJCQkJCQkJCQVVdWU0iD7EhIjawkiAAAAEiJy0iJ1kyJx0yJjCSIAAAASIlsJDjo5QAAAEmJ+UmJ8EiJ2kiLCEiJbCQoSMdEJCAAAAAASIPJAeiiAAAASIPESFteX13DkJCQkJCQkJCQV1ZTSIPsQEiNfCRwSInLSInWTIlEJHBMiUwkeEiJfCQ46IoAAABFMclJifBIidpIiwhIiXwkIOhkAAAASIPEQFteX8OQkJCQkJCQkJCQkJBXVlNIg+wwSInLSInWTInH6EsAAABFMclJifBIidpIiwhIiXwkIOglAAAASIPEMFteX8OQkJCQkJCQkJCQkJCQ/yWqZwAAkJD/JZpnAACQkP8limcAAJCQDx+EAAAAAABIjQXZAgAAw5CQkJCQkJCQ/yXiZgAAkJD/JdJmAACQkP8lwmYAAJCQ/yWyZgAAkJD/JaJmAACQkP8lkmYAAJCQ/yWCZgAAkJD/JXJmAACQkP8lYmYAAJCQ/yVSZgAAkJD/JUJmAACQkP8lMmYAAJCQ/yUiZgAAkJD/JRJmAACQkP8lAmYAAJCQ/yXyZQAAkJD/JeJlAACQkP8l0mUAAJCQ/yXCZQAAkJD/JbJlAACQkP8lomUAAJCQ/yWSZQAAkJD/JYJlAACQkP8lcmUAAJCQ/yViZQAAkJD/JVJlAACQkP8lQmUAAJCQ/yUyZQAAkJD/JSJlAACQkP8lEmUAAJCQ/yUCZQAAkJD/JfJkAACQkP8l4mQAAJCQ/yXSZAAAkJD/JbpkAACQkP8lqmQAAJCQ/yWaZAAAkJD/JYpkAACQkP8lwmYAAJCQ/yWyZgAAkJD/JaJmAACQkP8lkmYAAJCQ/yWCZgAAkJD/JXJmAACQkP8lYmYAAJCQ/yVSZgAAkJD/JUJmAACQkA8fhAAAAAAA6fvT//+QkJCQkJCQkJCQkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANBbzeICAAAAAAAAAAAAAAAwPM3iAgAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAABAAAAAAAAAAAAAABTdW5Bd3QAa2VybmVsMzIuZGxsAEdldFN5c3RlbUNwdVNldEluZm9ybWF0aW9uAGR3bWFwaS5kbGwARHdtU2V0V2luZG93QXR0cmlidXRlAFMAWQBTAFQARQBNAFwAQwB1AHIAcgBlAG4AdABDAG8AbgB0AHIAbwBsAFMAZQB0AFwAQwBvAG4AdAByAG8AbABcAEMAbABhAHMAcwBcAHsANABEADMANgBFADkANwAyAC0ARQAzADIANQAtADEAMQBDAEUALQBCAEYAQwAxAC0AMAA4ADAAMAAyAEIARQAxADAAMwAxADgAfQAAAEMAbwBtAHAAbwBuAGUAbgB0AEkAZAAAAHQAYQBwADAAOQAwADEAAAAAAAAAdABhAHAAXwBvAHYAcABuAGMAbwBuAG4AZQBjAHQAAABOAGUAdABDAGYAZwBJAG4AcwB0AGEAbgBjAGUASQBkAAAAAAAAAAAAUwBZAFMAVABFAE0AXABDAHUAcgByAGUAbgB0AEMAbwBuAHQAcgBvAGwAUwBlAHQAXABDAG8AbgB0AHIAbwBsAFwATgBlAHQAdwBvAHIAawBcAHsANABEADMANgBFADkANwAyAC0ARQAzADIANQAtADEAMQBDAEUALQBCAEYAQwAxAC0AMAA4ADAAMAAyAEIARQAxADAAMwAxADgAfQAAACUAbABzAFwAJQBsAHMAXABDAG8AbgBuAGUAYwB0AGkAbwBuAAAATgBhAG0AZQAAAFwAXAAuAFwARwBsAG8AYgBhAGwAXAAlAGwAcwAuAHQAYQBwAAAAJQBsAHMACgAlAGwAcwAAAAAAYSBwbGFjYSBuYW8gZW50cmVnYSBxdWFkcm9zIEV0aGVybmV0AGlwaGxwYXBpLmRsbABHZXRBZGFwdGVyc0FkZHJlc3NlcwAAVABBAFAALQBXAGkAbgBkAG8AdwBzAAAAJXMAJXMKAABcAE4AcABjAGEAcABcAHcAcABjAGEAcAAuAGQAbABsAAAAcGNhcF9jcmVhdGUAcGNhcF9zZXRfc25hcGxlbgBwY2FwX3NldF9wcm9taXNjAHBjYXBfc2V0X3RpbWVvdXQAcGNhcF9zZXRfYnVmZmVyX3NpemUAcGNhcF9zZXRfaW1tZWRpYXRlX21vZGUAcGNhcF9hY3RpdmF0ZQBwY2FwX2RhdGFsaW5rAHBjYXBfZ2V0ZXJyAHBjYXBfY29tcGlsZQBwY2FwX3NldGZpbHRlcgBwY2FwX2ZyZWVjb2RlAHBjYXBfbmV4dF9leABwY2FwX3NlbmRwYWNrZXQAcGNhcF9jbG9zZQBwY2FwX3NlbmRxdWV1ZV9hbGxvYwBwY2FwX3NlbmRxdWV1ZV9kZXN0cm95AHBjYXBfc2VuZHF1ZXVlX3F1ZXVlAHBjYXBfc2VuZHF1ZXVlX3RyYW5zbWl0AFxEZXZpY2VcTlBGXyVzACVzICglZCkAeXZtZ2wuZGxsAEphdmFfWXZtXwBnbEluaXQAKClJAGdsRXJyb3IAKClMamF2YS9s");
+                sb.append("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");
+                sb.append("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");
+                sb.append("aqcAAAAAAAB8pwAAAAAAAIynAAAAAAAAoqcAAAAAAAC4pwAAAAAAAMSnAAAAAAAA0KcAAAAAAAAAAAAAAAAAANynAAAAAAAA5qcAAAAAAADupwAAAAAAAAAAAAAAAAAA+KcAAAAAAAACqAAAAAAAAAAAAAAAAAAADKgAAAAAAAAkqAAAAAAAAECoAAAAAAAATKgAAAAAAABaqAAAAAAAAHaoAAAAAAAAAAAAAAAAAAB+qAAAAAAAAJCoAAAAAAAAqqgAAAAAAADEqAAAAAAAAAAAAAAAAAAA4KgAAAAAAADsqAAAAAAAAPaoAAAAAAAAAKkAAAAAAAAAAAAAAAAAAAqpAAAAAAAAHKkAAAAAAAAwqQAAAAAAAD6pAAAAAAAATqkAAAAAAABqqQAAAAAAAIapAAAAAAAAlqkAAAAAAACqqQAAAAAAAAAAAAAAAAAAZgJSZWdDbG9zZUtleQCFAlJlZ0VudW1LZXlFeFcAjAJSZWdHZXRWYWx1ZVcAAJcCUmVnT3BlbktleUV4VwCDAENhbmNlbElvRXgAAJcAQ2xvc2VIYW5kbGUA1QBDcmVhdGVFdmVudFcAANoAQ3JlYXRlRmlsZUEA4gBDcmVhdGVGaWxlVwA8AURldmljZUlvQ29udHJvbADPAUZyZWVMaWJyYXJ5AD0CR2V0Q3VycmVudFByb2Nlc3MAPgJHZXRDdXJyZW50UHJvY2Vzc0lkAEECR2V0Q3VycmVudFRocmVhZAAAjQJHZXRMYXN0RXJyb3IAAKMCR2V0TW9kdWxlSGFuZGxlQQAAyQJHZXRPdmVybGFwcGVkUmVzdWx0AN8CR2V0UHJvY0FkZHJlc3MAAOACR2V0UHJvY2Vzc0FmZmluaXR5TWFzawAA5gJHZXRQcm9jZXNzSGVhcAAAEwNHZXRTeXN0ZW1EaXJlY3RvcnlXAH4DSGVhcEFsbG9jAIQDSGVhcEZyZWUAAP0DTG9hZExpYnJhcnlBAAD/A0xvYWRMaWJyYXJ5RXhXAAAtBE11bHRpQnl0ZVRvV2lkZUNoYXIAtgRSZWFkRmlsZQAA5gRSZXNldEV2ZW50AACFBVNldFRocmVhZEFmZmluaXR5TWFzawD+BVZpcnR1YWxBbGxvYwAAAQZWaXJ0dWFsRnJlZQAEBlZpcnR1YWxQcm90ZWN0AAAGBlZpcnR1YWxRdWVyeQAADwZXYWl0Rm9yU2luZ2xlT2JqZWN0ADsGV2lkZUNoYXJUb011bHRpQnl0ZQBPBldyaXRlRmlsZQBsBmxzdHJjYXRBAAB1BmxzdHJjcHlBAAAYAGNhbGxvYwAAGQBmcmVlAAAaAG1hbGxvYwAAQARtZW1jcHkAAEoEd2Nzc3RyAAAiAF9leGVjdXRlX29uZXhpdF90YWJsZQA1AF9pbml0aWFsaXplX29uZXhpdF90YWJsZQAAOQBfaW5pdHRlcm0AOgBfaW5pdHRlcm1fZQA+AF9yZWdpc3Rlcl9vbmV4aXRfZnVuY3Rpb24AVwBhYm9ydAAAAF9fYWNydF9pb2JfZnVuYwADAF9fc3RkaW9fY29tbW9uX3ZmcHJpbnRmAA0AX19zdGRpb19jb21tb25fdnNwcmludGYAEQBfX3N0ZGlvX2NvbW1vbl92c3dwcmludGYAAF8AX3djc2ljbXAAAGQAX3djc2x3cgCgAG1lbXNldAAAuAB3Y3NjYXQAAB4AQ2FsbE5leHRIb29rRXgAALoARGlzcGF0Y2hNZXNzYWdlQQAACAFFbnVtV2luZG93cwAuAUdldENsYXNzTmFtZUEA7wFHZXRXaW5kb3dUaHJlYWRQcm9jZXNzSWQAAH0CTXNnV2FpdEZvck11bHRpcGxlT2JqZWN0cwCUAlBlZWtNZXNzYWdlQQAAaQNTZXRXaW5kb3dzSG9va0V4QQCYA1VuaG9va1dpbmRvd3NIb29rRXgAAKAAAACgAAAAoAAAAKAAAEFEVkFQSTMyLmRsbAAAAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAFKAAABSgAAAUoAAAS0VSTkVMMzIuZGxsAAAAACigAAAooAAAKKAAAGFwaS1tcy13aW4tY3J0LWhlYXAtbDEtMS0wLmRsbAAAPKAAADygAABhcGktbXMtd2luLWNydC1wcml2YXRlLWwxLTEtMC5kbGwAAABQoAAAUKAAAFCgAABQoAAAUKAAAFCgAABhcGktbXMtd2luLWNydC1ydW50aW1lLWwxLTEtMC5kbGwAAABkoAAAZKAAAGSgAABkoAAAYXBpLW1zLXdpbi1jcnQtc3RkaW8tbDEtMS0wLmRsbAB4oAAAeKAAAHigAAB4oAAAYXBpLW1zLXdpbi1jcnQtc3RyaW5nLWwxLTEtMC5kbGwAAAAAjKAAAIygAACMoAAAjKAAAIygAACMoAAAjKAAAIygAACMoAAAVVNFUjMyLmRsbAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAwAAAAAoBCgAFAAAGAAAACgpailsKW4pcClyKXQpdil4KXopfCl+KUApgimEKYYpiCmKKYwpjimQKZIplCmWKZgpmimcKZ4poCmiKaQppimoKaopiCoMKhAqFCoYKhwqICokKigqLirAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
                 break;
         }
         return sb.toString();
@@ -77649,6 +78392,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "native/yvmjni.c": return """
                 /* Vm - ponte JNI para o driver AEHD (\\\\.\\aehd). Compilar com gcc (msys2 ucrt64) via tools\\build-native.ps1.
                  * Classe Java: Vm (metodos nativos de instancia). Tudo generico: o Java monta as estruturas em bytes. */
+                #include <winsock2.h>
+                #include <iphlpapi.h>
                 #include <windows.h>
                 #include <jni.h>
 
@@ -77998,6 +78743,209 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     CloseHandle(t->er);
                     CloseHandle(t->ew);
                     free(t);
+                }
+
+                /* ---- bridge: quadros Ethernet crus direto na placa de rede do host, pelo driver Npcap (System32\\Npcap\\wpcap.dll, carregada so aqui) ---- */
+                struct yvm_pkthdr { long sec, usec; unsigned caplen, len; };
+                struct yvm_bpf { unsigned len; void *insns; };
+                struct yvm_sendq { unsigned maxlen, len; char *buffer; };
+                struct yvm_br {
+                    HMODULE m;
+                    void *p;
+                    void *(*create)(const char *, char *);
+                    int (*set_snaplen)(void *, int);
+                    int (*set_promisc)(void *, int);
+                    int (*set_timeout)(void *, int);
+                    int (*set_buffer_size)(void *, int);
+                    int (*set_immediate_mode)(void *, int);
+                    int (*activate)(void *);
+                    int (*datalink)(void *);
+                    char *(*geterr)(void *);
+                    int (*compile)(void *, struct yvm_bpf *, const char *, int, unsigned);
+                    int (*setfilter)(void *, struct yvm_bpf *);
+                    void (*freecode)(struct yvm_bpf *);
+                    int (*next_ex)(void *, struct yvm_pkthdr **, const unsigned char **);
+                    int (*sendpacket)(void *, const unsigned char *, int);
+                    struct yvm_sendq *(*sendqueue_alloc)(unsigned);
+                    void (*sendqueue_destroy)(struct yvm_sendq *);
+                    int (*sendqueue_queue)(struct yvm_sendq *, const struct yvm_pkthdr *, const unsigned char *);
+                    unsigned (*sendqueue_transmit)(void *, struct yvm_sendq *, int);
+                    void (*close)(void *);
+                };
+                typedef ULONG (WINAPI *yvm_gaa_fn)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+
+                static void yvm_br_info(JNIEnv *env, jbyteArray info, const char *b, int n)
+                {
+                    jsize il = (*env)->GetArrayLength(env, info);
+                    (*env)->SetByteArrayRegion(env, info, 0, il < n ? il : n, (const jbyte *)b);
+                }
+
+                /* want = nome da conexao ou GUID ("" = placa ligada, com gateway, de menor metrica). info (>= 600 bytes): [0..5] MAC, [6] 1 = Wi-Fi,
+                 * [7] 1 = conectada, [8..] "GUID\\nNOME" em UTF-8 com zero no fim (com erro -1: o texto do erro).
+                 * Devolve ponteiro (>0), -126 sem Npcap, -1168 sem placa que case, -1 erro do Npcap. */
+                JNIEXPORT jlong JNICALL Java_Vm_nBrOpen(JNIEnv *env, jobject self, jstring want, jbyteArray info)
+                {
+                    WCHAR w[256], path[MAX_PATH + 32];
+                    char buf[600], err[512], dev[128], guid[80];
+                    HMODULE ip;
+                    yvm_gaa_fn gaa;
+                    IP_ADAPTER_ADDRESSES *l = NULL, *x, *best = NULL;
+                    ULONG n = 32768, r;
+                    int t, wifi, rc;
+                    struct yvm_br *b;
+                    jsize wl = (*env)->GetStringLength(env, want);
+                    if (wl > 255) wl = 255;
+                    (*env)->GetStringRegion(env, want, 0, wl, (jchar *)w);
+                    w[wl] = 0;
+                    ip = LoadLibraryA("iphlpapi.dll");
+                    gaa = ip ? (yvm_gaa_fn)(void *)GetProcAddress(ip, "GetAdaptersAddresses") : NULL;
+                    if (!gaa) return -1168;
+                    for (t = 0; t < 4; t++) {
+                        l = (IP_ADAPTER_ADDRESSES *)malloc(n);
+                        if (!l) return -1168;
+                        r = gaa(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, l, &n);
+                        if (r == ERROR_SUCCESS) break;
+                        free(l);
+                        l = NULL;
+                        if (r != ERROR_BUFFER_OVERFLOW) break;
+                    }
+                    for (x = l; x; x = x->Next) {
+                        WCHAR g[80];
+                        if ((x->IfType != IF_TYPE_ETHERNET_CSMACD && x->IfType != IF_TYPE_IEEE80211) || x->PhysicalAddressLength != 6) continue;
+                        if (w[0]) {
+                            MultiByteToWideChar(CP_ACP, 0, x->AdapterName, -1, g, 80);
+                            g[79] = 0;
+                            if (_wcsicmp(w, x->FriendlyName) == 0 || _wcsicmp(w, g) == 0) { best = x; break; }
+                        } else if (x->OperStatus == IfOperStatusUp && x->FirstGatewayAddress && !wcsstr(x->Description, L"TAP-Windows")
+                                   && (!best || x->Ipv4Metric < best->Ipv4Metric)) best = x;
+                    }
+                    if (!best) { free(l); return -1168; }
+                    wifi = best->IfType == IF_TYPE_IEEE80211;
+                    memset(buf, 0, sizeof buf);
+                    memcpy(buf, best->PhysicalAddress, 6);
+                    buf[6] = (char)wifi;
+                    buf[7] = best->OperStatus == IfOperStatusUp;
+                    _snprintf(guid, sizeof guid, "%s", best->AdapterName);
+                    guid[sizeof guid - 1] = 0;
+                    t = _snprintf(buf + 8, 90, "%s\\n", guid);
+                    WideCharToMultiByte(CP_UTF8, 0, best->FriendlyName, -1, buf + 8 + t, (int)sizeof buf - 9 - t, NULL, NULL);
+                    free(l);
+                    yvm_br_info(env, info, buf, sizeof buf);
+
+                    r = GetSystemDirectoryW(path, MAX_PATH);
+                    if (!r || r > MAX_PATH) return -126;
+                    wcscat(path, L"\\\\Npcap\\\\wpcap.dll");
+                    b = (struct yvm_br *)calloc(1, sizeof *b);
+                    if (!b) return -126;
+                    b->m = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (!b->m) { free(b); return -126; }
+                #define YVM_BR_FN(f) *(void **)&b->f = (void *)GetProcAddress(b->m, "pcap_" #f); if (!b->f) { FreeLibrary(b->m); free(b); return -126; }
+                    YVM_BR_FN(create) YVM_BR_FN(set_snaplen) YVM_BR_FN(set_promisc) YVM_BR_FN(set_timeout) YVM_BR_FN(set_buffer_size)
+                    YVM_BR_FN(set_immediate_mode) YVM_BR_FN(activate) YVM_BR_FN(datalink) YVM_BR_FN(geterr) YVM_BR_FN(compile)
+                    YVM_BR_FN(setfilter) YVM_BR_FN(freecode) YVM_BR_FN(next_ex) YVM_BR_FN(sendpacket) YVM_BR_FN(close)
+                    YVM_BR_FN(sendqueue_alloc) YVM_BR_FN(sendqueue_destroy) YVM_BR_FN(sendqueue_queue) YVM_BR_FN(sendqueue_transmit)
+                #undef YVM_BR_FN
+                    memset(err, 0, sizeof err);
+                    _snprintf(dev, sizeof dev, "\\\\Device\\\\NPF_%s", guid);
+                    dev[sizeof dev - 1] = 0;
+                    b->p = b->create(dev, err);
+                    if (b->p) {
+                        b->set_snaplen(b->p, 262144);
+                        b->set_promisc(b->p, !wifi);          /* no Wi-Fi tudo chega com o MAC do host: nao precisa (e muitas placas nao aceitam) */
+                        b->set_timeout(b->p, 50);
+                        b->set_buffer_size(b->p, 4 << 20);
+                        b->set_immediate_mode(b->p, 1);
+                        rc = b->activate(b->p);
+                        if (rc >= 0 && b->datalink(b->p) == 1) return (jlong)(intptr_t)b;
+                        _snprintf(err, sizeof err, "%s (%d)", rc >= 0 ? "a placa nao entrega quadros Ethernet" : b->geterr(b->p), rc);
+                        err[sizeof err - 1] = 0;
+                        b->close(b->p);
+                    }
+                    memset(buf + 8, 0, sizeof buf - 8);
+                    _snprintf(buf + 8, sizeof buf - 9, "%s", err);
+                    yvm_br_info(env, info, buf, sizeof buf);
+                    FreeLibrary(b->m);
+                    free(b);
+                    return -1;
+                }
+
+                JNIEXPORT jstring JNICALL Java_Vm_nBrFilter(JNIEnv *env, jobject self, jlong hp, jstring expr)
+                {
+                    struct yvm_br *b = (struct yvm_br *)(intptr_t)hp;
+                    struct yvm_bpf f;
+                    const char *s = (*env)->GetStringUTFChars(env, expr, NULL);
+                    int r;
+                    if (!s) return NULL;
+                    memset(&f, 0, sizeof f);
+                    r = b->compile(b->p, &f, s, 1, 0xFFFFFFFFu);
+                    (*env)->ReleaseStringUTFChars(env, expr, s);
+                    if (r == 0) { r = b->setfilter(b->p, &f); b->freecode(&f); }
+                    return r == 0 ? NULL : (*env)->NewStringUTF(env, b->geterr(b->p));
+                }
+
+                /* le 1 quadro. Devolve bytes (>0), 0 = nada no prazo (50 ms) ou quadro incompleto, < 0 = erro */
+                JNIEXPORT jint JNICALL Java_Vm_nBrRead(JNIEnv *env, jobject self, jlong hp, jbyteArray dst)
+                {
+                    struct yvm_br *b = (struct yvm_br *)(intptr_t)hp;
+                    struct yvm_pkthdr *h;
+                    const unsigned char *d;
+                    int r = b->next_ex(b->p, &h, &d);
+                    if (r <= 0) return r;
+                    if (h->caplen < h->len || (jsize)h->caplen > (*env)->GetArrayLength(env, dst)) return 0;
+                    (*env)->SetByteArrayRegion(env, dst, 0, (jsize)h->caplen, (const jbyte *)d);
+                    return (jint)h->caplen;
+                }
+
+                JNIEXPORT jint JNICALL Java_Vm_nBrWrite(JNIEnv *env, jobject self, jlong hp, jbyteArray src, jint len)
+                {
+                    struct yvm_br *b = (struct yvm_br *)(intptr_t)hp;
+                    unsigned char buf[16384];
+                    if (len <= 0 || len > (jint)sizeof buf || len > (*env)->GetArrayLength(env, src)) return -87;
+                    (*env)->GetByteArrayRegion(env, src, 0, len, (jbyte *)buf);
+                    return b->sendpacket(b->p, buf, len) == 0 ? len : -1;
+                }
+
+                /* envia n quadros (um atras do outro em src, tamanhos em lens) de uma vez: o sendpacket espera a placa terminar cada quadro (~0,7 ms no
+                 * Wi-Fi). Devolve 0, ou quantos bytes faltaram (com os cabecalhos), ou -1 */
+                JNIEXPORT jint JNICALL Java_Vm_nBrWriteN(JNIEnv *env, jobject self, jlong hp, jbyteArray src, jintArray lens, jint n)
+                {
+                    struct yvm_br *b = (struct yvm_br *)(intptr_t)hp;
+                    jint l[256];
+                    unsigned total = 0, got;
+                    struct yvm_sendq *q;
+                    struct yvm_pkthdr h;
+                    unsigned char *d;
+                    int i;
+                    if (n <= 0 || n > 256 || n > (*env)->GetArrayLength(env, lens)) return -1;
+                    (*env)->GetIntArrayRegion(env, lens, 0, n, l);
+                    for (i = 0; i < n; i++) { if (l[i] <= 0 || l[i] > 65535) return -1; total += (unsigned)l[i]; }
+                    if ((jsize)total > (*env)->GetArrayLength(env, src)) return -1;
+                    d = (unsigned char *)malloc(total);
+                    if (!d) return -1;
+                    (*env)->GetByteArrayRegion(env, src, 0, (jsize)total, (jbyte *)d);
+                    q = b->sendqueue_alloc(total + (unsigned)n * (unsigned)sizeof h);
+                    if (!q) { free(d); return -1; }
+                    memset(&h, 0, sizeof h);
+                    for (total = 0, i = 0; i < n; i++) {
+                        h.caplen = h.len = (unsigned)l[i];
+                        if (b->sendqueue_queue(q, &h, d + total) != 0) break;
+                        total += (unsigned)l[i];
+                    }
+                    got = b->sendqueue_transmit(b->p, q, 0);
+                    i = i == n ? (int)(q->len - got) : -1;
+                    b->sendqueue_destroy(q);
+                    free(d);
+                    return i;
+                }
+
+                /* so chamar com a thread de leitura parada */
+                JNIEXPORT void JNICALL Java_Vm_nBrClose(JNIEnv *env, jobject self, jlong hp)
+                {
+                    struct yvm_br *b = (struct yvm_br *)(intptr_t)hp;
+                    if (!b) return;
+                    b->close(b->p);
+                    FreeLibrary(b->m);
+                    free(b);
                 }
 
                 /* tecla Windows: gancho WH_KEYBOARD_LL. A mesma thread do Java chama sempre (o gancho roda nela, dentro da espera por mensagens).
