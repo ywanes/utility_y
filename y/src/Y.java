@@ -59969,7 +59969,7 @@ class Vm{
                 y vm nogui PID   esconde a janela da VM (ela continua rodando)
                 y vm gui PID     mostra a janela de novo, no mesmo tamanho e posicao (iniciada com -nogui: tela padrao)
                                  VM ligada por outro usuario ou pelo SYSTEM: a janela abre na sua tela. Cada VM tem uma tela por vez: ela some
-                                 de onde estava. Ali o X so fecha a janela (a VM continua) e o som do convidado nao e transmitido.
+                                 de onde estava. Ali o X tambem desliga a VM (o botao do olho so esconde) e o som do convidado nao e transmitido.
                 y vm poweroff PID   desliga o convidado de forma limpa (botao de energia ACPI, como o da janela)
                 Cada VM abre o pipe \\\\.\\pipe\\yvmPID, que so aceita clientes deste computador (recusa acesso pela rede).
                 Qualquer usuario logado neste computador pode listar, abrir a tela e desligar as VMs. ISO, HD e arquivos arrastados abrem com os direitos dele.
@@ -60209,6 +60209,9 @@ class Vm{
     native int glReadScan(int res, int[] px, int w, int h);    // imagem do recurso em ARGB, linha 0 = topo
     native void glReset();
     boolean glLoaded;
+    // thread "yvm-gl": UMA para a VM toda, mantida no reset. A janela escondida e os contextos do glInit sao dela: outra thread nao os usa (erro 170)
+    // e, quando ela morre, a janela some (erro 6) e o virgl cai
+    java.util.concurrent.ExecutorService glEx;
     // Em desenvolvimento: as DLLs vem da pasta YVM_GLDIR (yvmgl.dll + libvirglrenderer-1, libepoxy-0, libgcc_s_seh-1, libwinpthread-1).
     // Carrega as dependencias antes, na ordem: o Windows nao procura na pasta da DLL carregada por caminho completo.
     // YVM_GLDIR = pasta propria das DLLs (desenvolvimento); sem ela saem do VmCache.java para c:/tmp/yvm/gl-XXXXXXXX (conferidas a cada partida)
@@ -67897,6 +67900,21 @@ class Vm{
 
     boolean fireAndTest(Irqs q, Lapic l, long now) { q.tick(now); return l.accept() == -1; }
 
+    // TSC do host: lfence; rdtsc; shl rdx,32; or rax,rdx; ret
+    volatile long tscFn;
+    long hostTsc() {
+        if (tscFn == 0) synchronized (this) {
+            if (tscFn == 0) {
+                long p = nExecAlloc(4096);
+                if (p == 0) throw new RuntimeException("sem memoria executavel");
+                byte[] c = {0x0F, (byte) 0xAE, (byte) 0xE8, 0x0F, 0x31, 0x48, (byte) 0xC1, (byte) 0xE2, 0x20, 0x48, 0x09, (byte) 0xD0, (byte) 0xC3};
+                nPoke(p, c, 0, c.length);
+                tscFn = p;
+            }
+        }
+        return nCall(tscFn, 0);
+    }
+
     // ---------- Fase 3: maquina pc minima (i440fx/PIIX) ----------
     class Vcpu {
         Aehd a;
@@ -67935,6 +67953,32 @@ class Vm{
             return nIoctl(h, ctl(0x89), b, o) >= 0 && le(o).getInt(0) == 1;
         }
 
+        // TSC desta vCPU menos o TSC do host, em ciclos (fica a amostra mais rapida: menos ruido)
+        long tscDiff(int n) {
+            long best = Long.MAX_VALUE, d = 0;
+            for (int i = 0; i < n; i++) {
+                long t1 = hostTsc();
+                Long g = getMsr(0x10);
+                long t2 = hostTsc();
+                if (g == null) throw new RuntimeException("TSC nao lido");
+                if (t2 - t1 >= 0 && t2 - t1 < best) { best = t2 - t1; d = g - (t1 + best / 2); }
+            }
+            return d;
+        }
+
+        // poe o TSC desta vCPU em (TSC do host + alvo). O driver faz a conta com o rdtsc do instante em que atende a gravacao: grava, mede e repete
+        // ate acertar. Mesmas regras de thread e nucleo do RUN. Devolve o erro que ficou, em ciclos
+        long tscSet(long alvo) {
+            long lat = 1000, err = 0;
+            for (int i = 0; i < 400; i++) {
+                if (!setMsr(0x10, hostTsc() + alvo + lat)) throw new RuntimeException("TSC recusado");
+                err = tscDiff(16) - alvo;
+                if (Math.abs(err) <= 40 + i) break;
+                if (Math.abs(err) < 20000) lat -= err / 2;       // erro enorme = a thread foi interrompida no meio: so repete
+            }
+            return err;
+        }
+
         void saveClean() {
             cSregs = getSregs();
             cFpu = a.ioc(h, 0x8c, null, new byte[416]);
@@ -67955,7 +67999,8 @@ class Vm{
         }
 
         // SO na thread que rodou esta vCPU por ultimo: em outra thread o driver derruba o host (BUG do vmx_acquire)
-        void restoreClean(boolean dbg) {
+        // alvoTsc = o mesmo para todas as vCPUs (ver tscSet); 0 = so zera
+        void restoreClean(boolean dbg, long alvoTsc) {
             // 1) INIT/SIPI pendente e consumido pelo GET_MP_STATE. 2) a E/S que saiu para o Java so termina na entrada do RUN seguinte; com o
             // aviso (byte 1) o RUN termina a E/S e volta sem rodar o convidado. AP sem SIPI (1) ou so com INIT (2) nao tem E/S e dormiria no RUN
             int mp = le(a.ioc(h, 0x98, null, new byte[4])).getInt(0);
@@ -67978,7 +68023,7 @@ class Vm{
                 if (v != null && v.equals(e.getValue())) continue;      // so grava o que mudou
                 if (!setMsr(e.getKey(), e.getValue())) throw new RuntimeException("MSR " + Integer.toHexString(e.getKey()) + " recusado");
             }
-            setMsr(0x10, 0);                                  // TSC
+            if (alvoTsc != 0) tscSet(alvoTsc); else setMsr(0x10, 0);      // TSC
             a.ioc(h, 0x8f, cLapic, null);                     // cancela o temporizador
             a.ioc(h, 0xa2, cDbg, null);
             a.ioc(h, 0xa0, cEv, null);
@@ -68186,12 +68231,34 @@ class Vm{
                 }
                 cpus.add(v);
             }
+            if (TSCSYNC && ncpu > 1) tscSync();
             if (KEEPVM) try {
                 byte[][] c = new byte[3][];
                 for (int i = 0; i < 3; i++) { byte[] in = new byte[520]; le(in).putInt(0, i); c[i] = a.ioc(a.vm, 0x62, in, new byte[520]); le(c[i]).putInt(0, i); }
                 chips = c;
             } catch (Throwable t) { System.err.println("[reset] irqchip inicial nao lido, o reset vai recriar a VM: " + t.getMessage()); }
             initDevices();
+        }
+
+        // O AEHD comeca o TSC de cada vCPU no instante em que ela e criada: ficavam alguns ms diferentes, e o Linux/Android (que confia no TSC)
+        // via o tempo andar para tras ao trocar de CPU. Aqui, antes do 1o RUN, todas ficam iguais a vCPU 0. YVM_TSCSYNC=0 = como antes
+        final boolean TSCSYNC = !"0".equals(System.getenv("YVM_TSCSYNC"));
+        volatile long tscAlvo;
+        void tscSync() {
+            long back = 0;
+            try {
+                long alvo = 0;
+                for (int i = 0; i < ncpu; i++) {
+                    long pm = pinVcpu(i, false);        // cada vCPU so e tocada no nucleo dela
+                    if (i == 0) { back = pm; alvo = cpus.get(0).tscDiff(200); continue; }
+                    long antes = cpus.get(i).tscDiff(50) - alvo;
+                    cpus.get(i).tscSet(alvo);
+                    long fim = cpus.get(i).tscDiff(200) - alvo;
+                    if (verbose) System.err.println("[tsc] vCPU " + i + ": diferenca para a vCPU 0 era " + antes + " ciclos, ficou " + fim);
+                    if (Math.abs(fim) > 2000) System.err.println("[tsc] vCPU " + i + ": relogio ainda diferente (" + fim + " ciclos)");
+                }
+            } catch (Throwable t) { System.err.println("[tsc] relogio das vCPUs nao igualado: " + t.getMessage()); }
+            finally { if (back != 0) nPin(back); }
         }
 
         // reset sem destruir a VM no driver (como o QEMU). YVM_RESET=0 volta a fechar tudo e criar de novo; com YVM_XSAVE=1 tambem (o estado AVX nao e guardado)
@@ -68221,6 +68288,7 @@ class Vm{
                 fCode.map(false);
                 if (vga.mapped >= 0) { long m = vga.mapped; vga.mapped = -1; setMemHv(vga.SLOT, m, 0, 0, 0); }
                 for (byte[] c : chips) a.ioc(a.vm, 0x63, c, null);
+                tscAlvo = TSCSYNC && ncpu > 1 ? -hostTsc() : 0;         // todas recomecam do zero juntas
                 doRestore = true;
             } catch (Throwable t) { keepErr = String.valueOf(t.getMessage()); }
             cpuGo.countDown();
@@ -69567,8 +69635,9 @@ class Vm{
                     }
                     String g3e = System.getenv("YVM_VIRGL");   // 3D: padrao no perfil -android (sem ele o Android nao desenha); =1 ou -3D liga em outro perfil, =0 desliga (-3D vence)
                     if (with3D || "1".equals(g3e) || (!"0".equals(g3e) && "android".equals(profile))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
-                        gEx = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-gl"); th.setDaemon(true); return th; });
-                        int r3 = g3(() -> { glLoad(); return glInit(); });
+                        boolean again = glEx != null;      // reset: o renderizador ja existe
+                        if (!again) glEx = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-gl"); th.setDaemon(true); return th; });
+                        int r3 = g3(() -> { glLoad(); int e = glInit(); if (e == 0 && again) glReset(); return e; });   // solta o que sobrou da partida anterior
                         if (r3 != 0) throw new RuntimeException("video 3D nao iniciou (etapa " + r3 + "): " + glError());
                         g3d = true;
                         System.err.println("[vgpu] 3D ligado: " + g3(() -> glInfo()));
@@ -69765,9 +69834,8 @@ class Vm{
             int[] gCur; int gCurW, gCurH, gCurX, gCurY;
             boolean gBroken;
             boolean g3d;                             // 3D: os recursos moram no virglrenderer (GRes vira so a sombra: tamanho + imagem lida no flush)
-            java.util.concurrent.ExecutorService gEx;
             <T> T g3(java.util.concurrent.Callable<T> k) {
-                try { return gEx.submit(k).get(); } catch (Exception e) { throw new RuntimeException("3D: " + e, e); }
+                try { return glEx.submit(k).get(); } catch (Exception e) { throw new RuntimeException("3D: " + e, e); }
             }
             long gNCmd, gNXfer;
 
@@ -73506,7 +73574,7 @@ class Vm{
                     try { vcpuLoop(v); } finally { cpuOut.countDown(); }
                     try {
                         cpuGo.await();
-                        if (doRestore) v.restoreClean(mbSet[v.id]);
+                        if (doRestore) v.restoreClean(mbSet[v.id], tscAlvo);
                     } catch (Throwable e) { keepErr = "vCPU " + v.id + ": " + e.getMessage(); }
                 }, "vcpu" + v.id);
                 t.setDaemon(true);
@@ -73752,6 +73820,7 @@ class Vm{
                 System.out.println("[yvm] Power Off: " + (ok ? "botao de energia ACPI enviado" : "convidado sem ACPI ativo"));
                 return;
             }
+            case "fechar": winDone = true; if (p != null) p.stop("janela fechada"); return;      // X da janela
             case "cabo": netCable(p, !netLink); return;
             case "som": if (p != null && p.hda != null) { sndMute = !sndMute; System.out.println("[yvm] som " + (sndMute ? "calado" : "ligado")); } return;
             case "mic": if (p != null && p.hda != null && p.hda.mic) { micMute = !micMute; System.out.println("[yvm] microfone " + (micMute ? "mudo" : "ligado")); } return;
@@ -73797,7 +73866,7 @@ class Vm{
         void clip() { Pc p = ph[0]; if (p != null && p.vser != null) p.vser.hostClip(); }
         void paste() { pasteKeys(ph); }
         boolean files(java.util.List<java.io.File> l) { Pc p = ph[0]; return p != null && p.vser != null && p.vser.sendFiles(l) >= 0; }
-        void close() { winDone = true; Pc p = ph[0]; if (p != null) p.stop("janela fechada"); }
+        void close() { cmd("fechar", ""); }
     }
 
     // ---- tela em outra sessao do Windows (outro usuario logado, ou VM ligada pelo SYSTEM/servico) ----
@@ -74099,7 +74168,10 @@ class Vm{
             put(() -> { q.writeByte(8); txt(sb.toString()); });
             return true;
         }
-        void close() { end("janela fechada; a VM continua ligada"); }
+        // X: desliga a VM, como na janela normal; a janela some quando a VM avisar. 2o clique (VM que nao responde ou de versao antiga): so a janela
+        boolean xis;
+        void close() { if (xis) { end("janela fechada; a VM nao confirmou o desligamento"); return; } xis = true; cmd("fechar", ""); }
+        void hide() { end("janela escondida; para voltar: y vm gui " + pid); }      // botao do olho: a VM continua
 
         void end(String why) {
             synchronized (q) { if (fim == null) fim = why; q.notifyAll(); }
@@ -74180,7 +74252,7 @@ class Vm{
             if (t.st == null) throw new RuntimeException("VM " + pid + ": " + (t.fim != null ? t.fim : "nao respondeu"));
             try { loadNative(); } catch (Throwable e) { /* so perde a tecla Windows e as quinas arredondadas */ }
             java.awt.Frame fr = openWindow(t, null);
-            System.out.println("[yvm] VM " + pid + TELAOK + ". Fechar a janela nao desliga a VM");
+            System.out.println("[yvm] VM " + pid + TELAOK + ". Fechar a janela (X) desliga a VM; o botao do olho so esconde");
             t.over.await();
             winDone = true;
             fr.dispose();
@@ -74188,7 +74260,7 @@ class Vm{
         } finally { winDone = true; f.close(); }
     }
 
-    // janela AWT: mostra a VRAM (30 fps), teclado e mouse PS/2; fechar a janela desliga a VM na hora (na tela de outra sessao, so fecha a janela)
+    // janela AWT: mostra a VRAM (30 fps), teclado e mouse PS/2; fechar a janela desliga a VM na hora (tambem na tela de outra sessao)
     java.awt.Frame openWindow(Tela tl, String selftest) throws Exception {
         final java.awt.image.BufferedImage[] cur = {null};
         final boolean[] cap = {false};
@@ -74290,7 +74362,7 @@ class Vm{
                     boolean hasNet = ts.net, hasSnd = ts.snd, hasCd = ts.cd, netLink = ts.link, sndMute = ts.mute, hasMic = ts.mic, micMute = ts.micMute, toolsBusy = ts.busy;
                     String isoP = ts.iso, profile = ts.prof;
                     int nHot = ts.hds.length;
-                    String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? (tl.remota ? "Fechar a janela (a VM continua ligada)" : "Fechar (forca o desligamento)")
+                    String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? "Fechar (forca o desligamento)"
                         : hov[0] == 3 ? "Esconder a janela (volta com: y vm gui " + tl.pid() + ")"
                         : hov[0] == 4 ? (!hasNet ? "Sem placa de rede" : netLink ? "Rede: cabo ligado (clique desliga)" : "Rede: cabo desligado (clique liga)")
                         : hov[0] == 6 ? (!hasCd ? "Sem controlador para disco extra" : "Discos extras: " + nHot + " (clique insere ou remove)")
@@ -74518,7 +74590,7 @@ class Vm{
         tl.msg = m -> fr.setTitle("Vm - " + m);
         fr.setResizable(false);
         fr.addWindowListener(new java.awt.event.WindowAdapter() {
-            // X da janela = puxar a tomada (desligamento limpo: botao "Power Off"); na tela de outra sessao, so fecha a janela
+            // X da janela = puxar a tomada (desligamento limpo: botao "Power Off"), tambem na tela de outra sessao
             public void windowClosing(java.awt.event.WindowEvent e) { tl.close(); }
         });
         Runnable release = () -> { cap[0] = false; cv.setCursor(java.awt.Cursor.getDefaultCursor()); fr.setTitle("Vm"); };
@@ -74649,7 +74721,7 @@ class Vm{
         hide[0] = () -> {
             if (cap[0]) release.run();
             synchronized (held) { for (long k : held) tl.key((int) k, (int) (k >>> 32), false); held.clear(); }
-            if (tl.remota) tl.close(); else fr.setVisible(false);
+            if (tl.remota) ((TelaPipe) tl).hide(); else fr.setVisible(false);
         };
         // gui/nogui de outro processo (pipe yvmPID): esconder solta mouse e teclas; mostrar volta no mesmo tamanho/posicao
         winShow = on -> {
