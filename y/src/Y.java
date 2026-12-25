@@ -76287,6 +76287,8 @@ class Vm{
         Thread th, tt;
         java.net.MulticastSocket mc;               // so segura os grupos de join()
         final java.util.HashSet<String> groups = new java.util.HashSet<>();
+        java.util.List<byte[]> hips = java.util.List.of();   // de hostIps()
+        long hipT;                                 // hora da ultima leitura; 0 = nunca
         final Object hl = new Object();            // uso do h para enviar x trocar/fechar
         final java.util.concurrent.ArrayBlockingQueue<byte[]> txq = new java.util.concurrent.ArrayBlockingQueue<>(512);   // cheia: o convidado espera
 
@@ -76437,6 +76439,39 @@ class Vm{
             }
         }
 
+        // IPv4 do host nesta placa, relidos no maximo a cada 5 s (podem mudar com a VM ligada)
+        java.util.List<byte[]> hostIps() {
+            if (hipT != 0 && System.nanoTime() - hipT < 5000000000L) return hips;
+            java.util.ArrayList<byte[]> l = new java.util.ArrayList<>();
+            try {
+                for (java.net.NetworkInterface i : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()))
+                    if (java.util.Arrays.equals(i.getHardwareAddress(), hostMac))
+                        for (java.net.InetAddress x : java.util.Collections.list(i.getInetAddresses())) if (x instanceof java.net.Inet4Address) l.add(x.getAddress());
+                hips = l;
+            } catch (java.net.SocketException e) { /* fica a lista anterior */ }
+            hipT = System.nanoTime();
+            return hips;
+        }
+
+        // Wi-Fi: o host nao responde ARP que chega com o MAC dele mesmo (nem em broadcast, nem direto): a ponte responde por ele
+        boolean arpHost(byte[] f) {
+            if (get16(f, 12) != 0x0806 || f.length < 42 || get16(f, 20) != 1 || java.util.Arrays.equals(f, 28, 32, f, 38, 42)) return false;
+            for (byte[] ip : hostIps()) {
+                if (!eq(f, 38, ip)) continue;
+                byte[] r = new byte[60];
+                System.arraycopy(f, 6, r, 0, 6);
+                System.arraycopy(hostMac, 0, r, 6, 6);
+                System.arraycopy(f, 12, r, 12, 8);
+                put16(r, 20, 2);
+                System.arraycopy(hostMac, 0, r, 22, 6);
+                System.arraycopy(ip, 0, r, 28, 4);
+                System.arraycopy(f, 22, r, 32, 10);
+                out.accept(r);
+                return true;
+            }
+            return false;
+        }
+
         // Wi-Fi, rede -> convidado: false = o quadro e do host ou de outra VM
         boolean fromAir(byte[] f) {
             if ((f[0] & 1) != 0) return true;
@@ -76484,7 +76519,11 @@ class Vm{
         synchronized void fromGuest(byte[] f) {
             if (quit || f.length < 14) return;
             for (byte[] s : mss < 0 ? java.util.List.of(f) : wire(f, mss)) {
-                if (wifi) toAir(s);
+                if (wifi) {
+                    boolean done = arpHost(s);
+                    toAir(s);                      // aprende o endereco da VM mesmo sem enviar
+                    if (done) continue;
+                }
                 byte[] g = s.length < 60 ? java.util.Arrays.copyOf(s, 60) : s;   // quadro minimo Ethernet
                 if (wifi && ((g[0] & 1) != 0 || eq(g, 0, hostMac))) synchronized (sent) {
                     if (sent.size() >= 4096) sent.poll();
@@ -77535,6 +77574,21 @@ class Vm{
                 wire(ip4(hm, rt, 6, ip(1), ip(2), tcp(10, 1)));
                 ck(t + "trafego do host ignorado", got.get(0).isEmpty() && got.get(1).isEmpty() && got.get(2).isEmpty());
                 clear();
+                // ARP da VM pelo IPv4 do proprio host (192.168.0.2), em broadcast e direto; pelo de outro aparelho segue para a rede
+                a.hips = java.util.List.of(ip(2));
+                a.hipT = System.nanoTime();
+                ok = true;
+                for (byte[] d : new byte[][]{bc, hm}) {
+                    a.fromGuest(arp(d, 1, a.gm.clone(), ip(10), new byte[6], ip(2)));
+                    if (wifi) {
+                        byte[] r = only(0) && bus.isEmpty() ? got.get(0).get(0) : new byte[60];
+                        ok &= mac(r, 0, a.gm) && mac(r, 6, hm) && a.get16(r, 20) == 2 && mac(r, 22, hm) && a.eq(r, 28, ip(2)) && mac(r, 32, a.gm) && a.eq(r, 38, ip(10));
+                    } else ok &= got.get(0).isEmpty() && bus.size() == 1;
+                    clear();
+                }
+                a.fromGuest(arp(bc, 1, a.gm.clone(), ip(10), new byte[6], ip(1)));
+                ck(t + "ARP pelo IPv4 do host", ok && got.get(0).isEmpty() && bus.size() == 1);
+                clear();
                 // DHCP
                 byte[] boot = new byte[8 + 300];
                 a.put16(boot, 0, 68); a.put16(boot, 2, 67); a.put16(boot, 4, boot.length); a.put16(boot, 6, 0x1234);
@@ -78236,7 +78290,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "32a65da5be9d221baed2e11970d45aba4eff674aad8c87f5a9d618ee8071e2ff";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "288ad548f3be8bb3b9e057878c90f19938e19eed3cc8fa0f9d224db71c9d944e";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -78249,7 +78303,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "7d33329e9baa091097a6c77db1ea8726d6f44345da044964cfd6af0a5771a30c";
+            case "yvmgl.dll": return "ece9b07785ebf6f21e4bf43a41510ba1ec6f709769bdcf6f5dabce345b47e80d";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
@@ -79046,13 +79100,21 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                 static void gl_destroy(void *cookie, virgl_renderer_gl_context ctx)
                 {
-                    if (wglGetCurrentContext() == (HGLRC) ctx) wglMakeCurrent(NULL, NULL);
+                    if (wglGetCurrentContext() == (HGLRC) ctx) wglMakeCurrent(g_dc, g_base);
                     wglDeleteContext((HGLRC) ctx);
                 }
 
                 static int gl_make_current(void *cookie, int scanout, virgl_renderer_gl_context ctx)
                 {
-                    return wglMakeCurrent(ctx ? g_dc : NULL, (HGLRC) ctx) ? 0 : -1;
+                    static int bad;
+                    if (ctx && wglMakeCurrent(g_dc, (HGLRC) ctx)) return 0;
+                    DWORD e = ctx ? GetLastError() : 0;
+                    // o virgl nao confere a troca e segue chamando OpenGL: sem contexto atual as funcoes ficam nulas e o processo cai.
+                    // O g_base divide texturas e buffers com os outros contextos
+                    int ok = wglMakeCurrent(g_dc, g_base);
+                    if (!ctx && ok) return 0;
+                    if (bad++ < 10) { fprintf(stderr, "[vgpu] troca de contexto OpenGL falhou (erro %lu); contexto base %s\\n", e, ok ? "em uso" : "tambem falhou"); fflush(stderr); }
+                    return -1;
                 }
 
                 static struct virgl_renderer_callbacks g_cb = {
