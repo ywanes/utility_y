@@ -74252,7 +74252,7 @@ class Vm{
             if (t.st == null) throw new RuntimeException("VM " + pid + ": " + (t.fim != null ? t.fim : "nao respondeu"));
             try { loadNative(); } catch (Throwable e) { /* so perde a tecla Windows e as quinas arredondadas */ }
             java.awt.Frame fr = openWindow(t, null);
-            System.out.println("[yvm] VM " + pid + TELAOK + ". Fechar a janela (X) desliga a VM; o botao do olho so esconde");
+            System.out.println("[yvm] VM " + pid + TELAOK + ".");
             t.over.await();
             winDone = true;
             fr.dispose();
