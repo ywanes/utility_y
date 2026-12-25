@@ -44656,6 +44656,7 @@ class Particao {
             else if (args.length > 0 && args[0].equalsIgnoreCase("empacotar")) Empacotar.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("gpt")) app.gpt(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("convert")) app.converter(java.util.Arrays.copyOfRange(args, 1, args.length));
+            else if (args.length > 0 && args[0].equalsIgnoreCase("create")) app.criar(java.util.Arrays.copyOfRange(args, 1, args.length));
             else if (args.length > 0 && args[0].equalsIgnoreCase("journal")) app.journalPar(java.util.Arrays.copyOfRange(args, 1, args.length));
             else app.clonar(args);
         } catch (Exception e) {
@@ -44679,7 +44680,7 @@ class Particao {
             for (String a : args) if (a.replaceFirst("^--", "-").equalsIgnoreCase("-fromIsoManual")) return null;
             return c.equals("-modovhdx") ? "-modoVhdx" : null;
         }
-        if (c.equals("-test") || c.equals("convert") || c.equals("empacotar") || c.startsWith("create_by_template_")) return null;
+        if (c.equals("-test") || c.equals("convert") || c.equals("create") || c.equals("empacotar") || c.startsWith("create_by_template_")) return null;
         if (c.equals("tirasid")) return "tiraSid anexa o VHDX pelo diskpart";
         // alvos: os argumentos sem as opcoes e sem o valor de -nome e -seconds
         var pos = new java.util.ArrayList<String>();
@@ -44790,6 +44791,13 @@ class Particao {
                     # desmonta particao (inclusive montada sem letra) para poder gravar nela
                         y par detach 1#3
                         obs: volta a montar com diskpart (select disk 1, select partition N, assign) ou reexaminando os discos
+                    # create - disco virtual novo, ja com a GPT vazia
+                        y par create a.vhdx 20G               # vhdx  dinamico (o arquivo cresce conforme o uso)
+                        y par create a.vhdx 20G -cheio        # tudo alocado, como no convert -cheio
+                        y par create a.qcow2 500M             # qcow2 dinamico
+                        y par create a.vhd 20G                # .vhd sai fixo (o y par so trabalha com .vhd fixo); -dinamico = vhd dinamico
+                        obs: extensoes: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk; tamanho: 20G, 500M ou so o numero (MB)
+                        obs2: em Java, sem Administrador; o arquivo nao pode existir
                     # gpt - inicializa como GPT um disco vazio (como o diskpart: sel dis 3 + convert gpt)
                         y par gpt 3
                         y par gpt a.vhdx
@@ -56769,6 +56777,91 @@ exit 0
         int p = total == 0 ? 100 : (int) (feito * 100 / total);
         if (p != ultimo) System.out.print("\r  " + p + "%");
         return p;
+    }
+
+    // ====================================================================== CREATE
+
+    /**
+     * create arq TAMANHO [-cheio|-dinamico]: disco virtual novo, sempre com a GPT vazia, em Java, no formato da extensao
+     * (os do convert). TAMANHO: 20G, 500M ou so o numero (MB). Padrao dinamico (o arquivo cresce conforme o uso); -cheio =
+     * tudo alocado, como no convert. O .vhd sai fixo (o resto do y par so trabalha com .vhd fixo); -dinamico cria o dinamico.
+     * A GPT e gravada direto em .vhdx, .raw/.img e .vhd fixo; nos outros, por um .vhdx temporario ao lado.
+     * Nada existente e apagado; sem Administrador.
+     */
+    private void criar(String[] args) throws Exception {
+        String uso = "create arq TAMANHO [-cheio|-dinamico]   (extensoes: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk; TAMANHO: 20G, 500M ou so o numero = MB)";
+        Boolean modo = null;
+        var pos = new java.util.ArrayList<String>();
+        for (String a : args) {
+            String k = a.toLowerCase().replaceFirst("^--", "-");
+            if (k.equals("-cheio")) modo = true;
+            else if (k.equals("-dinamico")) modo = false;
+            else if (k.startsWith("-")) throw new Exception("opcao desconhecida: " + a + "\nuse: " + uso);
+            else pos.add(a);
+        }
+        if (pos.size() != 2) throw new Exception("use: " + uso);
+        var dest = new java.io.File(pos.get(0)).getCanonicalFile();
+        String fo = formatoDisco(dest.getName());
+        if (fo == null) throw new Exception("extensao nao suportada: " + dest.getName() + "\nuse: " + uso);
+        var m = java.util.regex.Pattern.compile("(\\d{1,12})([mgt]?)b?").matcher(pos.get(1).toLowerCase());
+        if (!m.matches()) throw new Exception("tamanho invalido: " + pos.get(1) + " (use 20G, 500M ou so o numero = MB)");
+        long tam;
+        try { tam = Math.multiplyExact(Long.parseLong(m.group(1)), m.group(2).equals("t") ? MiB * MiB : m.group(2).equals("g") ? 1024 * MiB : MiB); }
+        catch (ArithmeticException e) { throw new Exception("tamanho grande demais: " + pos.get(1)); }
+        if (tam < 4 * MiB) throw new Exception("tamanho invalido: " + pos.get(1) + " (minimo 4 MB, por causa da GPT)");
+        boolean cheio = modo != null ? modo : fo.equals("vpc");      // .vhd: fixo, a nao ser com -dinamico
+        if (dest.exists()) throw new Exception(dest + " ja existe (nada existente e apagado).");
+        if (cheio && flat(dest, fo).exists()) throw new Exception(flat(dest, fo) + " ja existe (o vmdk cheio grava dois arquivos).");
+        if (dest.getParentFile() == null || !dest.getParentFile().isDirectory()) throw new Exception("pasta nao encontrada: " + dest.getParent());
+        if (!fo.equals("vhdx") && !fo.equals("raw") && !(fo.equals("vpc") && cheio)) {
+            var tmp = new java.io.File(dest.getPath() + ".create_tmp.vhdx");
+            if (tmp.exists() && !tmp.delete()) throw new Exception("nao consegui apagar o resto antigo " + tmp);
+            try {
+                criarVazio(tmp, "vhdx", tam, false);
+                gptVazia(tmp);
+                copiarImagem(tmp, dest, fo, cheio);
+            } finally { tmp.delete(); }
+        } else {
+            criarVazio(dest, fo, tam, cheio);
+            try { gptVazia(dest); }
+            catch (Exception e) { dest.delete(); throw e; }
+        }
+        var f = flat(dest, fo);
+        long ocupa = dest.length() + (f.isFile() ? f.length() : 0);
+        System.out.println("criado: " + dest + " (" + fo + ", " + (cheio ? "cheio" : "dinamico") + ", " + mb(tam) + ", "
+                + "GPT vazia, arquivo de " + mb(ocupa) + (f.isFile() ? "; dados em " + f.getName() : "") + ")");
+        if (fo.equals("vpc")) System.out.println(cheio ? "obs: .vhd criado fixo (o y par so trabalha com .vhd fixo); para o dinamico use -dinamico"
+                : "obs: .vhd dinamico: list, gpt, format e clone do y par so aceitam .vhd fixo");
+    }
+
+    /** Disco virtual novo, todo vazio; cheio = grava zeros em tudo (aloca), como o convert -cheio. Falhou: apaga o parcial. */
+    private void criarVazio(java.io.File f, String fo, long tam, boolean cheio) throws Exception {
+        Gravador out = criarGravador(f, fo, tam, 512, cheio);
+        try {
+            if (cheio) {
+                byte[] z = new byte[UNID];
+                int ultimo = -1;
+                for (long off = 0; off < tam; off += UNID) {
+                    int n = (int) Math.min(UNID, tam - off);
+                    out.gravar(off, z, 0, n);
+                    ultimo = progresso(off + n, tam, ultimo);
+                }
+                System.out.println();
+            }
+            out.fechar();
+            out = null;
+        } catch (Exception e) {
+            if (out != null) out.abortar();
+            f.delete();
+            if (fo.equals("vmdk") && cheio) flat(f, fo).delete();
+            throw e;
+        }
+    }
+
+    /** GPT vazia (MBR protetor + primaria e backup) num disco virtual recem-criado. */
+    private void gptVazia(java.io.File f) throws Exception {
+        var d = dispositivo(f.getPath(), true);
+        try { d.criarGpt(); } finally { d.fechar(); }
     }
 
     // ===================================================================== CONVERT
@@ -85727,6 +85820,13 @@ Exemplos...
         # desmonta particao (inclusive montada sem letra) para poder gravar nela
             y par detach 1#3
             obs: volta a montar com diskpart (select disk 1, select partition N, assign) ou reexaminando os discos
+        # create - disco virtual novo, ja com a GPT vazia
+            y par create a.vhdx 20G               # vhdx  dinamico (o arquivo cresce conforme o uso)
+            y par create a.vhdx 20G -cheio        # tudo alocado, como no convert -cheio
+            y par create a.qcow2 500M             # qcow2 dinamico
+            y par create a.vhd 20G                # .vhd sai fixo (o y par so trabalha com .vhd fixo); -dinamico = vhd dinamico
+            obs: extensoes: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk; tamanho: 20G, 500M ou so o numero (MB)
+            obs2: em Java, sem Administrador; o arquivo nao pode existir
         # gpt - inicializa como GPT um disco vazio (como o diskpart: sel dis 3 + convert gpt)
             y par gpt 3
             y par gpt a.vhdx
