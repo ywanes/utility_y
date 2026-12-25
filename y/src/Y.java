@@ -44798,7 +44798,7 @@ class Particao {
                         y par create a.vhd 20G                # .vhd sai fixo (o y par so trabalha com .vhd fixo); -dinamico = vhd dinamico
                         obs: extensoes: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk; tamanho: 20G, 500M ou so o numero (MB)
                         obs2: em Java, sem Administrador; o arquivo nao pode existir
-                    # gpt - inicializa como GPT um disco vazio (como o diskpart: sel dis 3 + convert gpt)
+                    # gpt - seta ou convert gpt
                         y par gpt 3
                         y par gpt a.vhdx
                         y par gpt 3 -msr                      # cria tambem a MSR de 16 MB
@@ -85827,7 +85827,7 @@ Exemplos...
             y par create a.vhd 20G                # .vhd sai fixo (o y par so trabalha com .vhd fixo); -dinamico = vhd dinamico
             obs: extensoes: .raw .img .qcow2 .vhdx .vhd .vdi .vmdk; tamanho: 20G, 500M ou so o numero (MB)
             obs2: em Java, sem Administrador; o arquivo nao pode existir
-        # gpt - inicializa como GPT um disco vazio (como o diskpart: sel dis 3 + convert gpt)
+        # gpt - seta ou convert gpt
             y par gpt 3
             y par gpt a.vhdx
             y par gpt 3 -msr                      # cria tambem a MSR de 16 MB
