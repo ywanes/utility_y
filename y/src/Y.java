@@ -67947,7 +67947,9 @@ class Vm{
                 0x4B564D00, 0x4B564D01, 0x4B564D02, 0x4B564D03, 0x4B564D04, 0x2FF, 0x250, 0x258, 0x259, 0x268, 0x269, 0x26A, 0x26B, 0x26C, 0x26D, 0x26E, 0x26F,
                 0x200, 0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x20A, 0x20B, 0x20C, 0x20D, 0x20E, 0x20F};
             for (int x : l) { Long v = getMsr(x); if (v != null) cMsr.put(x, v); }
-            cRegs = getRegs();       // por ultimo: cRegs != null = tudo lido
+            byte[] r = getRegs();
+            le(r).putLong(136, le(r).getLong(136) | 2);      // o driver devolve RFLAGS=0 antes do 1o RUN; com o bit 1 em 0 o processador recusa a entrada (fail_entry 0x80000021)
+            cRegs = r;               // por ultimo: cRegs != null = tudo lido
         }
 
         // SO na thread que rodou esta vCPU por ultimo: em outra thread o driver derruba o host (BUG do vmx_acquire)
@@ -67980,6 +67982,26 @@ class Vm{
             a.ioc(h, 0xa0, cEv, null);
             setRegs(cRegs);
             a.ioc(h, 0x99, cMp, null);
+        }
+
+        // estado da vCPU quando o processador recusa a entrada (fail_entry)
+        void failDump() {
+            try {
+                java.nio.ByteBuffer r = le(getRegs()), s = le(getSregs()), e = le(a.ioc(h, 0x9f, null, new byte[64]));
+                System.err.println(String.format("[fail_entry] vCPU %d rip=%x rflags=%x rsp=%x cr0=%x cr3=%x cr4=%x efer=%x apic=%x", id, r.getLong(128), r.getLong(136),
+                    r.getLong(48), s.getLong(224), s.getLong(240), s.getLong(248), s.getLong(264), s.getLong(272)));
+                String[] n = {"cs", "ds", "es", "fs", "gs", "ss", "tr", "ldt"};
+                StringBuilder b = new StringBuilder("[fail_entry]");
+                for (int i = 0; i < 8; i++) {
+                    int o = 24 * i;
+                    b.append(String.format(" %s=%x/%x/%x/", n[i], s.getShort(o + 12) & 0xFFFF, s.getLong(o), s.getInt(o + 8)));
+                    for (int k = 14; k < 23; k++) b.append(Integer.toHexString(s.get(o + k) & 255));      // type present dpl db s l g avl unusable
+                }
+                System.err.println(b);
+                b = new StringBuilder("[fail_entry] eventos=");
+                for (int i = 0; i < 28; i++) b.append(String.format("%02x", e.get(i) & 255));
+                System.err.println(b);
+            } catch (Throwable t) { System.err.println("[fail_entry] estado nao lido: " + t.getMessage()); }
         }
 
         byte[] peek(long off, int len) {
@@ -73424,7 +73446,7 @@ class Vm{
                         case 5: break;      // HLT (o kernel cuida com irqchip)
                         case 10: case 7: break;
                         case 8: stop("reset"); break;      // triple fault: o QEMU reinicia por padrao
-                        case 9: stop("fail_entry vcpu" + v.id + " 0x" + Long.toHexString(le(v.peek(32, 8)).getLong(0))); break;
+                        case 9: v.failDump(); stop("fail_entry vcpu" + v.id + " 0x" + Long.toHexString(le(v.peek(32, 8)).getLong(0))); break;
                         case 24: {
                             int t = le(v.peek(32, 4)).getInt(0);
                             stop(t == 1 ? "poweroff" : t == 2 ? "reset" : "crash");
