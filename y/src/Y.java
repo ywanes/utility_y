@@ -18710,7 +18710,7 @@ while True:
                 System.exit(1);
             }                
             if ( port == -1 )
-                port = 222;
+                port = 2233;
             if ( server )
                 print_after="# cliente command:\n# y call -client -ip " + ip + " -port " + port;            
             try{
