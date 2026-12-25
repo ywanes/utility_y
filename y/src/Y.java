@@ -76439,14 +76439,14 @@ class Vm{
             }
         }
 
-        // IPv4 do host nesta placa, relidos no maximo a cada 5 s (podem mudar com a VM ligada)
+        // enderecos IPv4 e IPv6 do host nesta placa, relidos no maximo a cada 5 s (podem mudar com a VM ligada)
         java.util.List<byte[]> hostIps() {
             if (hipT != 0 && System.nanoTime() - hipT < 5000000000L) return hips;
             java.util.ArrayList<byte[]> l = new java.util.ArrayList<>();
             try {
                 for (java.net.NetworkInterface i : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()))
                     if (java.util.Arrays.equals(i.getHardwareAddress(), hostMac))
-                        for (java.net.InetAddress x : java.util.Collections.list(i.getInetAddresses())) if (x instanceof java.net.Inet4Address) l.add(x.getAddress());
+                        for (java.net.InetAddress x : java.util.Collections.list(i.getInetAddresses())) l.add(x.getAddress());
                 hips = l;
             } catch (java.net.SocketException e) { /* fica a lista anterior */ }
             hipT = System.nanoTime();
@@ -76457,7 +76457,7 @@ class Vm{
         boolean arpHost(byte[] f) {
             if (get16(f, 12) != 0x0806 || f.length < 42 || get16(f, 20) != 1 || java.util.Arrays.equals(f, 28, 32, f, 38, 42)) return false;
             for (byte[] ip : hostIps()) {
-                if (!eq(f, 38, ip)) continue;
+                if (ip.length != 4 || !eq(f, 38, ip)) continue;
                 byte[] r = new byte[60];
                 System.arraycopy(f, 6, r, 0, 6);
                 System.arraycopy(hostMac, 0, r, 6, 6);
@@ -76466,6 +76466,29 @@ class Vm{
                 System.arraycopy(hostMac, 0, r, 22, 6);
                 System.arraycopy(ip, 0, r, 28, 4);
                 System.arraycopy(f, 22, r, 32, 10);
+                out.accept(r);
+                return true;
+            }
+            return false;
+        }
+
+        // o mesmo no IPv6: "quem tem este endereco" (NS) pelo endereco do host; sem resposta a VM esquece o host depois de uns segundos
+        boolean ndpHost(byte[] f) {
+            if (get16(f, 12) != 0x86DD || f.length < 78 || f[20] != 58 || f[54] != (byte) 135 || java.util.Arrays.equals(f, 22, 38, new byte[16], 0, 16)) return false;
+            for (byte[] ip : hostIps()) {
+                if (ip.length != 16 || !eq(f, 62, ip)) continue;
+                byte[] r = new byte[86];
+                System.arraycopy(f, 6, r, 0, 6);
+                System.arraycopy(hostMac, 0, r, 6, 6);
+                put16(r, 12, 0x86DD);
+                r[14] = 0x60; r[19] = 32; r[20] = 58; r[21] = -1;
+                System.arraycopy(ip, 0, r, 22, 16);
+                System.arraycopy(f, 22, r, 38, 16);
+                r[54] = (byte) 136; r[58] = 0x60;                               // NA, resposta a um pedido, vale sobre o que a VM sabia
+                System.arraycopy(ip, 0, r, 62, 16);
+                r[78] = 2; r[79] = 1;
+                System.arraycopy(hostMac, 0, r, 80, 6);
+                sumL4(r, 54, 86, 58);
                 out.accept(r);
                 return true;
             }
@@ -76520,7 +76543,7 @@ class Vm{
             if (quit || f.length < 14) return;
             for (byte[] s : mss < 0 ? java.util.List.of(f) : wire(f, mss)) {
                 if (wifi) {
-                    boolean done = arpHost(s);
+                    boolean done = arpHost(s) || ndpHost(s);
                     toAir(s);                      // aprende o endereco da VM mesmo sem enviar
                     if (done) continue;
                 }
@@ -77618,6 +77641,26 @@ class Vm{
                 wire(eth(wifi ? hm : a.gm, rt, 0x86DD, na));
                 ck(t + "IPv6: resposta direta so para a VM certa", only(0));
                 clear();
+                // NS da VM pelo IPv6 do proprio host (fe80::77), em grupo e direto; pelo de outro aparelho segue para a rede
+                byte[] h6 = new byte[16];
+                h6[0] = (byte) 0xFE; h6[1] = (byte) 0x80; h6[15] = 0x77;
+                a.hips = java.util.List.of(ip(2), h6);
+                a.hipT = System.nanoTime();
+                ok = true;
+                for (int k = 0; k < 3; k++) {
+                    byte[] p = v6.clone();
+                    p[8] = (byte) 0xFE; p[9] = (byte) 0x80; p[23] = 0x55;
+                    p[63] = (byte) (k == 2 ? 0x78 : 0x77);
+                    byte[] w = eth(k == 1 ? hm : new byte[]{0x33, 0x33, -1, 0, 0, 0x77}, a.gm, 0x86DD, p);
+                    a.sumL4(w, 54, 86, 58);
+                    a.fromGuest(w);
+                    if (wifi && k < 2) {
+                        byte[] r = got.get(0).size() == 1 && bus.isEmpty() ? got.get(0).get(0) : new byte[86];
+                        ok &= mac(r, 0, a.gm) && mac(r, 6, hm) && a.eq(r, 22, h6) && r[53] == 0x55 && r[54] == (byte) 136 && a.eq(r, 62, h6) && mac(r, 80, hm) && sums(r);
+                    } else ok &= got.get(0).isEmpty() && bus.size() == 1;
+                    clear();
+                }
+                ck(t + "NS pelo IPv6 do host", ok);
                 // quadro juntado pela placa do host (RSC)
                 byte[] big = ip4(wifi ? hm : b.gm, rt, 6, ip(1), ip(11), tcp(9000, 1000));
                 wire(big);
