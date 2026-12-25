@@ -1093,28 +1093,20 @@ cat buffer.log
             new Vm().main(args);
             return;
         }        
-        if ( args[0].equals("particao") || args[0].equals("par") ){            
-            Boolean precisa_adm=true;
+        if ( args[0].equals("particao") || args[0].equals("par") ){
             if ( args.length > 1 ){
-                if ( args[1].equals("-modoSandboxRead") || args[1].equals("sb") || args[1].equals("sbr") ){
+                if ( args[1].equals("sb") || args[1].equals("sbr") )
                     args[1]="-modoSandboxRead";
-                    precisa_adm=false;
-                }else{
-                    if ( args[1].equals("sbw") ){
-                        args[1]="-modoSandboxWrite";
-                        precisa_adm=false;
-                    }
-                }
+                if ( args[1].equals("sbw") )
+                    args[1]="-modoSandboxWrite";
             }
-            if ( precisa_adm && findParm(args, "-fromIsoManual", true) > -1 )
-                precisa_adm=false;
-            if ( precisa_adm && args.length == 1 )
-                precisa_adm=false;
             if ( ! isWindows() )
-                erroFatal("implementado só para windows!");
-            if ( precisa_adm && !isWindowsAdm() )
-                erroFatal("você precisa estar no cmd adm!");
+                erroFatal("implementado sÃ³ para windows!");
             args=removeParm(0, args);
+            // detector: so barra a falta de Administrador quando o comando precisa dele (Particao.motivoAdm)
+            String motivo_adm=new Particao().motivoAdm(args);
+            if ( motivo_adm != null && !isWindowsAdm() )
+                erroFatal("vocÃª precisa estar no cmd adm! (" + motivo_adm + ")");
             new Particao().main(args);
             return;
         }        
@@ -44673,6 +44665,57 @@ class Particao {
         }
     }
 
+    // ======================================================================= ADMIN
+
+    /**
+     * Detector do Administrador: null se o comando roda sem ele; senao o motivo (o Y so barra nesse caso, antes de comecar).
+     * Precisa: alvo em disco fisico (numero do disco ou letra), list sem alvo, diskpart (detach de VHDX e tiraSid) e
+     * -modoVhdx sem -fromIsoManual. Alvo so em arquivo (.vhdx .vhd .img .raw .qcow2 .vdi .vmdk): nao precisa.
+     */
+    String motivoAdm(String[] args) {
+        if (args.length == 0) return null;
+        String c = args[0].replaceFirst("^--", "-").toLowerCase();
+        if (c.startsWith("-modo")) {
+            for (String a : args) if (a.replaceFirst("^--", "-").equalsIgnoreCase("-fromIsoManual")) return null;
+            return c.equals("-modovhdx") ? "-modoVhdx" : null;
+        }
+        if (c.equals("-test") || c.equals("convert") || c.equals("empacotar") || c.startsWith("create_by_template_")) return null;
+        if (c.equals("tirasid")) return "tiraSid anexa o VHDX pelo diskpart";
+        // alvos: os argumentos sem as opcoes e sem o valor de -nome e -seconds
+        var pos = new java.util.ArrayList<String>();
+        for (int i = 1; i < args.length; i++) {
+            String k = args[i].replaceFirst("^--", "-").toLowerCase();
+            if (k.equals("-nome") || k.equals("-seconds")) i++;
+            else if (!k.matches("-[a-z].*")) pos.add(args[i]);
+        }
+        int alvos = 1;
+        switch (c) {
+            case "list" -> {
+                if (!pos.isEmpty() && pos.get(0).equalsIgnoreCase("showFreeUsage")) pos.remove(0);
+                if (pos.isEmpty()) return "list sem alvo le os discos fisicos";
+            }
+            case "detach" -> { if (!pos.isEmpty() && !ehFisico(pos.get(0))) return "detach de VHDX usa o diskpart"; }
+            case "compare", "format_efi" -> alvos = 2;
+            case "resize", "maximum", "delete", "reguid", "reserie", "gpt", "journal", "format_efi_ybootloader",
+                    "format_refs", "format_ntfs", "format_fat32", "format_exfat", "format_ext4" -> { }
+            default -> {                                          // clone: origem e destino
+                pos.clear();
+                for (String a : args) if (!a.startsWith("--")) pos.add(a);
+                alvos = 2;
+            }
+        }
+        for (int i = 0; i < alvos && i < pos.size(); i++)
+            if (ehFisico(pos.get(i))) return "disco fisico: " + pos.get(i);
+        return null;
+    }
+
+    /** O alvo e disco fisico? Numero do disco (1, 1#3, 1#TAIL) ou letra (D, D:, D:\). */
+    private boolean ehFisico(String alvo) {
+        int h = alvo.lastIndexOf('#');
+        String s = h > 0 ? alvo.substring(0, h) : alvo;
+        return s.matches("\\d+") || s.matches("(?i)[a-z]:?\\\\?");
+    }
+
     // ====================================================================== CLONAR
 
     private void clonar(String[] args) throws Exception {
@@ -44838,7 +44881,7 @@ class Particao {
         Particao src = null;
         Particao dst = null;
         String arqOrigem, crescerArq = null;
-        boolean rescanFisico = false;
+        String rescanFisico = null;                               // numero do disco fisico de destino
         int crescerNum = 0;
         long crescerMb = 0;
         try {
@@ -44948,13 +44991,13 @@ class Particao {
             String tipo = pTipo(po).startsWith("MBR") ? T_BASICO : pTipo(po);
             dst.adicionarParticao(vaga, ini, fim, tipo, pAttr(po), pNome(po).isEmpty() ? "Clone" : pNome(po), null);
             if (crescer) { crescerArq = dst.vhdx || dst.vhd ? new java.io.File(d).getCanonicalPath() : d; crescerNum = vaga; crescerMb = desejado / MiB; }
-            if (dst.fisico && !crescer) rescanFisico = true;      // o crescer ja faz o rescan
+            if (dst.fisico) rescanFisico = d;
         } finally {
             if (src != null) src.fechar();
             if (dst != null) dst.fechar();
         }
-        if (rescanFisico) diskpart("reexaminar os discos", "rescan");   // o Windows passa a ver a particao nova
-        if (crescerArq != null) estender(crescerArq, crescerNum, crescerMb, pos.get(1));
+        try { if (crescerArq != null) estender(crescerArq, crescerNum, crescerMb, pos.get(1)); }
+        finally { if (rescanFisico != null) reexaminar(rescanFisico); }   // so depois de crescer: o Windows passa a ver a particao nova
     }
 
     /**
@@ -46082,7 +46125,10 @@ class Particao {
         if (!disco && !direto(caminho, num)) { pelaVolta(caminho, num, pos.get(1), modo); return; }
         if (modo != null) throw new Exception("-cheio/-dinamico so valem para .qcow2 .vdi .vmdk e .vhd dinamico (no " + arq + " o modo nao muda)");
         if (num == 0) expandirVhdx(caminho, max, pos.get(0));
-        else estender(caminho, num, max, pos.get(0));
+        else {
+            estender(caminho, num, max, pos.get(0));
+            if (disco) reexaminar(arq);                             // o Windows passa a ver o tamanho novo
+        }
     }
 
     /** O resize roda direto no arquivo? .vhdx e .vhd fixo sempre; .raw/.img so o disco ou particao ext (o diskpart nao anexa disco cru). */
@@ -49156,7 +49202,7 @@ class Particao {
             int disco;
             if (fisico) {
                 disco = Integer.parseInt(caminho);
-                diskpart("reexaminar os discos", "rescan");             // o Windows passa a ver o que foi gravado direto na GPT
+                reexaminar(caminho);                                   // o Windows passa a ver o que foi gravado direto na GPT
             } else {
                 diskpart("anexar o VHDX", vdisk, "attach vdisk");
                 anexado = true;
@@ -49221,7 +49267,7 @@ class Particao {
             java.util.Arrays.fill(d.gptEnt, o, o + d.gptTamEnt, (byte) 0);
             d.escreverGpt();
         } finally { d.fechar(); }
-        if (disco) diskpart("reexaminar os discos", "rescan");   // o Windows passa a ver a GPT nova
+        if (disco) reexaminar(alvo);                             // o Windows passa a ver a GPT nova
     }
 
     // ============================================================= REGUID / RESERIE
@@ -49290,7 +49336,7 @@ class Particao {
         } finally { d.fechar(); }
         System.out.println();
         for (String l : linhas) System.out.println("  " + l);
-        if (disco) diskpart("reexaminar os discos", "rescan");    // o Windows passa a ver a GPT nova
+        if (disco) reexaminar(alvo);                              // o Windows passa a ver a GPT nova
     }
 
     /**
@@ -49390,7 +49436,7 @@ class Particao {
         } finally { d.fechar(); }
         System.out.println();
         System.out.println("  #" + num + "  " + fsNome + "  serie " + antes + " -> " + depois);
-        if (disco) diskpart("reexaminar os discos", "rescan");
+        if (disco) reexaminar(arq);
     }
 
     /** Serie como o "vol" mostra (32 bits baixos). */
@@ -49482,6 +49528,64 @@ class Particao {
             Thread.sleep(500);
         }
         throw new Exception("o diskpart disse que anexou, mas o disco nao apareceu em 15 s.");
+    }
+
+    /**
+     * Manda o Windows reler a tabela de particoes do disco fisico n (IOCTL_DISK_UPDATE_PROPERTIES, por JNA): o "rescan"
+     * do diskpart, mas so desse disco e sem Administrador (o disco e aberto com acesso 0). So avisa se falhar: quando ele
+     * roda, a gravacao no disco ja terminou.
+     */
+    private void reexaminar(String n) {
+        try {
+            var jar = jnaJar();
+            try (var cl = new java.net.URLClassLoader(new java.net.URL[]{jar.toURI().toURL()}, Particao.class.getClassLoader())) {
+                Class<?> cLib = cl.loadClass("com.sun.jna.NativeLibrary"), cFun = cl.loadClass("com.sun.jna.Function"),
+                        cPtr = cl.loadClass("com.sun.jna.Pointer"), cMem = cl.loadClass("com.sun.jna.Memory");
+                var opts = new java.util.HashMap<String, Object>();
+                opts.put("calling-convention", cFun.getField("ALT_CONVENTION").getInt(null));   // stdcall
+                Object k32 = cLib.getMethod("getInstance", String.class, java.util.Map.class).invoke(null, "kernel32", opts);
+                var achar = cLib.getMethod("getFunction", String.class);
+                var chamarInt = cFun.getMethod("invokeInt", Object[].class);
+                var chamarPtr = cFun.getMethod("invokePointer", Object[].class);
+                var erro = cl.loadClass("com.sun.jna.Native").getMethod("getLastError");
+                Object nome = cMem.getConstructor(long.class).newInstance(128L), lidos = cMem.getConstructor(long.class).newInstance(8L);
+                cPtr.getMethod("setWideString", long.class, String.class).invoke(nome, 0L, "\\\\.\\PhysicalDrive" + n);
+                // acesso 0, compartilhar leitura e escrita, OPEN_EXISTING
+                Object h = chamarPtr.invoke(achar.invoke(k32, "CreateFileW"), (Object) new Object[]{nome, 0, 3, null, 3, 0, null});
+                if (h == null || cPtr.getMethod("nativeValue", cPtr).invoke(null, h).equals(-1L))
+                    throw new Exception("abrir o disco: erro " + erro.invoke(null));
+                try {
+                    int ok = (Integer) chamarInt.invoke(achar.invoke(k32, "DeviceIoControl"),
+                            (Object) new Object[]{h, 0x70140, null, 0, null, 0, lidos, null});
+                    if (ok == 0) throw new Exception("IOCTL_DISK_UPDATE_PROPERTIES: erro " + erro.invoke(null));
+                } finally { chamarInt.invoke(achar.invoke(k32, "CloseHandle"), (Object) new Object[]{h}); }
+            }
+        } catch (Exception | LinkageError e) {
+            Throwable c = e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null ? e.getCause() : e;
+            System.out.println("AVISO: o disco " + n + " foi gravado, mas o Windows nao releu a tabela dele (" + c.getMessage() + ")."
+                    + "\nReexamine os discos no Gerenciamento de Disco (Acao > Reexaminar discos).");
+        }
+    }
+
+    /** jna-5.14.0.jar em c:\y_lib (o mesmo do resto do Y); baixa e confere o SHA-256 se faltar. */
+    private java.io.File jnaJar() throws Exception {
+        var jar = new java.io.File("c:\\y_lib\\jna-5.14.0.jar");
+        if (jar.isFile() && jar.length() == 1878533) return jar;
+        jar.getParentFile().mkdirs();
+        var parcial = new java.io.File(jar.getPath() + ".parcial");
+        // TLS 1.2/1.3 so durante o download, como no baixar()
+        String tlsAnterior = System.getProperty("https.protocols");
+        System.setProperty("https.protocols", "TLSv1.2,TLSv1.3");
+        try (var in = java.net.URI.create("https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/jna-5.14.0.jar").toURL().openStream()) {
+            java.nio.file.Files.copy(in, parcial.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            if (tlsAnterior == null) System.clearProperty("https.protocols");
+            else System.setProperty("https.protocols", tlsAnterior);
+        }
+        String sha = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(java.nio.file.Files.readAllBytes(parcial.toPath())));
+        if (!sha.equals("34ed1e1f27fa896bca50dbc4e99cf3732967cec387a7a0d5e3486c09673fe8c6")) { parcial.delete(); throw new Exception("jna.jar baixado nao confere"); }
+        java.nio.file.Files.move(parcial.toPath(), jar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        return jar;
     }
 
     /** Roda um script do diskpart; erro com o fim da saida dele se o codigo de saida nao for 0. */
@@ -49707,7 +49811,7 @@ class Particao {
                 }
             }
         } finally { d.fechar(); }
-        if (disco) diskpart("reexaminar os discos", "rescan");   // o Windows passa a ver a particao e o FS novos
+        if (disco) reexaminar(arq);                              // o Windows passa a ver a particao e o FS novos
     }
 
     // ========================================================================= EFI
@@ -49796,7 +49900,7 @@ class Particao {
             d.fat32Gravar(ini, arquivos);
             d.adicionarParticao((Integer) x[3], ini / d.setor, (ini + tam) / d.setor - 1, T_EFI, 0, "EFI system partition", guidEfi);
         } finally { d.fechar(); }
-        if (disco) diskpart("reexaminar os discos", "rescan");   // o Windows passa a ver a particao nova
+        if (disco) reexaminar(arq);                              // o Windows passa a ver a particao nova
     }
 
     /**
@@ -49911,7 +50015,7 @@ class Particao {
         if (!criar) {                                                // ESP existente (disco fisico): grava o .efi + timeout + quiet
             instalarNaEsp(Integer.parseInt(arq), espPartDp, efi, segundos);
         } else {                                                    // ESP nova: .efi, fallback, timeout e quiet ja gravados
-            if (disco) diskpart("reexaminar os discos", "rescan");  // o Windows passa a ver a particao nova
+            if (disco) reexaminar(arq);                             // o Windows passa a ver a particao nova
             System.out.println("ESP com o ybootloader criada.");
         }
     }
