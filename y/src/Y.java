@@ -70495,7 +70495,21 @@ class Vm{
 
             // o Vulkan desenha na memoria compartilhada; o Android compoe a tela com a textura GL do mesmo recurso: copia uma para a outra.
             // Roda antes dos comandos do virgl, quando houve envio novo a GPU (ou ate 150 ms depois do ultimo, para pegar o quadro terminado)
+            // a placa de video roda numa thread so: uma chamada lenta da yvmvk.dll trava a tela toda. Avisa as 10 primeiras e depois 1 a cada 200
+            int gVkNSlow;
+            void gVkSlow(String what, long t0) {
+                long ms = (System.nanoTime() - t0) / 1000000;
+                if (ms < 100) return;
+                gVkNSlow++;
+                if (gVkNSlow <= 10 || gVkNSlow % 200 == 0) System.err.println("[vgpu] Vulkan lento: " + what + " levou " + ms + " ms (" + gVkNSlow + " vezes)");
+            }
+
             void gVkUpload() {
+                final long tu = System.nanoTime();
+                try { gVkUpload0(); } finally { gVkSlow("copia da tela", tu); }
+            }
+
+            void gVkUpload0() {
                 long now = System.nanoTime(), e = vkEpoch();
                 if (e != gVkEp) { gVkEp = e; gVkEpT = now; }
                 else if (now - gVkEpT > 150_000_000L) return;
@@ -70671,7 +70685,9 @@ class Vm{
                         final int sz = b.getInt(24);
                         if (sz < 0 || 32L + sz > clen) { rt = 0x1204; break; }
                         gVkNSub++;
+                        final long ts = System.nanoTime();
                         if (vkSubmit(ctx, c, 32, sz) != 0) { rt = 0x1200; if (gNXfer++ < 20) System.err.println("[vgpu] Vulkan: comandos recusados no contexto " + ctx); }
+                        gVkSlow("comandos do contexto " + ctx, ts);
                         break;
                     }
                     default: return null;
@@ -79500,7 +79516,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "6b4910f0a9dbf3c3bd50840693a5cb65f790a5823acebbec08440335be9f9cb2";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "27b097bb2e68c208643c621f3886d407e1d4c98ac5c119ee23c8207a8261523a";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79518,7 +79534,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
             case "libwinpthread-1.dll": return "8aea76a1541fa76faf73b2c44eeb718dacd988d05c5c6970761a5c4ef94b776c";
-            case "yvmvk.dll": return "e9cdfdb1d9d771af0299588413501b9c2687efb7b53086dda28b0de5822ad62b";
+            case "yvmvk.dll": return "ab52f023248fa0f5001fbe74869fe4305a089ad87a727523520ff121010137b4";
             case "vm_agent_tools.exe": return "d469bf4bdc4ea47188f70a6ec7aba988cb61ac7aef093a2bb685020fec035119";
             case "acpi-smp1-tables.bin": return "461a4c36e301c0f954b52b4fa62b07ba50103d42f2825834ac20c834c7c4c1a4";
             case "acpi-smp1-rsdp.bin": return "06164884aca3ac5dafab1086f322cd0be1a404bca2e7b26cd7c0e12aef8f91ef";
@@ -82275,10 +82291,10 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                  VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
 
                 diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
-                index e1dee8e..8f03da7 100644
+                index e1dee8e..6092040 100644
                 --- a/src/venus/vkr_image.c
                 +++ b/src/venus/vkr_image.c
-                @@ -8,10 +8,346 @@
+                @@ -8,10 +8,407 @@
                  #include "vkr_image_gen.h"
                  #include "vkr_physical_device.h"
 
@@ -82308,8 +82324,31 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +   VkDeviceMemory mem;
                 +   VkDeviceSize size;
                 +   void *map;
+                +   /* copia enviada a placa e ainda nao recolhida (a espera e curta: a placa de video do Vm nao pode ficar presa) */
+                +   int pend;
+                +   uint32_t pend_res;
+                +   VkDeviceSize pend_need;
+                +   long long pend_try;
                 +};
                 +static struct yvm_present_img yvm_imgs[YVM_PRESENT_MAX];
+                +static long long
+                +yvm_now_ms(void)
+                +{
+                +   struct timespec ts;
+                +   timespec_get(&ts, TIME_UTC);
+                +   return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+                +}
+                +/* espera que estourou: avisa no console (as 10 primeiras e depois 1 a cada 200) */
+                +void
+                +yvm_slow(const char *what)
+                +{
+                +   static int n;
+                +   n++;
+                +   if (n <= 10 || n % 200 == 0) {
+                +      fprintf(stderr, "[yvmvk] espera longa: %s (%d vezes)\\n", what, n);
+                +      fflush(stderr);
+                +   }
+                +}
                 +static struct yvm_present_dev yvm_devs[YVM_PRESENT_DEVS];
                 +static mtx_t yvm_present_mtx;
                 +static once_flag yvm_present_once = ONCE_FLAG_INIT;
@@ -82362,8 +82401,17 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +   call_once(&yvm_present_once, yvm_present_init_once);
                 +   mtx_lock(&yvm_present_mtx);
                 +   for (int i = 0; i < YVM_PRESENT_MAX; i++)
-                +      if (yvm_imgs[i].img == img)
+                +      if (yvm_imgs[i].img == img) {
+                +         for (int k = 0; k < YVM_PRESENT_DEVS; k++) {
+                +            struct yvm_present_dev *d = &yvm_devs[k];
+                +            if (d->dev == yvm_imgs[i].dev && d->pend && d->pend_res == yvm_imgs[i].res_id) {
+                +               /* a copia em andamento usa a imagem que vai ser destruida */
+                +               d->dev->proc_table.WaitForFences(d->dev->base.handle.device, 1, &d->fence, VK_TRUE, 500000000ull);
+                +               d->pend = 0;
+                +            }
+                +         }
                 +         yvm_imgs[i] = (struct yvm_present_img){ 0 };
+                +      }
                 +   mtx_unlock(&yvm_present_mtx);
                 +}
                 +
@@ -82503,12 +82551,35 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +         e = &yvm_imgs[i];
                 +   if (!e || !e->img->yvm_w || !e->img->yvm_h || list_is_empty(&e->dev->queues))
                 +      goto out;
-                +   if (e->marks && !e->dirty)
-                +      goto out;
-                +   e->dirty = 0;
                 +   struct vkr_device *dev = e->dev;
                 +   struct vn_device_proc_table *vk = &dev->proc_table;
                 +   VkDevice device = dev->base.handle.device;
+                +   for (int i = 0; i < YVM_PRESENT_DEVS; i++) {
+                +      struct yvm_present_dev *pd = &yvm_devs[i];
+                +      if (pd->dev != dev || !pd->pend)
+                +         continue;
+                +      /* ha copia em andamento neste dispositivo: recolhe (espera curta, e so 1 tentativa com espera a cada 10 ms) */
+                +      const long long now = yvm_now_ms();
+                +      const uint64_t to = now - pd->pend_try >= 10 ? 30000000ull : 0;
+                +      pd->pend_try = now;
+                +      if (vk->WaitForFences(device, 1, &pd->fence, VK_TRUE, to) != VK_SUCCESS) {
+                +         if (to)
+                +            yvm_slow("copia da tela para a janela");
+                +         goto out;
+                +      }
+                +      pd->pend = 0;
+                +      if (pd->pend_res == res_id && pd->pend_need <= dst_size) {
+                +         memcpy(dst, pd->map, (size_t)pd->pend_need);
+                +         ret = 1;
+                +         goto out;
+                +      }
+                +      for (int k = 0; k < YVM_PRESENT_MAX; k++)   /* era de outra janela: ela copia de novo */
+                +         if (yvm_imgs[k].img && yvm_imgs[k].res_id == pd->pend_res)
+                +            yvm_imgs[k].dirty = 1;
+                +   }
+                +   if (e->marks && !e->dirty)
+                +      goto out;
+                +   e->dirty = 0;
                 +   struct vkr_queue *queue = list_first_entry(&dev->queues, struct vkr_queue, base.track_head);
                 +   const VkDeviceSize need = (VkDeviceSize)e->img->yvm_w * e->img->yvm_h * 4;
                 +   ret = -1;
@@ -82570,10 +82641,16 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +      ret = -2;
                 +      goto out;
                 +   }
-                +   if (vk->WaitForFences(device, 1, &d->fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) {
-                +      ret = -3;
+                +   d->pend = 1;
+                +   d->pend_res = res_id;
+                +   d->pend_need = need;
+                +   d->pend_try = yvm_now_ms();
+                +   if (vk->WaitForFences(device, 1, &d->fence, VK_TRUE, 30000000ull) != VK_SUCCESS) {
+                +      yvm_slow("copia da tela para a janela");
+                +      ret = 0;   /* fica pendente: a proxima chamada recolhe */
                 +      goto out;
                 +   }
+                +   d->pend = 0;
                 +   memcpy(dst, d->map, (size_t)need);
                 +   ret = 1;
                 +out:
@@ -82625,7 +82702,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
                      * good.  If it is not chained, we might still bind an external memory to
                      * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
-                @@ -31,13 +367,21 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                @@ -31,13 +428,21 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                      * situation because the app does not consider the memory external.
                      */
 
@@ -82648,7 +82725,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vkr_image_destroy_and_remove(dispatch->data, args);
                  }
 
-                @@ -105,9 +449,13 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
+                @@ -105,9 +510,13 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
                     struct vkr_device *dev = vkr_device_from_handle(args->device);
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
@@ -82662,7 +82739,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                  }
 
                  static void
-                @@ -117,8 +465,20 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
+                @@ -117,8 +526,20 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
                     struct vkr_device *dev = vkr_device_from_handle(args->device);
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
@@ -82683,7 +82760,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                  }
 
                  static void
-                @@ -129,6 +489,18 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+                @@ -129,6 +550,18 @@ vkr_dispatch_vkGetImageSubresourceLayout(
                     struct vkr_device *dev = vkr_device_from_handle(args->device);
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
@@ -82702,7 +82779,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vn_replace_vkGetImageSubresourceLayout_args_handle(args);
                     vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
                                                   args->pLayout);
-                @@ -156,6 +528,7 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+                @@ -156,6 +589,7 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
@@ -82710,7 +82787,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
                  }
 
-                @@ -168,6 +541,13 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+                @@ -168,6 +602,13 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
@@ -82724,7 +82801,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
                                                                            args->pProperties);
                  }
-                @@ -225,6 +605,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+                @@ -225,6 +666,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
@@ -82732,7 +82809,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
                                                          args->pMemoryRequirements);
                     vkr_physical_device_mem_type_spoof(
-                @@ -241,6 +622,7 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+                @@ -241,6 +683,7 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
@@ -82966,7 +83043,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     int udmabuf_dev_fd;
 
                 diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
-                index e6b815e..f6cf30a 100644
+                index e6b815e..27bd3a0 100644
                 --- a/src/venus/vkr_queue.c
                 +++ b/src/venus/vkr_queue.c
                 @@ -10,6 +10,8 @@
@@ -83029,21 +83106,26 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vkr_fence_create_and_add(dispatch->data, args);
                  }
 
-                @@ -477,6 +507,13 @@ vkr_dispatch_vkResetFenceResourceMESA(struct vn_dispatch_context *dispatch,
+                @@ -477,6 +507,18 @@ vkr_dispatch_vkResetFenceResourceMESA(struct vn_dispatch_context *dispatch,
                     int fd = -1;
 
                     vn_replace_vkResetFenceResourceMESA_args_handle(args);
                 +#ifdef _WIN32
                 +   /* yvm: exportar sync_fd de uma cerca = esperar o trabalho e deixa-la de novo sem sinal */
                 +   (void)fd; (void)ctx;
-                +   vk->WaitForFences(args->device, 1, &args->fence, VK_TRUE, 3000000000ull);
-                +   vk->ResetFences(args->device, 1, &args->fence);
+                +   /* espera curta: esta thread e a da placa de video do Vm. Cerca ainda em uso nao pode ser zerada: fica como esta */
+                +   if (vk->WaitForFences(args->device, 1, &args->fence, VK_TRUE, 100000000ull) == VK_SUCCESS)
+                +      vk->ResetFences(args->device, 1, &args->fence);
+                +   else {
+                +      extern void yvm_slow(const char *what);
+                +      yvm_slow("cerca exportada (sync_fd)");
+                +   }
                 +   return;
                 +#endif
 
                     const VkFenceGetFdInfoKHR info = {
                        .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
-                @@ -497,6 +534,12 @@ static void
+                @@ -497,6 +539,12 @@ static void
                  vkr_dispatch_vkCreateSemaphore(struct vn_dispatch_context *dispatch,
                                                 struct vn_command_vkCreateSemaphore *args)
                  {
@@ -83056,7 +83138,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vkr_semaphore_create_and_add(dispatch->data, args);
                  }
 
-                @@ -554,6 +597,20 @@ vkr_dispatch_vkWaitSemaphoreResourceMESA(
+                @@ -554,6 +602,20 @@ vkr_dispatch_vkWaitSemaphoreResourceMESA(
                     int fd = -1;
 
                     vn_replace_vkWaitSemaphoreResourceMESA_args_handle(args);
@@ -83077,7 +83159,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                     const VkSemaphoreGetFdInfoKHR info = {
                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-                @@ -586,6 +643,18 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
+                @@ -586,6 +648,18 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
 
                     /* resourceId 0 is for importing a signaled payload to sync_fd fence */
                     assert(!res_info->resourceId);
