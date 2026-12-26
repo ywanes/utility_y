@@ -60182,6 +60182,8 @@ class Vm{
                                  Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
                 -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android ja vem ligado.
                                  So acelera se o convidado tiver driver 3D virtio-gpu: o Linux costuma ter; o Windows nao.
+                -vulkan          liga o Vulkan do convidado (usa o Vulkan da placa do host; liga tambem o -3D; precisa do aehd). No -android ja vem ligado.
+                                 So vale se o convidado tiver o driver Vulkan virtio (venus, do Mesa). Testado so no Android.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
                 -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\config\\yvm\\names\\NOME; ligar de novo: y vm NOME
@@ -60445,6 +60447,58 @@ class Vm{
     native int glXfer(int dir, int[] a, long offset);          // dir 0 = convidado -> host; a = {res, ctx, level, stride, layer_stride, x, y, z, w, h, d}
     native int glReadScan(int res, int[] px, int w, int h);    // imagem do recurso em ARGB, linha 0 = topo
     native void glReset();
+
+    // ---- video Vulkan do convidado (yvmvk.dll: lado do host do Venus; o convidado usa o vulkan.virtio.so do Mesa).
+    // Padrao no perfil -android; -vulkan (ou YVM_VENUS=1) liga em outro perfil; YVM_VENUS=0 desliga no -android. A yvmvk.dll (tools\build-vk.ps1) sai do VmCache.java;
+    // YVM_VKDIR = pasta propria das DLLs (desenvolvimento: yvmvk.dll + libwinpthread-1.dll) ----
+    boolean venusWanted() {
+        String e = System.getenv("YVM_VENUS");
+        return withVk || "1".equals(e) || (!"0".equals(e) && "android".equals(profile));
+    }
+    native int vkInit();        // 0 = ok; senao a etapa que falhou (texto em vkError)
+    native String vkError();
+    native void vkClose();
+    native int vkCapset(byte[] out);                           // tabela de capacidade 4 (venus); devolve o tamanho
+    native int vkCtxCreate(int id, byte[] name, int nlen);
+    native void vkCtxDestroy(int id);
+    native int vkSubmit(int ctx, byte[] buf, int off, int bytes);
+    native int vkFence(int ctx, int ring, long id);            // a conclusao chega por vkFenceCb, de qualquer thread
+    native int vkBlobCreate(int ctx, int res, long blobId, long size, int flags, long[] out);   // out = {endereco no host, tamanho, map_info}
+    native void vkBlobUnmap(long ptr);
+    native void vkResDestroy(int ctx, int res);
+    native int vkResRead(int res, long ptr, long size);                // copia para ptr a imagem do Vulkan ligada ao recurso; 1 = copiou, 0 = sem imagem
+    native int vkResImport(int ctx, int res, long size, long[] out);   // recurso do virgl (buffer de janela) vira memoria compartilhada que o contexto venus importa; out = {endereco no host, tamanho}
+    native long vkEpoch();                                     // contador de envios de desenho a GPU (todos os contextos venus)
+    volatile java.util.function.Consumer<long[]> vkFenceSink;  // quem recebe {contexto, anel, id} das cercas concluidas (a placa de video)
+    void vkFenceCb(int ctx, int ring, long id) {               // chamado pela yvmvk.dll: so entrega; nao pode pegar trava da placa aqui
+        java.util.function.Consumer<long[]> s = vkFenceSink;
+        if (s != null) s.accept(new long[]{ctx, ring, id});
+    }
+    boolean vkLoaded;
+    void vkLoad() throws Exception {
+        if (vkLoaded) return;
+        String d = System.getenv("YVM_VKDIR");
+        boolean own = d == null || d.isEmpty();
+        // do VmCache: so a yvmvk.dll; a libwinpthread-1.dll de que ela depende ja foi carregada pelo glLoad (o Vulkan so liga com o 3D)
+        String[] dl = own ? new String[]{"yvmvk.dll"} : new String[]{"libwinpthread-1.dll", "yvmvk.dll"};
+        if (own) {
+            d = new java.io.File(TMPDIR, "vk-" + blobSha("yvmvk.dll").substring(0, 8)).getPath();
+            new java.io.File(d).mkdirs();
+        }
+        for (String n : dl) {
+            java.io.File x = new java.io.File(d, n);
+            if (own && !(x.isFile() && shaOf(java.nio.file.Files.readAllBytes(x.toPath())).equalsIgnoreCase(blobSha(n)))) {
+                byte[] raw = blobBytes(n);
+                if (!shaOf(raw).equalsIgnoreCase(blobSha(n))) throw new RuntimeException("SHA-256 errado ao extrair " + n);
+                java.io.File tmp = new java.io.File(d, n + ".part" + ProcessHandle.current().pid());
+                java.nio.file.Files.write(tmp.toPath(), raw);
+                java.nio.file.Files.move(tmp.toPath(), x.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (!x.isFile()) throw new RuntimeException("video Vulkan: falta " + x.getPath());
+            System.load(x.getAbsolutePath());
+        }
+        vkLoaded = true;
+    }
     boolean glLoaded;
     // thread "yvm-gl": UMA para a VM toda, mantida no reset. A janela escondida e os contextos do glInit sao dela: outra thread nao os usa (erro 170)
     // e, quando ela morre, a janela some (erro 6) e o virgl cai
@@ -60654,6 +60708,13 @@ class Vm{
         b.putInt(i32 + 12, (int) (0xFEC00000L - below));
         b.putLong(i64, r);
         b.putLong(i64 + 8, r + 0x7FFFFFFFL);
+        // video Vulkan (venusWanted): a placa de video ganha um BAR de 64 bits de varios GiB (memoria do host vista pelo convidado). A janela de
+        // 64 bits do DSDT (2 GiB logo acima da RAM) passa a ir ate 1012 GiB, para cobrir onde o firmware puser o BAR
+        if (venusWanted() && b.getLong(i64 + 24) == 0x80000000L) {
+            long top = 0xFD00000000L;
+            b.putLong(i64 + 8, top - 1);
+            b.putLong(i64 + 24, top - r);
+        }
         return t;
     }
 
@@ -68362,9 +68423,20 @@ class Vm{
             le(cfg).putInt(0x10 + 4 * i, flag);
         }
 
+        // BAR de memoria de 64 bits (prefetchable): ocupa o BAR i (parte baixa) e o i + 1 (parte alta). Tamanho = potencia de 2
+        final boolean[] bar64 = new boolean[6];
+        void setBar64(int i, long size) {
+            barSize[i] = size;
+            barFlag[i] = 0x0C;
+            bar64[i] = true;
+            le(cfg).putInt(0x10 + 4 * i, 0x0C);
+            le(cfg).putInt(0x14 + 4 * i, 0);
+        }
+
         // endereco atual do BAR i (0 se nao existe)
         long barBase(int i) {
             if (barSize[i] == 0) return 0;
+            if (bar64[i]) return (((rd(0x14 + 4 * i, 4) & 0xFFFFFFFFL) << 32) | (rd(0x10 + 4 * i, 4) & 0xFFFFFFF0L)) & ~(barSize[i] - 1);
             long v = rd(0x10 + 4 * i, 4) & 0xFFFFFFFFL;
             return v & ~(barSize[i] - 1) & ((barFlag[i] & 1) != 0 ? 0xFFFFFFFCL : 0xFFFFFFF0L);
         }
@@ -68376,10 +68448,16 @@ class Vm{
                 int o = (off + i) & 255;
                 if (msixCap != 0 && o == msixCap + 3) { cfg[o] = (byte) ((cfg[o] & 0x3F) | ((v >> (8 * i)) & 0xC0)); continue; }
                 if (o == 4 || o == 5 || o == 0x0c || o == 0x0d || o == 0x3c || (o >= 0x40 && (o < roLo || o >= roHi))
-                    || (o >= 0x10 && o < 0x28 && barSize[(o - 0x10) >> 2] != 0)) cfg[o] = (byte) (v >> (8 * i));
+                    || (o >= 0x10 && o < 0x28 && (barSize[(o - 0x10) >> 2] != 0 || (o >= 0x14 && bar64[((o - 0x10) >> 2) - 1])))) cfg[o] = (byte) (v >> (8 * i));
             }
             for (int i = 0; i < 6; i++) {      // dimensionamento: bits baixos do BAR sao fixos
                 if (barSize[i] == 0) continue;
+                if (bar64[i]) {
+                    long m64 = ~(barSize[i] - 1);
+                    le(cfg).putInt(0x10 + 4 * i, (int) ((rd(0x10 + 4 * i, 4) & m64 & 0xFFFFFFF0L) | 0x0C));
+                    le(cfg).putInt(0x14 + 4 * i, (int) (rd(0x14 + 4 * i, 4) & (m64 >>> 32)));
+                    continue;
+                }
                 long m = ~(barSize[i] - 1) & ((barFlag[i] & 1) != 0 ? 0xFFFFFFFCL : 0xFFFFFFF0L);
                 long x = (rd(0x10 + 4 * i, 4) & m) | barFlag[i];
                 le(cfg).putInt(0x10 + 4 * i, (int) x);
@@ -69890,14 +69968,48 @@ class Vm{
                         if (r3 != 0) throw new RuntimeException("video 3D nao iniciou (etapa " + r3 + "): " + glError());
                         g3d = true;
                         System.err.println("[vgpu] 3D ligado: " + g3(() -> glInfo()));
-                    }                    if (verbose) System.err.println("[vgpu] video paravirtual ligado (1af4:1050)");
+                    }
+                    // Vulkan do convidado (Venus): padrao no perfil -android (venusWanted); precisa do 3D e do AEHD (memoria do host dentro do convidado).
+                    // Se o host nao tiver Vulkan, o padrao segue sem ele (so OpenGL); pedido com YVM_VENUS=1 vira erro
+                    boolean vkOn = false;
+                    if (withVk && tcg) System.out.println("[yvm] -vulkan sem efeito: precisa do acelerador aehd");
+                    if (g3d && !tcg && venusWanted()) {
+                        String ve = null;
+                        try {
+                            vkLoad();
+                            vkClose();                 // reset: solta o que sobrou da partida anterior
+                            int rv = vkInit();
+                            if (rv != 0) ve = "etapa " + rv + ": " + vkError();
+                        } catch (Throwable e) { ve = String.valueOf(e.getMessage()); }
+                        if (ve == null) vkOn = true;
+                        else if (withVk || "1".equals(System.getenv("YVM_VENUS"))) throw new RuntimeException("video Vulkan nao iniciou (" + ve + ")");
+                        else System.err.println("[vgpu] sem Vulkan no convidado (" + ve + "): segue so com OpenGL");
+                    }
+                    if (vkOn) {
+                        dev.setBar64(4, HVSIZE);       // regiao "host visible": memoria do host que o convidado mapeia
+                        int sc = 0xA0;                 // capacidade virtio tipo 8 (memoria compartilhada) de 64 bits, id 1 = host visible, BAR4 inteiro
+                        c[dev.msixCap != 0 ? 0x85 : 0x75] = (byte) sc;
+                        c[sc] = 9; c[sc + 1] = 0; c[sc + 2] = 24; c[sc + 3] = 8; c[sc + 4] = 4; c[sc + 5] = 1;
+                        le(c).putInt(sc + 8, 0); le(c).putInt(sc + 12, (int) HVSIZE); le(c).putInt(sc + 16, 0); le(c).putInt(sc + 20, (int) (HVSIZE >>> 32));
+                        dev.roHi = sc + 24;
+                        gVk = true;
+                        gVkStart();
+                        System.err.println("[vgpu] Vulkan do convidado ligado (venus, regiao de " + (HVSIZE >> 30) + " GiB)");
+                    }
+                    if (verbose) System.err.println("[vgpu] video paravirtual ligado (1af4:1050)");
                 }
                 dispi[0] = 0xB0C5;
                 dispi[3] = 8;
                 dispi[0xA] = (int) (vramSize / 65536);
             }
 
+            // fim do Vulkan: tira do convidado a memoria do host (blobs). Tem de vir ANTES de fechar a VM do acelerador (depois o ioctl 0x46 falha)
+            void vkEnd() {
+                if (gVk) { synchronized (gl) { gVkReset(); } gVkStop = true; }
+            }
+
             void free() {
+                vkEnd();
                 if (vram != 0) nFree(vram);
                 vram = 0;
             }
@@ -70092,6 +70204,9 @@ class Vm{
                 int id, fmt, w, h, nb;
                 int[] px;
                 long[] ba, bo;      // backing: endereco no host de cada pedaco e deslocamento acumulado (bo[nb] = total)
+                long[] at;          // 3D: pares {endereco, tamanho} entregues ao glAttach (para repor depois da copia do Vulkan)
+                long vkPtr, vkSize; // Vulkan: memoria compartilhada onde o contexto venus vkCtx desenha este buffer de janela (0 = nao importado)
+                int vkCtx;
             }
 
             int g16(long gpa) { long h = hva(gpa, 2); return h == 0 ? 0 : GU.getShort(h) & 0xFFFF; }
@@ -70119,6 +70234,7 @@ class Vm{
             }
 
             void gReset() {      // chamado sob gl
+                gVkReset();
                 gRes.clear(); gScan = null; gCur = null; gBroken = false; gEvents = 0;
                 if (g3d) g3(() -> { glReset(); return 0; });
                 gVecC = 0xFFFF; gVecQ[0] = gVecQ[1] = 0xFFFF;
@@ -70152,7 +70268,7 @@ class Vm{
                     if (off < 0x2000) {
                         o = off - 0x1000;
                         int q = gQSel;
-                        b.putInt(0, gDfSel); b.putInt(4, gDfSel == 1 ? 1 : gDfSel == 0 && g3d ? 1 : 0);   // bit 0 = VIRTIO_GPU_F_VIRGL (3D);          // bit 32 = VIRTIO_F_VERSION_1
+                        b.putInt(0, gDfSel); b.putInt(4, gDfSel == 1 ? 1 : gDfSel == 0 && g3d ? (gVk ? 0x1D : 1) : 0);   // bit 0 = VIRTIO_GPU_F_VIRGL (3D); com Vulkan tambem 2 = RESOURCE_UUID, 3 = RESOURCE_BLOB, 4 = CONTEXT_INIT; bit 32 = VIRTIO_F_VERSION_1
                         b.putInt(8, gGfSel); b.putInt(12, gGfSel >= 0 && gGfSel < 2 ? gGf[gGfSel] : 0);
                         b.putShort(16, (short) gVecC); b.putShort(18, (short) 2);
                         s[20] = (byte) gStatus; b.putShort(22, (short) gQSel);
@@ -70163,7 +70279,7 @@ class Vm{
                         }
                     } else {
                         o = off - 0x3000;
-                        b.putInt(0, gEvents); b.putInt(8, 1); b.putInt(12, g3d ? 2 : 0);                           // events_read, events_clear, num_scanouts = 1, num_capsets = 0
+                        b.putInt(0, gEvents); b.putInt(8, 1); b.putInt(12, g3d ? (gVk ? 3 : 2) : 0);                         // events_read, events_clear, num_scanouts = 1, num_capsets = 0
                     }
                 }
                 int v = 0;
@@ -70197,7 +70313,7 @@ class Vm{
                         case 20:
                             gStatus = v & 255;
                             if (gStatus == 0) { gReset(); reset = true; }
-                            if (verbose) System.err.println("[vgpu] status=" + Integer.toHexString(gStatus));
+                            if (verbose) System.err.println("[vgpu] status=" + Integer.toHexString(gStatus) + (gVk ? " recursos=" + Integer.toHexString(gGf[1]) + ":" + Integer.toHexString(gGf[0]) + " bar4=" + Long.toHexString(dev.barBase(4)) + " cmd=" + Integer.toHexString(dev.cfg[4] & 255) : ""));
                             break;
                         case 22: gQSel = v & 0xFFFF; break;
                         case 24: { int n = v & 0xFFFF; if (q < 2 && n >= 2 && n <= 256 && (n & (n - 1)) == 0) gQsz[q] = n; break; }
@@ -70248,34 +70364,330 @@ class Vm{
                             byte[] c = out.toByteArray();
                             if (c.length < 64) c = java.util.Arrays.copyOf(c, 64);
                             gNCmd++;
+                            gDeferKey = -1;
                             if (q == 0) resp = gCtl(c, out.size()); else gCursor(c);
                         } catch (Throwable t) {
                             System.err.println("[vgpu] erro no pedido: " + t);
                             resp = new byte[24];
                             le(resp).putInt(0, 0x1200);
                         }
-                        int wrote = 0;
-                        if (resp != null) for (long[] s : ins) {
-                            int k = (int) Math.min(s[1], resp.length - wrote);
-                            if (k <= 0) break;
-                            long h = hva(s[0], k);
-                            if (h != 0) nPoke(h, resp, wrote, k);
-                            wrote += k;
+                        if (gDeferKey >= 0 && resp != null && q == 0) {   // Vulkan: pedido com cerca, a resposta so sai quando o host concluir (gVkFenceDone)
+                            GPend p = new GPend();
+                            p.head = head; p.id = gDeferId; p.ins = ins; p.resp = resp;
+                            gPend.computeIfAbsent(gDeferKey, k -> new java.util.ArrayDeque<>()).add(p);
+                            gDeferKey = -1;
+                            continue;
                         }
-                        int ui = g16(used + 2);
-                        gp32(used + 4 + 8L * (ui % n), head);
-                        gp32(used + 8 + 8L * (ui % n), wrote);
-                        gp16(used + 2, ui + 1);
+                        gDone(q, head, ins, resp);
                         any = true;
                     }
                 }
                 if (any) gRaise(1, q);
             }
 
+            // entrega a resposta de um pedido: copia para os descritores de retorno e devolve a cadeia ao driver (chamado sob gl)
+            void gDone(int q, int head, java.util.ArrayList<long[]> ins, byte[] resp) {
+                int n = gQsz[q];
+                long used = gQu[q];
+                int wrote = 0;
+                if (resp != null) for (long[] s : ins) {
+                    int k = (int) Math.min(s[1], resp.length - wrote);
+                    if (k <= 0) break;
+                    long h = hva(s[0], k);
+                    if (h != 0) nPoke(h, resp, wrote, k);
+                    wrote += k;
+                }
+                int ui = g16(used + 2);
+                gp32(used + 4 + 8L * (ui % n), head);
+                gp32(used + 8 + 8L * (ui % n), wrote);
+                gp16(used + 2, ui + 1);
+            }
+
+            // ================= Vulkan do convidado (Venus): contextos com capset 4 vao para a yvmvk.dll =================
+            // Memoria: cada recurso "blob" do host e uma secao do Windows mapeada no Vm; quando o convidado pede (MAP_BLOB) ela entra na
+            // regiao "host visible" (BAR4, 64 bits) como um memslot proprio do hipervisor. Cercas: a resposta do pedido fica guardada
+            // ate a yvmvk.dll avisar (vkFenceCb, de outra thread -> fila gVq -> thread "yvm-vkfence").
+            boolean gVk;
+            final long HVSIZE = 8L << 30;
+            final int VKSLOT0 = 32, VKSLOTS = 440;           // memslots do hipervisor usados pelos blobs mapeados
+            final java.util.HashMap<Integer, Integer> gCtxK = new java.util.HashMap<>();    // contexto -> capset (4 = venus)
+            class GBlob { int id, ctx, mapInfo, slot = -1; long ptr, size, gpa = -1; }      // ptr 0 = blob de memoria do convidado (sem objeto no host)
+            final java.util.HashMap<Integer, GBlob> gBlob = new java.util.HashMap<>();
+            final java.util.BitSet gSlots = new java.util.BitSet();
+            class GPend { int head; long id; java.util.ArrayList<long[]> ins; byte[] resp; }
+            final java.util.HashMap<Long, java.util.ArrayDeque<GPend>> gPend = new java.util.HashMap<>();   // (contexto << 8 | anel) -> pedidos esperando cerca, na ordem
+            long gDeferKey = -1, gDeferId;
+            final java.util.concurrent.LinkedBlockingQueue<long[]> gVq = new java.util.concurrent.LinkedBlockingQueue<>();
+            volatile boolean gVkStop;
+            long gVkNSub, gVkNFence, gVkNBlob, gVkNMap;
+            boolean gIsVk(int ctx) { Integer k = gCtxK.get(ctx); return gVk && k != null && k == 4; }
+
+            void gVkStart() {
+                vkFenceSink = gVq::add;
+                Thread th = new Thread(() -> {
+                    while (!gVkStop) {
+                        long[] f;
+                        try { f = gVq.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (InterruptedException e) { break; }
+                        if (f != null) try { gVkFenceDone((int) f[0], (int) f[1], f[2]); } catch (Throwable t) { System.err.println("[vgpu] Vulkan: erro ao concluir cerca: " + t); }
+                    }
+                }, "yvm-vkfence");
+                th.setDaemon(true);
+                th.start();
+            }
+
+            // o host concluiu a cerca id do anel: ela e as anteriores do mesmo anel (as cercas se fundem) saem
+            void gVkFenceDone(int ctx, int ring, long id) {
+                boolean any = false;
+                synchronized (gl) {
+                    java.util.ArrayDeque<GPend> d = gPend.get(((long) ctx << 8) | ring);
+                    if (d == null) return;
+                    boolean has = false;
+                    for (GPend p : d) if (p.id == id) { has = true; break; }
+                    if (!has) return;
+                    while (!d.isEmpty()) {
+                        GPend p = d.poll();
+                        if (gQen[0] != 0 && (gStatus & 4) != 0) { gDone(0, p.head, p.ins, p.resp); any = true; }
+                        if (p.id == id) break;
+                    }
+                }
+                if (any) gRaise(1, 0);
+            }
+
+            // depois de um pedido de contexto venus atendido sem erro: se ele traz cerca, entrega ao host e segura a resposta
+            void gVkAfter(java.nio.ByteBuffer b, byte[] resp) {
+                int fl = b.getInt(4), ctx = b.getInt(16);
+                if ((fl & 1) == 0 || !gIsVk(ctx) || le(resp).getInt(0) >= 0x1200) return;
+                int ring = (fl & 2) != 0 ? b.get(20) & 255 : 0;
+                long id = b.getLong(8);
+                if (vkFence(ctx, ring, id) != 0) { if (verbose) System.err.println("[vgpu] Vulkan: cerca recusada (contexto " + ctx + ", anel " + ring + ")"); return; }
+                gVkNFence++;
+                gDeferKey = ((long) ctx << 8) | ring; gDeferId = id;
+            }
+
+            void gBlobUnmap(GBlob bl) {
+                if (bl.slot < 0) return;
+                setMemHv(VKSLOT0 + bl.slot, bl.gpa, 0, 0, 0);
+                gSlots.clear(bl.slot);
+                bl.slot = -1; bl.gpa = -1;
+            }
+
+            // solta o lado do host de um blob (o recurso do convidado continua existindo ate o UNREF)
+            void gBlobFree(GBlob bl, boolean ctxAlive) {
+                gBlobUnmap(bl);
+                if (bl.ptr != 0) {
+                    vkBlobUnmap(bl.ptr);
+                    bl.ptr = 0;
+                    if (ctxAlive) vkResDestroy(bl.ctx, bl.id);
+                }
+            }
+
+            // buffers de janela importados por contextos venus (id -> recurso) e a copia do que o Vulkan desenhou para a textura do virgl
+            final java.util.HashMap<Integer, GRes> gVkImp = new java.util.HashMap<>();
+            long gVkEp = -1, gVkEpT, gVkUpT, gVkNImp, gVkNUp, gVkUpNs, gVkT0;
+
+            void gVkUnimport(GRes g, boolean ctxAlive) {
+                if (g.vkPtr == 0) return;
+                gVkImp.remove(g.id);
+                if (ctxAlive) vkResDestroy(g.vkCtx, g.id);
+                vkBlobUnmap(g.vkPtr);
+                g.vkPtr = 0; g.vkSize = 0; g.vkCtx = 0;
+            }
+
+            // o Vulkan desenha na memoria compartilhada; o Android compoe a tela com a textura GL do mesmo recurso: copia uma para a outra.
+            // Roda antes dos comandos do virgl, quando houve envio novo a GPU (ou ate 150 ms depois do ultimo, para pegar o quadro terminado)
+            void gVkUpload() {
+                long now = System.nanoTime(), e = vkEpoch();
+                if (e != gVkEp) { gVkEp = e; gVkEpT = now; }
+                else if (now - gVkEpT > 150_000_000L) return;
+                if (now - gVkUpT < 8_000_000L) return;
+                gVkUpT = now;
+                for (final GRes g : gVkImp.values()) {
+                    final int[] a = {g.id, 0, 0, g.w * 4, 0, 0, 0, 0, g.w, g.h, 1};
+                    final long[] p = {g.vkPtr, g.vkSize};
+                    final long[] at = g.at;
+                    final long t0 = System.nanoTime();
+                    if (vkResRead(g.id, g.vkPtr, g.vkSize) != 1) continue;   // 1 = ha quadro novo desta janela, ja copiado para a secao
+                    if (gVkT0 == 0) gVkT0 = t0;
+                    g3(() -> {
+                        glDetach(g.id);
+                        int r = glAttach(g.id, p, 1);
+                        if (r == 0) r = glXfer(0, a, 0);
+                        glDetach(g.id);
+                        if (at != null) glAttach(g.id, at, at.length / 2);
+                        return r;
+                    });
+                    gVkNUp++;
+                    gVkUpNs += System.nanoTime() - t0;
+                }
+            }
+
+            // contexto venus acabou: os pedidos presos saem e os blobs dele perdem o lado do host
+            void gVkCtxGone(int ctx) {
+                if (verbose) System.err.println("[vgpu] Vulkan: contexto " + ctx + " acabou (totais: comandos " + gVkNSub + ", cercas " + gVkNFence + ", blobs " + gVkNBlob + ", mapeados " + gVkNMap + ")");
+                for (java.util.Iterator<java.util.Map.Entry<Long, java.util.ArrayDeque<GPend>>> it = gPend.entrySet().iterator(); it.hasNext(); ) {
+                    java.util.Map.Entry<Long, java.util.ArrayDeque<GPend>> e = it.next();
+                    if ((int) (e.getKey() >> 8) != ctx) continue;
+                    for (GPend p : e.getValue()) gDone(0, p.head, p.ins, p.resp);
+                    it.remove();
+                }
+                for (GBlob bl : gBlob.values()) if (bl.ctx == ctx) gBlobUnmap(bl);
+                for (GRes g : new java.util.ArrayList<>(gVkImp.values())) if (g.vkCtx == ctx) gVkUnimport(g, false);
+                vkCtxDestroy(ctx);
+                for (GBlob bl : gBlob.values()) if (bl.ctx == ctx) gBlobFree(bl, false);
+                gCtxK.remove(ctx);
+            }
+
+            // reset do dispositivo ou fim da placa: nada do Vulkan sobra (chamado sob gl)
+            void gVkReset() {
+                if (!gVk) return;
+                if (verbose && gVkNSub != 0) System.err.println("[vgpu] Vulkan: reset (totais: comandos " + gVkNSub + ", cercas " + gVkNFence + ", blobs " + gVkNBlob + ", mapeados " + gVkNMap + ", contextos vivos " + gCtxK.size() + ", presos " + gPend.size()
+                    + ", quadros mostrados " + gVkNUp + (gVkNUp != 0 ? " (" + gVkUpNs / gVkNUp / 1000 + " us cada, " + gVkNUp * 1000000000L / Math.max(1, System.nanoTime() - gVkT0) + " por s)" : "") + ")");
+                gPend.clear(); gDeferKey = -1;
+                for (GRes g : new java.util.ArrayList<>(gVkImp.values())) gVkUnimport(g, false);
+                for (GBlob bl : gBlob.values()) gBlobUnmap(bl);
+                for (Integer ctx : new java.util.ArrayList<>(gCtxK.keySet())) if (gCtxK.get(ctx) == 4) vkCtxDestroy(ctx);
+                for (GBlob bl : gBlob.values()) gBlobFree(bl, false);
+                gBlob.clear(); gCtxK.clear();
+            }
+
+            // pedidos novos (blobs, UUID) e os de contexto venus. null = segue pelo caminho do virgl
+            byte[] gCtlVk(final byte[] c, int clen) {
+                final java.nio.ByteBuffer b = le(c);
+                final int type = b.getInt(0), ctx = b.getInt(16);
+                int rt = 0x1100;
+                byte[] resp = null;
+                switch (type) {
+                    case 0x102: {    // RESOURCE_UNREF de um blob
+                        GBlob bl = gBlob.remove(b.getInt(24));
+                        if (bl == null) { GRes gi = gVkImp.get(b.getInt(24)); if (gi != null) gVkUnimport(gi, true); return null; }
+                        GRes g = gRes.remove(bl.id);
+                        if (gScan == g) gScan = null;
+                        gBlobFree(bl, true);
+                        break;
+                    }
+                    case 0x105: case 0x106: case 0x107: if (!gBlob.containsKey(b.getInt(type == 0x105 ? 48 : 24))) return null; break;   // blob: sem transferencia nem troca de memoria
+                    case 0x205: case 0x206: if (!gBlob.containsKey(b.getInt(56)) && !gIsVk(ctx)) return null; break;
+                    case 0x108: {    // GET_CAPSET_INFO: indice 2 = tabela 4 (venus)
+                        if (b.getInt(24) != 2) return null;
+                        if (verbose) System.err.println("[vgpu] Vulkan: convidado consultou a tabela venus");
+                        resp = new byte[40];
+                        le(resp).putInt(24, 4); le(resp).putInt(28, 0); le(resp).putInt(32, vkCapset(null));
+                        rt = 0x1102;
+                        break;
+                    }
+                    case 0x109: {    // GET_CAPSET da tabela 4
+                        if (b.getInt(24) != 4) return null;
+                        int n = vkCapset(null);
+                        byte[] d = new byte[n];
+                        vkCapset(d);
+                        resp = new byte[24 + n];
+                        System.arraycopy(d, 0, resp, 24, n);
+                        rt = 0x1103;
+                        break;
+                    }
+                    case 0x10B: {    // RESOURCE_ASSIGN_UUID {recurso, pad} -> {uuid[16]}
+                        if (!gRes.containsKey(b.getInt(24))) { rt = 0x1203; break; }
+                        resp = new byte[24 + 16];
+                        java.util.UUID u = java.util.UUID.randomUUID();
+                        java.nio.ByteBuffer.wrap(resp).putLong(24, u.getMostSignificantBits()).putLong(32, u.getLeastSignificantBits());
+                        rt = 0x1105;
+                        break;
+                    }
+                    case 0x10C: {    // RESOURCE_CREATE_BLOB {recurso, blob_mem, blob_flags, n, blob_id u64, tamanho u64, n x {addr u64, len u32, pad}}
+                        final int id = b.getInt(24), mem = b.getInt(28), bfl = b.getInt(32);
+                        final long blobId = b.getLong(40), size = b.getLong(48);
+                        if (id == 0 || gRes.containsKey(id)) { rt = 0x1203; break; }
+                        if (size <= 0 || size > HVSIZE) { rt = 0x1204; break; }
+                        GBlob bl = new GBlob();
+                        bl.id = id; bl.ctx = ctx; bl.size = size;
+                        if (mem == 2 && gIsVk(ctx)) {    // HOST3D: memoria do host (blob_id 0 = memoria comum; senao um VkDeviceMemory do convidado)
+                            long[] o = new long[3];
+                            int r = vkBlobCreate(ctx, id, blobId, size, bfl, o);
+                            if (r != 0) { rt = 0x1200; System.err.println("[vgpu] Vulkan: blob " + id + " (id " + blobId + ", " + size + " bytes, flags " + bfl + ") recusado (" + r + ")"); break; }
+                            bl.ptr = o[0]; bl.size = o[1]; bl.mapInfo = (int) o[2];
+                            gVkNBlob++;
+                        } else if (mem != 1) {           // HOST3D fora de contexto venus e HOST3D_GUEST: nao ha
+                            rt = 0x1200;
+                            if (verbose) System.err.println("[vgpu] blob " + id + " com blob_mem " + mem + " no contexto " + ctx + ": nao suportado");
+                            break;
+                        }
+                        GRes g = new GRes();
+                        g.id = id;
+                        gRes.put(id, g);
+                        gBlob.put(id, bl);
+                        break;
+                    }
+                    case 0x208: {    // RESOURCE_MAP_BLOB {recurso, pad, deslocamento u64 na regiao host visible} -> {map_info, pad}
+                        GBlob bl = gBlob.get(b.getInt(24));
+                        long off = b.getLong(32), base = dev.memOn() ? dev.barBase(4) : 0;
+                        if (bl == null) { rt = 0x1203; break; }
+                        if (bl.ptr == 0 || bl.slot >= 0 || base == 0 || off < 0 || (off & 4095) != 0 || off + bl.size > HVSIZE) { rt = 0x1204; break; }
+                        int s = gSlots.nextClearBit(0);
+                        if (s >= VKSLOTS) { rt = 0x1201; System.err.println("[vgpu] Vulkan: acabaram os memslots para blobs mapeados (" + VKSLOTS + ")"); break; }
+                        try { setMemHv(VKSLOT0 + s, base + off, bl.size, bl.ptr, 0); }
+                        catch (RuntimeException e) { rt = 0x1200; System.err.println("[vgpu] Vulkan: memslot do blob " + bl.id + " recusado: " + e.getMessage()); break; }
+                        gSlots.set(s);
+                        bl.slot = s; bl.gpa = base + off;
+                        gVkNMap++;
+                        resp = new byte[32];
+                        le(resp).putInt(24, bl.mapInfo);
+                        rt = 0x1106;
+                        break;
+                    }
+                    case 0x209: {    // RESOURCE_UNMAP_BLOB
+                        GBlob bl = gBlob.get(b.getInt(24));
+                        if (bl == null) { rt = 0x1203; break; }
+                        gBlobUnmap(bl);
+                        break;
+                    }
+                    case 0x200: {    // CTX_CREATE com context_init = 4
+                        if ((b.getInt(28) & 0xFF) != 4) return null;
+                        final int nlen = b.getInt(24);
+                        final byte[] nm = java.util.Arrays.copyOfRange(c, 32, 96);
+                        int r = gCtxK.containsKey(ctx) ? -1 : vkCtxCreate(ctx, nm, nlen);
+                        if (r != 0) rt = 0x1200; else gCtxK.put(ctx, 4);
+                        System.err.println("[vgpu] Vulkan: contexto " + ctx + " (" + new String(nm, 0, Math.max(0, Math.min(64, nlen)), java.nio.charset.StandardCharsets.ISO_8859_1).trim() + ") -> " + r);
+                        break;
+                    }
+                    case 0x201: if (!gIsVk(ctx)) return null; gVkCtxGone(ctx); break;
+                    case 0x202: case 0x203: {    // blobs nao usam a lista de recursos do contexto; buffer de janela (recurso do virgl) ligado a contexto venus = importacao
+                        final int id = b.getInt(24);
+                        if (!gIsVk(ctx) && !gBlob.containsKey(id)) return null;
+                        final GRes g = gBlob.containsKey(id) ? null : gRes.get(id);
+                        if (g == null || !gIsVk(ctx)) break;
+                        if (type == 0x203) { if (g.vkPtr != 0 && g.vkCtx == ctx) gVkUnimport(g, true); break; }
+                        if (g.vkPtr != 0 || g.w < 1 || g.h < 1 || (long) g.w * g.h > 64L * 1024 * 1024) break;
+                        final long[] o = new long[2];
+                        final long want = (((long) g.w * g.h * 4 + 0xFFFFL) & ~0xFFFFL) + 0x100000L;   // folga: a imagem do host pode pedir alinhamento/sobra
+                        int r = vkResImport(ctx, id, want, o);
+                        if (r != 0) { if (verbose) System.err.println("[vgpu] Vulkan: importacao do recurso " + id + " recusada (" + r + ")"); break; }
+                        g.vkPtr = o[0]; g.vkSize = o[1]; g.vkCtx = ctx;
+                        gVkImp.put(id, g);
+                        if (verbose && gVkNImp++ < 40) System.err.println("[vgpu] Vulkan: buffer de janela " + id + " (" + g.w + "x" + g.h + ", formato " + g.fmt + ") ligado ao contexto " + ctx);
+                        break;
+                    }
+                    case 0x207: {    // SUBMIT_3D de contexto venus
+                        if (!gIsVk(ctx)) return null;
+                        final int sz = b.getInt(24);
+                        if (sz < 0 || 32L + sz > clen) { rt = 0x1204; break; }
+                        gVkNSub++;
+                        if (vkSubmit(ctx, c, 32, sz) != 0) { rt = 0x1200; if (gNXfer++ < 20) System.err.println("[vgpu] Vulkan: comandos recusados no contexto " + ctx); }
+                        break;
+                    }
+                    default: return null;
+                }
+                if (resp == null) resp = new byte[24];
+                java.nio.ByteBuffer r = le(resp);
+                r.putInt(0, rt); r.putInt(4, b.getInt(4) & 3); r.putLong(8, b.getLong(8)); r.putInt(16, b.getInt(16)); resp[20] = c[20];
+                gVkAfter(b, resp);
+                return resp;
+            }
+
             byte[] gCtl(byte[] c, int clen) {
                 java.nio.ByteBuffer b = le(c);
                 int type = b.getInt(0), rt = 0x1100;
                 byte[] resp = null;
+                if (gVk) { byte[] rv = gCtlVk(c, clen); if (rv != null) return rv; }
                 if (g3d) { byte[] r3 = gCtl3(c, clen); if (r3 != null) return r3; }
                 switch (type) {
                     case 0x100: {    // GET_DISPLAY_INFO
@@ -70425,12 +70837,13 @@ class Vm{
                             p[2 * k] = h; p[2 * k + 1] = ln;
                         }
                         if (bad) { rt = 0x1204; break; }
-                        if (g3(() -> glAttach(id, p, n)) != 0) rt = 0x1200;
+                        if (g3(() -> glAttach(id, p, n)) != 0) rt = 0x1200; else gRes.get(id).at = p;
                         break;
                     }
                     case 0x107: {
                         final int id = b.getInt(24);
                         if (!gRes.containsKey(id)) { rt = 0x1203; break; }
+                        gRes.get(id).at = null;
                         g3(() -> { glDetach(id); return 0; });
                         break;
                     }
@@ -70452,6 +70865,7 @@ class Vm{
                         g3(() -> { glCaps(set, ver, d); return 0; });
                         resp = new byte[24 + o[1]];
                         System.arraycopy(d, 0, resp, 24, o[1]);
+                        if (gVk && set == 2 && o[1] >= 396) resp[24 + 395] &= 0x7F;   // com blobs ligados o virgl do convidado passaria a pedir memoria do host para glBufferStorage: esconde VIRGL_CAP_ARB_BUFFER_STORAGE (bit 31 de capability_bits)
                         rt = 0x1103;
                         break;
                     }
@@ -70472,6 +70886,7 @@ class Vm{
                     case 0x207: {    // SUBMIT_3D {tamanho em bytes, pad, comandos}
                         final int sz = b.getInt(24);
                         if (sz < 0 || 32L + sz > clen) { rt = 0x1204; break; }
+                        if (!gVkImp.isEmpty()) gVkUpload();
                         int r = g3(() -> glSubmit(ctx, c, 32, sz));
                         if (r != 0) { rt = 0x1200; if (verbose && gNXfer++ < 20) System.err.println("[vgpu] 3D: comandos recusados no contexto " + ctx + " (" + r + ")"); }
                         break;
@@ -74170,6 +74585,7 @@ class Vm{
                 fCode.free();
                 return;
             }
+            if (vga != null) synchronized (lock) { vga.vkEnd(); }   // Vulkan: solta os blobs com a VM ainda aberta
             vmL.writeLock().lock();
             vmClosed = true;
             vmL.writeLock().unlock();
@@ -75567,7 +75983,7 @@ class Vm{
         // recusa o que nao conhece: uma opcao digitada errado ou um pedaco solto (ex.: lixo depois do ^ no cmd) era ignorado calado e a VM subia diferente do pedido
         {
             java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
-            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-comSom", "-comMic", "-3D", "-nogui", "-v", "-nat-v");
+            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-comSom", "-comMic", "-3D", "-vulkan", "-nogui", "-v", "-nat-v");
             for (int i = 1; i < a.length; i++) {
                 String x = a[i];
                 if (com.contains(x)) { if (i + 1 >= a.length) throw new RuntimeException("falta o valor de " + x); i++; }
@@ -75915,6 +76331,7 @@ class Vm{
     volatile java.util.function.Function<Boolean, String> winShow;   // posto pelo openWindow: true = mostra, false = esconde; devolve null ou o erro
     volatile java.awt.Frame winFr;
     boolean withSnd;            // VM com a placa de som (padrao: sim; YVM_SOM=0 = sem)
+    boolean withVk;             // -vulkan: Vulkan do convidado (venus) em qualquer perfil, liga tambem o 3D; no -android ja e o padrao
     boolean with3D;             // -3D: video 3D (virgl) em qualquer perfil; no -android ja e o padrao
     boolean withMic;            // a placa de som tem microfone (padrao: sim; YVM_MIC=0 = sem, codec antigo)
     volatile boolean noGui, ctlWin, winMade;   // noGui = iniciou sem janela; ctlWin = pode ter janela; winMade = janela ja criada pelo "gui PID"
@@ -76231,7 +76648,8 @@ class Vm{
         winDone = false;
         withSnd = !"0".equals(System.getenv("YVM_SOM"));
         withMic = !"0".equals(System.getenv("YVM_MIC"));
-        with3D = hasArg(a, "-3D");
+        withVk = hasArg(a, "-vulkan");
+        with3D = hasArg(a, "-3D") || withVk;   // o Vulkan precisa do 3D
         micMute = !hasArg(a, "-comMic");       // nasce mudo; o botao do microfone da janela liga
         if (!micMute && !(withSnd && withMic)) System.out.println("[yvm] -comMic sem efeito: YVM_SOM=0 ou YVM_MIC=0 tira o microfone");
         sndMute = !hasArg(a, "-comSom") && !"1".equals(System.getenv("YVM_SOM"));   // nasce calada; o botao de som da janela liga
@@ -79082,7 +79500,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "6768cac425debdd9656dc967f52486097f3f44c5823fbb13183f17e2cf15a808";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "6b4910f0a9dbf3c3bd50840693a5cb65f790a5823acebbec08440335be9f9cb2";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79100,6 +79518,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
             case "libwinpthread-1.dll": return "8aea76a1541fa76faf73b2c44eeb718dacd988d05c5c6970761a5c4ef94b776c";
+            case "yvmvk.dll": return "e9cdfdb1d9d771af0299588413501b9c2687efb7b53086dda28b0de5822ad62b";
             case "vm_agent_tools.exe": return "d469bf4bdc4ea47188f70a6ec7aba988cb61ac7aef093a2bb685020fec035119";
             case "acpi-smp1-tables.bin": return "461a4c36e301c0f954b52b4fa62b07ba50103d42f2825834ac20c834c7c4c1a4";
             case "acpi-smp1-rsdp.bin": return "06164884aca3ac5dafab1086f322cd0be1a404bca2e7b26cd7c0e12aef8f91ef";
@@ -79163,6 +79582,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "libepoxy-0.dll": return true;
             case "libgcc_s_seh-1.dll": return true;
             case "libwinpthread-1.dll": return true;
+            case "yvmvk.dll": return true;
             case "vm_agent_tools.exe": return true;
             case "acpi-smp1-tables.bin": return true;
             case "acpi-smp1-rsdp.bin": return true;
@@ -79233,7 +79653,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
     // fontes que nao sao Java (DLL nativa, scripts de build e de teste): y vm fontes PASTA
     String[] srcNames() {
-        return new String[]{"native/yvmjni.c", "native/yvmgl.c", "native/vm_agent_tools.c", "tools/build-native.ps1", "tools/build-gl.ps1", "tools/build-agent.ps1", "tools/gen-blobs.ps1", "tools/build-test.ps1", "tools/capture.ps1", "tools/capture-extract.ps1", "tools/test/pc.S", "tools/test/dump.S"};
+        return new String[]{"native/yvmjni.c", "native/yvmgl.c", "native/vm_agent_tools.c", "native/vk/yvmvk.c", "native/vk/venus-win.patch", "native/vk/config.h", "native/vk/virgl-version.h", "native/vk/compat/yvm_posix.h", "native/vk/compat/dlfcn.h", "native/vk/compat/virtgpu_drm.h", "native/vk/compat/sys/mman.h", "native/vk/compat/sys/resource.h", "tools/build-native.ps1", "tools/build-gl.ps1", "tools/build-vk.ps1", "tools/build-agent.ps1", "tools/gen-blobs.ps1", "tools/build-test.ps1", "tools/capture.ps1", "tools/capture-extract.ps1", "tools/test/pc.S", "tools/test/dump.S"};
     }
     String srcText(String n) {
         switch (n) {
@@ -81304,6 +81724,1514 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     return 1;
                 }
                 """;
+            case "native/vk/yvmvk.c": return """
+                // yvmvk.dll - video Vulkan do convidado no Yvm: o lado do host do Venus (o convidado usa o vulkan.virtio.so do Mesa).
+                // Junta o src/venus do virglrenderer (que decodifica os comandos e chama o Vulkan do host) a placa virtio-gpu do Yvm, sem o
+                // "render server" nem sockets do virglrenderer: a placa chama vkr_renderer_* direto.
+                // Tambem traz o que o codigo do Venus espera do POSIX: "fds" de memoria compartilhada (secoes do Windows), mmap e dlopen.
+                #include <windows.h>
+                #include <jni.h>
+                #include <stdint.h>
+                #include <stdbool.h>
+                #include <stdio.h>
+                #include <string.h>
+                #include <stdlib.h>
+                #include "yvm_posix.h"
+                #undef close
+                #include "vkr_renderer.h"
+                #include "c11/threads.h"
+
+                // ---------------- fds de memoria compartilhada ----------------
+                #define YVM_NFD 8192
+                static struct { HANDLE h; uint64_t size; } g_fd[YVM_NFD];
+                static SRWLOCK g_fdl = SRWLOCK_INIT;
+
+                static int fd_put(HANDLE h, uint64_t size)
+                {
+                    int r = -1;
+                    AcquireSRWLockExclusive(&g_fdl);
+                    for (int i = 0; i < YVM_NFD; i++) if (!g_fd[i].h) { g_fd[i].h = h; g_fd[i].size = size; r = YVM_FD_BASE + i; break; }
+                    ReleaseSRWLockExclusive(&g_fdl);
+                    return r;
+                }
+
+                static HANDLE fd_get(int fd, uint64_t *size)
+                {
+                    HANDLE h = NULL;
+                    if (fd < YVM_FD_BASE || fd >= YVM_FD_BASE + YVM_NFD) return NULL;
+                    AcquireSRWLockShared(&g_fdl);
+                    h = g_fd[fd - YVM_FD_BASE].h;
+                    if (size) *size = g_fd[fd - YVM_FD_BASE].size;
+                    ReleaseSRWLockShared(&g_fdl);
+                    return h;
+                }
+
+                int yvm_shm_create(uint64_t size)
+                {
+                    size = (size + 4095) & ~4095ull;
+                    if (!size) return -1;
+                    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD) (size >> 32), (DWORD) size, NULL);
+                    if (!h) { errno = ENOMEM; return -1; }
+                    int fd = fd_put(h, size);
+                    if (fd < 0) { CloseHandle(h); errno = EMFILE; }
+                    return fd;
+                }
+
+                int yvm_fd_dup(int fd)
+                {
+                    uint64_t size = 0;
+                    HANDLE h = fd_get(fd, &size), d = NULL;
+                    if (!h) return fd >= YVM_FD_BASE ? -1 : _dup(fd);
+                    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) { errno = EMFILE; return -1; }
+                    int r = fd_put(d, size);
+                    if (r < 0) { CloseHandle(d); errno = EMFILE; }
+                    return r;
+                }
+
+                int yvm_fd_close(int fd)
+                {
+                    if (fd < YVM_FD_BASE) return _close(fd);
+                    if (fd >= YVM_FD_BASE + YVM_NFD) { errno = EBADF; return -1; }
+                    AcquireSRWLockExclusive(&g_fdl);
+                    HANDLE h = g_fd[fd - YVM_FD_BASE].h;
+                    g_fd[fd - YVM_FD_BASE].h = NULL;
+                    ReleaseSRWLockExclusive(&g_fdl);
+                    if (!h) { errno = EBADF; return -1; }
+                    CloseHandle(h);
+                    return 0;
+                }
+
+                int64_t yvm_fd_size(int fd)
+                {
+                    uint64_t size = 0;
+                    return fd_get(fd, &size) ? (int64_t) size : -1;
+                }
+
+                // nomes usados pelo Venus (util/anon_file.h e util/os_file.h do Mesa; os .c originais nao sao compilados)
+                int os_create_anonymous_file(off_t size, const char *debug_name) { (void) debug_name; return yvm_shm_create((uint64_t) size); }
+                int os_dupfd_cloexec(int fd) { return yvm_fd_dup(fd); }
+
+                // so o que o Venus usa: mapear uma secao inteira (fd valido) ou reservar/alocar memoria anonima (fd < 0)
+                void *yvm_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
+                {
+                    (void) flags;
+                    if (addr) { errno = EINVAL; return (void *) -1; }              // endereco fixo nao e suportado
+                    if (fd < 0) {
+                        void *p = VirtualAlloc(NULL, len, prot ? MEM_RESERVE | MEM_COMMIT : MEM_RESERVE, prot ? PAGE_READWRITE : PAGE_NOACCESS);
+                        if (!p) { errno = ENOMEM; return (void *) -1; }
+                        return p;
+                    }
+                    uint64_t size = 0;
+                    HANDLE h = fd_get(fd, &size);
+                    if (!h || off < 0 || (uint64_t) off + len > size) { errno = EBADF; return (void *) -1; }
+                    void *p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, (DWORD) ((uint64_t) off >> 32), (DWORD) off, len);
+                    if (!p) { errno = ENOMEM; return (void *) -1; }
+                    return p;
+                }
+
+                int yvm_munmap(void *addr, size_t len)
+                {
+                    (void) len;
+                    if (UnmapViewOfFile(addr)) return 0;
+                    if (VirtualFree(addr, 0, MEM_RELEASE)) return 0;
+                    errno = EINVAL;
+                    return -1;
+                }
+
+                // ---------------- biblioteca Vulkan do host ----------------
+                void *yvm_dlopen(const char *name, int flags) { (void) name; (void) flags; return LoadLibraryA("vulkan-1.dll"); }
+                void *yvm_dlsym(void *h, const char *name) { return (void *) GetProcAddress((HMODULE) h, name); }
+                int yvm_dlclose(void *h) { return FreeLibrary((HMODULE) h) ? 0 : -1; }
+                char *yvm_dlerror(void) { return NULL; }
+
+                // ---------------- ligacao com o Yvm ----------------
+                static JavaVM *g_vm;
+                static jobject g_self;               // o Yvm (referencia global)
+                static jmethodID g_fence;            // void vkFenceCb(int ctx, int ring, long id)
+                static mtx_t g_mtx;                  // o vkr_renderer nao e seguro entre threads
+                static int g_inited;
+                static char g_err[256];
+
+                // cerca (fence) concluida: pode vir de qualquer thread (a que pediu, a do anel, a de sincronismo da fila)
+                static void cb_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
+                {
+                    JNIEnv *env = NULL;
+                    if (!g_vm) return;
+                    if ((*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) {
+                        if ((*g_vm)->AttachCurrentThreadAsDaemon(g_vm, (void **) &env, NULL) != JNI_OK) return;
+                    }
+                    (*env)->CallVoidMethod(env, g_self, g_fence, (jint) ctx_id, (jint) ring_idx, (jlong) fence_id);
+                    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                }
+
+                static const struct vkr_renderer_callbacks g_cbs = { .retire_fence = cb_retire_fence };
+
+                JNIEXPORT jint JNICALL Java_Vm_vkInit(JNIEnv *env, jobject self)
+                {
+                    if (g_inited) return 0;
+                    HMODULE v = LoadLibraryA("vulkan-1.dll");
+                    if (!v) { snprintf(g_err, sizeof g_err, "vulkan-1.dll nao encontrada (erro %lu)", GetLastError()); return 1; }
+                    FreeLibrary(v);
+                    jclass c = (*env)->GetObjectClass(env, self);
+                    g_fence = (*env)->GetMethodID(env, c, "vkFenceCb", "(IIJ)V");
+                    if (!g_fence) { (*env)->ExceptionClear(env); snprintf(g_err, sizeof g_err, "metodo vkFenceCb nao encontrado"); return 2; }
+                    (*env)->GetJavaVM(env, &g_vm);
+                    g_self = (*env)->NewGlobalRef(env, self);
+                    mtx_init(&g_mtx, mtx_plain);
+                    if (!vkr_renderer_init(VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB, &g_cbs)) { snprintf(g_err, sizeof g_err, "vkr_renderer_init falhou"); return 3; }
+                    g_inited = 1;
+                    return 0;
+                }
+
+                JNIEXPORT jstring JNICALL Java_Vm_vkError(JNIEnv *env, jobject self) { return (*env)->NewStringUTF(env, g_err); }
+
+                JNIEXPORT void JNICALL Java_Vm_vkClose(JNIEnv *env, jobject self)
+                {
+                    if (!g_inited) return;
+                    mtx_lock(&g_mtx);
+                    vkr_renderer_fini();
+                    mtx_unlock(&g_mtx);
+                    g_inited = 0;
+                }
+
+                // tabela de capacidade do Venus (capset 4). Devolve o tamanho; out pode ser menor (so o que couber e copiado)
+                JNIEXPORT jint JNICALL Java_Vm_vkCapset(JNIEnv *env, jobject self, jbyteArray out)
+                {
+                    char b[4096];
+                    size_t n = vkr_get_capset(NULL, 0);
+                    if (n > sizeof b) return -1;
+                    memset(b, 0, sizeof b);
+                    vkr_get_capset(b, 0);
+                    jsize len = out ? (*env)->GetArrayLength(env, out) : 0;
+                    if (len > 0) (*env)->SetByteArrayRegion(env, out, 0, len < (jsize) n ? len : (jsize) n, (jbyte *) b);
+                    return (jint) n;
+                }
+
+                JNIEXPORT jint JNICALL Java_Vm_vkCtxCreate(JNIEnv *env, jobject self, jint id, jbyteArray name, jint nlen)
+                {
+                    char b[65];
+                    if (nlen > 64) nlen = 64;
+                    if (nlen < 0) nlen = 0;
+                    (*env)->GetByteArrayRegion(env, name, 0, nlen, (jbyte *) b);
+                    b[nlen] = 0;
+                    mtx_lock(&g_mtx);
+                    bool ok = vkr_renderer_create_context((uint32_t) id, 4 /* capset VENUS */, (uint32_t) nlen, b);
+                    mtx_unlock(&g_mtx);
+                    return ok ? 0 : -1;
+                }
+
+                JNIEXPORT void JNICALL Java_Vm_vkCtxDestroy(JNIEnv *env, jobject self, jint id)
+                {
+                    mtx_lock(&g_mtx);
+                    vkr_renderer_destroy_context((uint32_t) id);
+                    mtx_unlock(&g_mtx);
+                }
+
+                JNIEXPORT jint JNICALL Java_Vm_vkSubmit(JNIEnv *env, jobject self, jint ctx, jbyteArray buf, jint off, jint bytes)
+                {
+                    if (bytes <= 0) return 0;
+                    void *p = malloc((size_t) bytes);                 // copia alinhada: o decodificador le palavras de 4 e 8 bytes
+                    if (!p) return -12;
+                    (*env)->GetByteArrayRegion(env, buf, off, bytes, (jbyte *) p);
+                    mtx_lock(&g_mtx);
+                    bool ok = vkr_renderer_submit_cmd((uint32_t) ctx, p, (uint32_t) bytes);
+                    mtx_unlock(&g_mtx);
+                    free(p);
+                    return ok ? 0 : -1;
+                }
+
+                JNIEXPORT jint JNICALL Java_Vm_vkFence(JNIEnv *env, jobject self, jint ctx, jint ring, jlong id)
+                {
+                    mtx_lock(&g_mtx);
+                    bool ok = vkr_renderer_submit_fence((uint32_t) ctx, 1 /* MERGEABLE */, (uint64_t) (uint32_t) ring, (uint64_t) id);
+                    mtx_unlock(&g_mtx);
+                    return ok ? 0 : -1;
+                }
+
+                // recurso blob criado pelo host (blobId 0 = memoria comum; senao = VkDeviceMemory do convidado).
+                // out = {endereco no host da memoria (visao propria, vale ate o vkBlobUnmap), tamanho mapeado, map_info}. 0 = ok
+                JNIEXPORT jint JNICALL Java_Vm_vkBlobCreate(JNIEnv *env, jobject self, jint ctx, jint res, jlong blobId, jlong size, jint flags, jlongArray out)
+                {
+                    enum virgl_resource_fd_type type = VIRGL_RESOURCE_FD_INVALID;
+                    int fd = -1;
+                    struct AHardwareBuffer *ahb = NULL;
+                    uint32_t map_info = 0;
+                    struct virgl_resource_vulkan_info vi;
+                    mtx_lock(&g_mtx);
+                    bool ok = vkr_renderer_create_resource((uint32_t) ctx, (uint32_t) res, (uint64_t) blobId, (uint64_t) size, (uint32_t) flags, &type, &fd, &ahb, &map_info, &vi);
+                    mtx_unlock(&g_mtx);
+                    if (!ok) return -1;
+                    jlong o[3] = { 0, 0, map_info };
+                    int r = 0;
+                    if (type != VIRGL_RESOURCE_FD_SHM) r = -2;       // no Windows so existe o caminho de memoria compartilhada
+                    else {
+                        int64_t fsz = yvm_fd_size(fd);
+                        void *p = fsz > 0 ? yvm_mmap(NULL, (size_t) fsz, 3, 1, fd, 0) : (void *) -1;
+                        if (p == (void *) -1) r = -3; else { o[0] = (jlong) (intptr_t) p; o[1] = fsz; }
+                    }
+                    if (fd >= 0) yvm_fd_close(fd);
+                    if (r) {
+                        mtx_lock(&g_mtx);
+                        vkr_renderer_destroy_resource((uint32_t) ctx, (uint32_t) res);
+                        mtx_unlock(&g_mtx);
+                        return r;
+                    }
+                    (*env)->SetLongArrayRegion(env, out, 0, 3, o);
+                    return 0;
+                }
+
+                // recurso do virgl (buffer de janela do gralloc) que o contexto venus vai importar como memoria de imagem: o host cria
+                // uma secao de "size" bytes, entrega ao vkr como recurso SHM e devolve em out[0] a visao propria (vale ate o vkBlobUnmap).
+                JNIEXPORT jint JNICALL Java_Vm_vkResImport(JNIEnv *env, jobject self, jint ctx, jint res, jlong size, jlongArray out)
+                {
+                    int fd = yvm_shm_create((uint64_t) size);
+                    if (fd < 0) return -1;
+                    int64_t fsz = yvm_fd_size(fd);
+                    void *p = yvm_mmap(NULL, (size_t) fsz, 3, 1, fd, 0);
+                    if (p == (void *) -1) { yvm_fd_close(fd); return -3; }
+                    mtx_lock(&g_mtx);
+                    bool ok = vkr_renderer_import_resource((uint32_t) ctx, (uint32_t) res, VIRGL_RESOURCE_FD_SHM, fd, NULL, (uint64_t) fsz);
+                    mtx_unlock(&g_mtx);
+                    if (!ok) { UnmapViewOfFile(p); yvm_fd_close(fd); return -2; }
+                    jlong o[2] = { (jlong) (intptr_t) p, fsz };
+                    (*env)->SetLongArrayRegion(env, out, 0, 2, o);
+                    return 0;
+                }
+
+                // conta os envios de trabalho a GPU (vkQueueSubmit*) de todos os contextos: a placa usa para saber que ha desenho novo
+                volatile long long yvm_queue_epoch;
+                JNIEXPORT jlong JNICALL Java_Vm_vkEpoch(JNIEnv *env, jobject self) { return (jlong) yvm_queue_epoch; }
+
+                // copia para ptr a imagem do Vulkan ligada ao recurso (buffer de janela). 1 = copiou; 0 = nenhuma imagem ligada; <0 = erro
+                int yvm_present_read(uint32_t res_id, void *dst, uint64_t dst_size);
+                JNIEXPORT jint JNICALL Java_Vm_vkResRead(JNIEnv *env, jobject self, jint res, jlong ptr, jlong size)
+                {
+                    return ptr ? yvm_present_read((uint32_t) res, (void *) (intptr_t) ptr, (uint64_t) size) : -9;
+                }
+
+                JNIEXPORT void JNICALL Java_Vm_vkBlobUnmap(JNIEnv *env, jobject self, jlong ptr) { if (ptr) UnmapViewOfFile((void *) (intptr_t) ptr); }
+
+                JNIEXPORT void JNICALL Java_Vm_vkResDestroy(JNIEnv *env, jobject self, jint ctx, jint res)
+                {
+                    mtx_lock(&g_mtx);
+                    vkr_renderer_destroy_resource((uint32_t) ctx, (uint32_t) res);
+                    mtx_unlock(&g_mtx);
+                }
+                """;
+            case "native/vk/venus-win.patch": return """
+                diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+                index 766c5c7..c01ba56 100644
+                --- a/src/venus/vkr_command_buffer.c
+                +++ b/src/venus/vkr_command_buffer.c
+                @@ -4,6 +4,7 @@
+                  */
+
+                 #include "vkr_command_buffer.h"
+                +#include "vkr_image.h"
+
+                 #include "vkr_command_buffer_gen.h"
+
+                @@ -125,6 +126,7 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+                    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+
+                +   cmd->yvm_nrel = 0;
+                    vn_replace_vkBeginCommandBuffer_args_handle(args);
+                    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+                 }
+                @@ -444,6 +446,26 @@ static void
+                 vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
+                                                   struct vn_command_vkCmdPipelineBarrier *args)
+                 {
+                +#ifdef _WIN32
+                +   /* yvm: VK_EXT_queue_family_foreign e emulada: a troca de dono com a fila estrangeira vira troca nenhuma */
+                +   for (uint32_t yi = 0; yi < args->imageMemoryBarrierCount; yi++) {
+                +      VkImageMemoryBarrier *yb = (VkImageMemoryBarrier *)&args->pImageMemoryBarriers[yi];
+                +      if (yb->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT || yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+                +          yb->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL || yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL)
+                +      {
+                +         if (yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT || yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL) {
+                +            struct vkr_image *yim = vkr_image_from_handle(yb->image);
+                +            if (yim) {
+                +               yim->yvm_layout = (int)yb->newLayout;
+                +               struct vkr_command_buffer *ycb = vkr_command_buffer_from_handle(args->commandBuffer);
+                +               if (ycb && ycb->yvm_nrel < 4)
+                +                  ycb->yvm_rel[ycb->yvm_nrel++] = yim;
+                +            }
+                +         }
+                +         yb->srcQueueFamilyIndex = yb->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                +      }
+                +   }
+                +#endif
+                    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
+                                 args->dependencyFlags, args->memoryBarrierCount, args->pMemoryBarriers,
+                                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
+                @@ -811,6 +833,25 @@ static void
+                 vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
+                                                    struct vn_command_vkCmdPipelineBarrier2 *args)
+                 {
+                +#ifdef _WIN32
+                +   for (uint32_t yi = 0; args->pDependencyInfo && yi < args->pDependencyInfo->imageMemoryBarrierCount; yi++) {
+                +      VkImageMemoryBarrier2 *yb = (VkImageMemoryBarrier2 *)&args->pDependencyInfo->pImageMemoryBarriers[yi];
+                +      if (yb->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT || yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+                +          yb->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL || yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL)
+                +      {
+                +         if (yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT || yb->dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL) {
+                +            struct vkr_image *yim = vkr_image_from_handle(yb->image);
+                +            if (yim) {
+                +               yim->yvm_layout = (int)yb->newLayout;
+                +               struct vkr_command_buffer *ycb = vkr_command_buffer_from_handle(args->commandBuffer);
+                +               if (ycb && ycb->yvm_nrel < 4)
+                +                  ycb->yvm_rel[ycb->yvm_nrel++] = yim;
+                +            }
+                +         }
+                +         yb->srcQueueFamilyIndex = yb->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                +      }
+                +   }
+                +#endif
+                    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
+                 }
+
+                diff --git a/src/venus/vkr_command_buffer.h b/src/venus/vkr_command_buffer.h
+                index 90b6d38..ac094cf 100644
+                --- a/src/venus/vkr_command_buffer.h
+                +++ b/src/venus/vkr_command_buffer.h
+                @@ -21,6 +21,9 @@ struct vkr_command_buffer {
+                    struct vkr_object base;
+
+                    struct vkr_device *device;
+                +   /* yvm: imagens de janela entregues (barreira para a fila estrangeira) neste buffer; viram 'novas' no QueueSubmit */
+                +   void *yvm_rel[4];
+                +   uint32_t yvm_nrel;
+                 };
+                 VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
+
+                diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+                index 6eb2e6e..fcee55a 100644
+                --- a/src/venus/vkr_context.c
+                +++ b/src/venus/vkr_context.c
+                @@ -269,7 +269,7 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+                 {
+                    assert(!vkr_context_get_resource(ctx, res_id));
+
+                -#ifdef __APPLE__
+                +#if defined(__APPLE__) || defined(_WIN32)
+                    /* The shm resource is imported for guest side external memory sharing, and must
+                     * only hold the fd.
+                     */
+                diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+                index f196d87..58955eb 100644
+                --- a/src/venus/vkr_device.c
+                +++ b/src/venus/vkr_device.c
+                @@ -4,6 +4,7 @@
+                  */
+
+                 #include "vkr_device.h"
+                +#include "vkr_image.h"
+
+                 #include "vn_protocol_renderer_device.h"
+
+                @@ -127,6 +128,30 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                          return;
+                    }
+
+                +   for (uint32_t yi = 0; yi < args->pCreateInfo->enabledExtensionCount; yi++)
+                +      vkr_log("yvm: vkCreateDevice pede %s", args->pCreateInfo->ppEnabledExtensionNames[yi]);
+                +   if (physical_dev->yvm_fake_dma_buf) {
+                +      /* yvm: as extensoes emuladas nao vao para o driver real */
+                +      VkDeviceCreateInfo *ci = (VkDeviceCreateInfo *)args->pCreateInfo;
+                +      const char **names = (const char **)ci->ppEnabledExtensionNames;
+                +      uint32_t n = 0;
+                +      for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+                +         const char *name = names[i];
+                +         if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
+                +             !strcmp(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) ||
+                +             !strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) ||
+                +             (!physical_dev->KHR_external_fence_fd &&
+                +              !strcmp(name, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME)) ||
+                +             (!physical_dev->EXT_queue_family_foreign &&
+                +              !strcmp(name, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) ||
+                +             (!physical_dev->KHR_external_memory_fd &&
+                +              !strcmp(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)))
+                +            continue;
+                +         names[n++] = name;
+                +      }
+                +      ci->enabledExtensionCount = n;
+                +   }
+                +
+                    /* append extensions for our own use */
+                    const char **exts = NULL;
+                    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
+                @@ -349,6 +374,9 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+                    VkDevice device = dev->base.handle.device;
+
+                +#ifdef _WIN32
+                +   yvm_present_device_gone(dev);
+                +#endif
+                    if (!list_is_empty(&dev->objects))
+                       vkr_log("destroying device with valid objects");
+
+                diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+                index 162255e..943ef56 100644
+                --- a/src/venus/vkr_device_memory.c
+                +++ b/src/venus/vkr_device_memory.c
+                @@ -319,6 +319,12 @@ struct vkr_shm {
+                 static void *
+                 vkr_shm_map_aligned(int fd, size_t size, size_t alignment)
+                 {
+                +#ifdef _WIN32
+                +   /* yvm: a visao de uma secao do Windows ja sai alinhada em 64 KiB; nao ha MAP_FIXED */
+                +   if (alignment > 65536)
+                +      return MAP_FAILED;
+                +   return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                +#endif
+                    const size_t page_size = getpagesize();
+                    if (alignment <= page_size)
+                       return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                @@ -355,9 +361,16 @@ vkr_shm_create(int fd, uint64_t size, uint64_t alignment)
+
+                    if (fd >= 0) {
+                       /* the aligned size must be backed by the existing shm as well */
+                +#ifdef _WIN32
+                +      /* yvm: o fd e uma secao do Windows */
+                +      const int64_t fd_size = yvm_fd_size(fd);
+                +      if (fd_size < 0 || (uint64_t)fd_size < aligned_size)
+                +         return NULL;
+                +#else
+                       struct stat st;
+                       if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < aligned_size)
+                          return NULL;
+                +#endif
+                    }
+
+                    struct vkr_shm *shm = calloc(1, sizeof(*shm));
+                @@ -564,7 +577,7 @@ vkr_fix_export_info(struct vkr_device *dev,
+                       return VK_SUCCESS;
+                    }
+
+                -#ifdef __APPLE__
+                +#if defined(__APPLE__) || defined(_WIN32)
+                    if (physical_dev->EXT_external_memory_host)
+                       return vkr_fix_alloc_info_with_host_ptr_import(dev, alloc_info, local_info);
+                 #endif
+                @@ -668,7 +681,19 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                    };
+                    void *prev_of_res_info = vkr_find_prev_struct(
+                       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+                -   if (prev_of_res_info) {
+                +   uint32_t yvm_res_id = 0;
+                +#ifdef _WIN32
+                +   if (prev_of_res_info && physical_dev->yvm_fake_dma_buf) {
+                +      /* yvm: importacao de buffer de janela vira alocacao comum; a ligacao com o recurso fica anotada */
+                +      const VkImportMemoryResourceInfoMESA *yri = vkr_pnext_get_next(prev_of_res_info);
+                +      struct vkr_resource *yres = vkr_context_get_resource(ctx, yri->resourceId);
+                +      if (yres && yres->fd_type == VIRGL_RESOURCE_FD_SHM) {
+                +         yvm_res_id = yri->resourceId;
+                +         vkr_pnext_set_next(prev_of_res_info, (void *)yri->pNext);
+                +      }
+                +   }
+                +#endif
+                +   if (prev_of_res_info && !yvm_res_id) {
+                       /* translate VkImportMemoryResourceInfoMESA into import info in place */
+                       if (!vkr_fix_import_info(ctx, dev, alloc_info, prev_of_res_info, &blob_info)) {
+                          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                @@ -732,6 +757,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                    mem->ahb = blob_info.ahb.buffer;
+                    mem->allocation_size = alloc_info->allocationSize;
+                    mem->memory_type_index = alloc_info->memoryTypeIndex;
+                +   mem->yvm_res_id = yvm_res_id;
+                 }
+
+                 static void
+                @@ -817,6 +843,15 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+                    }
+                    case VIRGL_RESOURCE_FD_SHM: {
+                       const struct vkr_physical_device *physical_dev = dev->physical_device;
+                +#ifdef _WIN32
+                +      if (physical_dev->yvm_fake_dma_buf) {
+                +         /* yvm: o buffer de janela fica em memoria comum da placa (copiada para a tela depois): qualquer tipo serve */
+                +         args->pMemoryResourceProperties->memoryTypeBits =
+                +            (uint32_t)((1ull << physical_dev->memory_properties.memoryTypeCount) - 1);
+                +         args->ret = VK_SUCCESS;
+                +         return;
+                +      }
+                +#endif
+                       if (!physical_dev->EXT_external_memory_host) {
+                          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                          return;
+                diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+                index f791a19..9c67d06 100644
+                --- a/src/venus/vkr_device_memory.h
+                +++ b/src/venus/vkr_device_memory.h
+                @@ -37,6 +37,9 @@ struct vkr_device_memory {
+                    uint32_t memory_type_index;
+
+                    bool exported;
+                +
+                +   /* yvm: recurso (buffer de janela) que o convidado importou nesta memoria; 0 = nenhum */
+                +   uint32_t yvm_res_id;
+                 };
+                 VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+
+                diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+                index e1dee8e..8f03da7 100644
+                --- a/src/venus/vkr_image.c
+                +++ b/src/venus/vkr_image.c
+                @@ -8,10 +8,346 @@
+                 #include "vkr_image_gen.h"
+                 #include "vkr_physical_device.h"
+
+                +#include "vkr_device.h"
+                +#include "vkr_device_memory.h"
+                +#include "vkr_queue.h"
+                +
+                +/* yvm: apresentacao sem swapchain no host. O buffer de janela do convidado (recurso do virgl) fica ligado a uma imagem
+                + * comum na memoria da placa; quando a placa de video do Vm vai mostrar o recurso, yvm_present_read copia a imagem para
+                + * a memoria do processo (uma copia imagem->buffer na fila do proprio dispositivo).
+                + */
+                +#define YVM_PRESENT_MAX 256
+                +#define YVM_PRESENT_DEVS 16
+                +struct yvm_present_img {
+                +   struct vkr_device *dev;
+                +   struct vkr_image *img;
+                +   uint32_t res_id;
+                +   int dirty;   /* entregue (QueueSubmit com a barreira de entrega) e ainda nao copiada */
+                +   int marks;   /* 0 = o convidado nunca entregou por barreira: copia sempre */
+                +};
+                +struct yvm_present_dev {
+                +   struct vkr_device *dev;
+                +   VkCommandPool pool;
+                +   VkCommandBuffer cmd;
+                +   VkFence fence;
+                +   VkBuffer buf;
+                +   VkDeviceMemory mem;
+                +   VkDeviceSize size;
+                +   void *map;
+                +};
+                +static struct yvm_present_img yvm_imgs[YVM_PRESENT_MAX];
+                +static struct yvm_present_dev yvm_devs[YVM_PRESENT_DEVS];
+                +static mtx_t yvm_present_mtx;
+                +static once_flag yvm_present_once = ONCE_FLAG_INIT;
+                +static void
+                +yvm_present_init_once(void)
+                +{
+                +   mtx_init(&yvm_present_mtx, mtx_plain);
+                +}
+                +
+                +void
+                +yvm_present_register(struct vkr_device *dev, struct vkr_image *img, uint32_t res_id)
+                +{
+                +   call_once(&yvm_present_once, yvm_present_init_once);
+                +   mtx_lock(&yvm_present_mtx);
+                +   int slot = -1;
+                +   for (int i = 0; i < YVM_PRESENT_MAX; i++) {
+                +      if (yvm_imgs[i].img == img) {
+                +         slot = i;
+                +         break;
+                +      }
+                +      if (!yvm_imgs[i].img && slot < 0)
+                +         slot = i;
+                +   }
+                +   if (slot >= 0)
+                +      yvm_imgs[slot] = (struct yvm_present_img){ .dev = dev, .img = img, .res_id = res_id };
+                +   mtx_unlock(&yvm_present_mtx);
+                +   if (getenv("YVM_VKTRACE"))
+                +      vkr_log("yvm: imagem %ux%u ligada ao recurso %u (vaga %d)", img->yvm_w, img->yvm_h, res_id, slot);
+                +}
+                +
+                +/* QueueSubmit de um buffer que entrega a imagem: ha quadro novo para mostrar */
+                +void
+                +yvm_present_mark(void *img)
+                +{
+                +   call_once(&yvm_present_once, yvm_present_init_once);
+                +   mtx_lock(&yvm_present_mtx);
+                +   for (int i = 0; i < YVM_PRESENT_MAX; i++)
+                +      if (yvm_imgs[i].img == img) {
+                +         yvm_imgs[i].dirty = 1;
+                +         yvm_imgs[i].marks = 1;
+                +      }
+                +   mtx_unlock(&yvm_present_mtx);
+                +}
+                +
+                +void
+                +yvm_present_image_gone(struct vkr_image *img)
+                +{
+                +   if (!img)
+                +      return;
+                +   call_once(&yvm_present_once, yvm_present_init_once);
+                +   mtx_lock(&yvm_present_mtx);
+                +   for (int i = 0; i < YVM_PRESENT_MAX; i++)
+                +      if (yvm_imgs[i].img == img)
+                +         yvm_imgs[i] = (struct yvm_present_img){ 0 };
+                +   mtx_unlock(&yvm_present_mtx);
+                +}
+                +
+                +static void
+                +yvm_present_dev_free_buf(struct yvm_present_dev *d)
+                +{
+                +   struct vn_device_proc_table *vk = &d->dev->proc_table;
+                +   VkDevice device = d->dev->base.handle.device;
+                +   if (d->map)
+                +      vk->UnmapMemory(device, d->mem);
+                +   if (d->buf)
+                +      vk->DestroyBuffer(device, d->buf, NULL);
+                +   if (d->mem)
+                +      vk->FreeMemory(device, d->mem, NULL);
+                +   d->map = NULL;
+                +   d->buf = VK_NULL_HANDLE;
+                +   d->mem = VK_NULL_HANDLE;
+                +   d->size = 0;
+                +}
+                +
+                +void
+                +yvm_present_device_gone(struct vkr_device *dev)
+                +{
+                +   call_once(&yvm_present_once, yvm_present_init_once);
+                +   mtx_lock(&yvm_present_mtx);
+                +   for (int i = 0; i < YVM_PRESENT_MAX; i++)
+                +      if (yvm_imgs[i].dev == dev)
+                +         yvm_imgs[i] = (struct yvm_present_img){ 0 };
+                +   for (int i = 0; i < YVM_PRESENT_DEVS; i++) {
+                +      struct yvm_present_dev *d = &yvm_devs[i];
+                +      if (d->dev != dev)
+                +         continue;
+                +      struct vn_device_proc_table *vk = &dev->proc_table;
+                +      VkDevice device = dev->base.handle.device;
+                +      vk->DeviceWaitIdle(device);
+                +      yvm_present_dev_free_buf(d);
+                +      if (d->fence)
+                +         vk->DestroyFence(device, d->fence, NULL);
+                +      if (d->pool)
+                +         vk->DestroyCommandPool(device, d->pool, NULL);
+                +      *d = (struct yvm_present_dev){ 0 };
+                +   }
+                +   mtx_unlock(&yvm_present_mtx);
+                +}
+                +
+                +static struct yvm_present_dev *
+                +yvm_present_dev_get(struct vkr_device *dev, struct vkr_queue *queue, VkDeviceSize need)
+                +{
+                +   struct vn_device_proc_table *vk = &dev->proc_table;
+                +   VkDevice device = dev->base.handle.device;
+                +   struct yvm_present_dev *d = NULL;
+                +   for (int i = 0; i < YVM_PRESENT_DEVS; i++) {
+                +      if (yvm_devs[i].dev == dev) {
+                +         d = &yvm_devs[i];
+                +         break;
+                +      }
+                +      if (!yvm_devs[i].dev && !d)
+                +         d = &yvm_devs[i];
+                +   }
+                +   if (!d)
+                +      return NULL;
+                +   if (!d->dev) {
+                +      const VkCommandPoolCreateInfo pi = {
+                +         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                +         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                +         .queueFamilyIndex = queue->family,
+                +      };
+                +      VkCommandPool pool = VK_NULL_HANDLE;
+                +      if (vk->CreateCommandPool(device, &pi, NULL, &pool) != VK_SUCCESS)
+                +         return NULL;
+                +      const VkCommandBufferAllocateInfo ai = {
+                +         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                +         .commandPool = pool,
+                +         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                +         .commandBufferCount = 1,
+                +      };
+                +      VkCommandBuffer cmd = VK_NULL_HANDLE;
+                +      const VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+                +      VkFence fence = VK_NULL_HANDLE;
+                +      if (vk->AllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS ||
+                +          vk->CreateFence(device, &fi, NULL, &fence) != VK_SUCCESS) {
+                +         vk->DestroyCommandPool(device, pool, NULL);
+                +         return NULL;
+                +      }
+                +      *d = (struct yvm_present_dev){ .dev = dev, .pool = pool, .cmd = cmd, .fence = fence };
+                +   }
+                +   if (d->size < need) {
+                +      yvm_present_dev_free_buf(d);
+                +      const VkBufferCreateInfo bi = {
+                +         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                +         .size = need,
+                +         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                +         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                +      };
+                +      if (vk->CreateBuffer(device, &bi, NULL, &d->buf) != VK_SUCCESS)
+                +         return NULL;
+                +      VkMemoryRequirements mr;
+                +      vk->GetBufferMemoryRequirements(device, d->buf, &mr);
+                +      const VkPhysicalDeviceMemoryProperties *mp = &dev->physical_device->memory_properties;
+                +      const VkMemoryPropertyFlags want[2] = {
+                +         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                +         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                +      };
+                +      int type = -1;
+                +      for (int w = 0; w < 2 && type < 0; w++)
+                +         for (uint32_t t = 0; t < mp->memoryTypeCount; t++)
+                +            if ((mr.memoryTypeBits & (1u << t)) && (mp->memoryTypes[t].propertyFlags & want[w]) == want[w]) {
+                +               type = (int)t;
+                +               break;
+                +            }
+                +      const VkMemoryAllocateInfo mi = {
+                +         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                +         .allocationSize = mr.size,
+                +         .memoryTypeIndex = (uint32_t)type,
+                +      };
+                +      if (type < 0 || vk->AllocateMemory(device, &mi, NULL, &d->mem) != VK_SUCCESS ||
+                +          vk->BindBufferMemory(device, d->buf, d->mem, 0) != VK_SUCCESS ||
+                +          vk->MapMemory(device, d->mem, 0, VK_WHOLE_SIZE, 0, &d->map) != VK_SUCCESS) {
+                +         yvm_present_dev_free_buf(d);
+                +         return NULL;
+                +      }
+                +      d->size = need;
+                +   }
+                +   return d;
+                +}
+                +
+                +/* copia a imagem ligada ao recurso para dst (RGBA de 4 bytes, linhas coladas). 1 = copiou; 0 = nao ha imagem; <0 = erro */
+                +int
+                +yvm_present_read(uint32_t res_id, void *dst, uint64_t dst_size)
+                +{
+                +   call_once(&yvm_present_once, yvm_present_init_once);
+                +   int ret = 0;
+                +   mtx_lock(&yvm_present_mtx);
+                +   struct yvm_present_img *e = NULL;
+                +   for (int i = 0; i < YVM_PRESENT_MAX; i++)
+                +      if (yvm_imgs[i].img && yvm_imgs[i].res_id == res_id)
+                +         e = &yvm_imgs[i];
+                +   if (!e || !e->img->yvm_w || !e->img->yvm_h || list_is_empty(&e->dev->queues))
+                +      goto out;
+                +   if (e->marks && !e->dirty)
+                +      goto out;
+                +   e->dirty = 0;
+                +   struct vkr_device *dev = e->dev;
+                +   struct vn_device_proc_table *vk = &dev->proc_table;
+                +   VkDevice device = dev->base.handle.device;
+                +   struct vkr_queue *queue = list_first_entry(&dev->queues, struct vkr_queue, base.track_head);
+                +   const VkDeviceSize need = (VkDeviceSize)e->img->yvm_w * e->img->yvm_h * 4;
+                +   ret = -1;
+                +   if (need > dst_size)
+                +      goto out;
+                +   struct yvm_present_dev *d = yvm_present_dev_get(dev, queue, need);
+                +   if (!d)
+                +      goto out;
+                +   const VkImage image = e->img->base.handle.image;
+                +   const int lay = e->img->yvm_layout;
+                +   const bool move = lay > 0 && lay != VK_IMAGE_LAYOUT_GENERAL && lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                +   const VkImageLayout src_layout =
+                +      lay == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || move ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                +   const VkCommandBufferBeginInfo bi = {
+                +      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                +      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                +   };
+                +   if (vk->BeginCommandBuffer(d->cmd, &bi) != VK_SUCCESS)
+                +      goto out;
+                +   VkImageMemoryBarrier b = {
+                +      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                +      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                +      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                +      .oldLayout = (VkImageLayout)lay,
+                +      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                +      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                +      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                +      .image = image,
+                +      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+                +   };
+                +   if (move)
+                +      vk->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                +                             NULL, 1, &b);
+                +   const VkBufferImageCopy region = {
+                +      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                +      .imageExtent = { e->img->yvm_w, e->img->yvm_h, 1 },
+                +   };
+                +   vk->CmdCopyImageToBuffer(d->cmd, image, src_layout, d->buf, 1, &region);
+                +   if (move) {
+                +      b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                +      b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                +      b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                +      b.newLayout = (VkImageLayout)lay;
+                +      vk->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
+                +                             NULL, 1, &b);
+                +   }
+                +   if (vk->EndCommandBuffer(d->cmd) != VK_SUCCESS)
+                +      goto out;
+                +   vk->ResetFences(device, 1, &d->fence);
+                +   const VkSubmitInfo si = {
+                +      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                +      .commandBufferCount = 1,
+                +      .pCommandBuffers = &d->cmd,
+                +   };
+                +   mtx_lock(&queue->vk_mutex);
+                +   VkResult r = vk->QueueSubmit(queue->base.handle.queue, 1, &si, d->fence);
+                +   mtx_unlock(&queue->vk_mutex);
+                +   if (r != VK_SUCCESS) {
+                +      ret = -2;
+                +      goto out;
+                +   }
+                +   if (vk->WaitForFences(device, 1, &d->fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) {
+                +      ret = -3;
+                +      goto out;
+                +   }
+                +   memcpy(dst, d->map, (size_t)need);
+                +   ret = 1;
+                +out:
+                +   mtx_unlock(&yvm_present_mtx);
+                +   return ret;
+                +}
+                +#ifdef _WIN32
+                +/* yvm: modificador DRM e dma_buf sao emulados (vkr_physical_device_init_extensions): a imagem vira LINEAR comum, que
+                + * recebe memoria compartilhada importada por ponteiro. O unico modificador anunciado e o LINEAR.
+                + */
+                +static void
+                +yvm_fix_image_create_info(const VkImageCreateInfo *const_ci)
+                +{
+                +   VkImageCreateInfo *ci = (VkImageCreateInfo *)const_ci;
+                +   if (!ci)
+                +      return;
+                +   VkBaseOutStructure *prev = (void *)ci;
+                +   while (prev->pNext) {
+                +      VkBaseOutStructure *s = prev->pNext;
+                +      if (s->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
+                +          s->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT) {
+                +         prev->pNext = s->pNext;
+                +         continue;
+                +      }
+                +      if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+                +         VkExternalMemoryImageCreateInfo *e = (void *)s;
+                +         e->handleTypes &= ~(VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                +         if (!e->handleTypes) {
+                +            prev->pNext = s->pNext;
+                +            continue;
+                +         }
+                +      }
+                +      prev = s;
+                +   }
+                +   if (ci->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+                +      ci->tiling = VK_IMAGE_TILING_OPTIMAL;
+                +}
+                +#else
+                +#define yvm_fix_image_create_info(ci) ((void)(ci))
+                +#endif
+                +
+                 static void
+                 vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                                            struct vn_command_vkCreateImage *args)
+                 {
+                +   if (getenv("YVM_VKTRACE")) vkr_log("yvm: CreateImage fmt=%d %ux%u uso=0x%x tiling=%d flags=0x%x", args->pCreateInfo->format, args->pCreateInfo->extent.width, args->pCreateInfo->extent.height, args->pCreateInfo->usage, args->pCreateInfo->tiling, args->pCreateInfo->flags);
+                +   yvm_fix_image_create_info(args->pCreateInfo);
+                +
+                    /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
+                     * good.  If it is not chained, we might still bind an external memory to
+                     * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+                @@ -31,13 +367,21 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                     * situation because the app does not consider the memory external.
+                     */
+
+                -   vkr_image_create_and_add(dispatch->data, args);
+                +   const uint32_t yw = args->pCreateInfo->extent.width, yh = args->pCreateInfo->extent.height;
+                +   struct vkr_image *yimg = vkr_image_create_and_add(dispatch->data, args);
+                +   if (getenv("YVM_VKTRACE")) vkr_log("yvm: CreateImage -> %d (%s)", (int)args->ret, yimg ? "ok" : "falhou");
+                +   if (yimg) {
+                +      yimg->yvm_w = yw;
+                +      yimg->yvm_h = yh;
+                +      yimg->yvm_layout = -1;
+                +   }
+                 }
+
+                 static void
+                 vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+                                             struct vn_command_vkDestroyImage *args)
+                 {
+                +   yvm_present_image_gone(vkr_image_from_handle(args->image));
+                    vkr_image_destroy_and_remove(dispatch->data, args);
+                 }
+
+                @@ -105,9 +449,13 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
+                    struct vkr_device *dev = vkr_device_from_handle(args->device);
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                +   struct vkr_image *yimg = vkr_image_from_handle(args->image);
+                +   struct vkr_device_memory *ymem = vkr_device_memory_from_handle(args->memory);
+                    vn_replace_vkBindImageMemory_args_handle(args);
+                    args->ret =
+                       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+                +   if (args->ret == VK_SUCCESS && yimg && ymem && ymem->yvm_res_id)
+                +      yvm_present_register(dev, yimg, ymem->yvm_res_id);
+                 }
+
+                 static void
+                @@ -117,8 +465,20 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
+                    struct vkr_device *dev = vkr_device_from_handle(args->device);
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                +   struct vkr_image *yimg[8] = { 0 };
+                +   uint32_t yres[8] = { 0 };
+                +   for (uint32_t yi = 0; yi < args->bindInfoCount && yi < 8; yi++) {
+                +      struct vkr_device_memory *ymem = vkr_device_memory_from_handle(args->pBindInfos[yi].memory);
+                +      if (ymem && ymem->yvm_res_id) {
+                +         yimg[yi] = vkr_image_from_handle(args->pBindInfos[yi].image);
+                +         yres[yi] = ymem->yvm_res_id;
+                +      }
+                +   }
+                    vn_replace_vkBindImageMemory2_args_handle(args);
+                    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+                +   for (uint32_t yi = 0; args->ret == VK_SUCCESS && yi < 8; yi++)
+                +      if (yimg[yi])
+                +         yvm_present_register(dev, yimg[yi], yres[yi]);
+                 }
+
+                 static void
+                @@ -129,6 +489,18 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+                    struct vkr_device *dev = vkr_device_from_handle(args->device);
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                +#ifdef _WIN32
+                +   if (args->pSubresource->aspectMask & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT) {
+                +      /* yvm: imagem de janela (modificador emulado): a disposicao que o convidado ve e a do buffer do gralloc */
+                +      struct vkr_image *yimg = vkr_image_from_handle(args->image);
+                +      args->pLayout->offset = 0;
+                +      args->pLayout->rowPitch = (VkDeviceSize)(yimg ? yimg->yvm_w : 0) * 4;
+                +      args->pLayout->size = args->pLayout->rowPitch * (yimg ? yimg->yvm_h : 0);
+                +      args->pLayout->arrayPitch = args->pLayout->size;
+                +      args->pLayout->depthPitch = args->pLayout->size;
+                +      return;
+                +   }
+                +#endif
+                    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+                    vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+                                                  args->pLayout);
+                @@ -156,6 +528,7 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
+                +   yvm_fix_image_create_info(args->pInfo->pCreateInfo);
+                    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
+                 }
+
+                @@ -168,6 +541,13 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
+                +#ifdef _WIN32
+                +   if (dev->physical_device->yvm_fake_dma_buf) {
+                +      args->pProperties->drmFormatModifier = 0;
+                +      args->ret = VK_SUCCESS;
+                +      return;
+                +   }
+                +#endif
+                    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                                           args->pProperties);
+                 }
+                @@ -225,6 +605,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+                +   yvm_fix_image_create_info(args->pInfo->pCreateInfo);
+                    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                                         args->pMemoryRequirements);
+                    vkr_physical_device_mem_type_spoof(
+                @@ -241,6 +622,7 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+                    struct vn_device_proc_table *vk = &dev->proc_table;
+
+                    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
+                +   yvm_fix_image_create_info(args->pInfo->pCreateInfo);
+                    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
+                                                               args->pSparseMemoryRequirementCount,
+                                                               args->pSparseMemoryRequirements);
+                diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+                index 70a9800..fbc4b8a 100644
+                --- a/src/venus/vkr_image.h
+                +++ b/src/venus/vkr_image.h
+                @@ -10,7 +10,16 @@
+
+                 struct vkr_image {
+                    struct vkr_object base;
+                +   /* yvm: imagem de janela (ver yvm_present_* em vkr_image.c) */
+                +   uint32_t yvm_w, yvm_h;
+                +   int yvm_layout;
+                 };
+                +
+                +struct vkr_device;
+                +void yvm_present_register(struct vkr_device *dev, struct vkr_image *img, uint32_t res_id);
+                +void yvm_present_image_gone(struct vkr_image *img);
+                +void yvm_present_mark(void *img);
+                +void yvm_present_device_gone(struct vkr_device *dev);
+                 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+
+                 struct vkr_image_view {
+                diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+                index 7a2ab7e..e71bb6c 100644
+                --- a/src/venus/vkr_physical_device.c
+                +++ b/src/venus/vkr_physical_device.c
+                @@ -366,7 +366,7 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+                    physical_dev->udmabuf_dev_fd = -1;
+                    const uint32_t mappable_flags = VKR_DEBUG_UDMABUF | VKR_DEBUG_GBM | VKR_DEBUG_HOST_PTR;
+                    if (likely(!(vkr_debug_flags & mappable_flags))) {
+                -#if defined(__ANDROID__) || defined(__APPLE__)
+                +#if defined(__ANDROID__) || defined(__APPLE__) || defined(_WIN32)
+                       /* prefer shm alloc with host ptr import */
+                       physical_dev->use_host_ptr_import = physical_dev->EXT_external_memory_host &&
+                                                           vkr_physical_device_is_shm_alloc_supported();
+                @@ -521,6 +521,42 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+                       }
+                    }
+
+                +#ifdef _WIN32
+                +   /* yvm: o venus do Android so oferece buffers de janela (AHB / swapchain) se o host anunciar dma_buf + modificador
+                +    * DRM + fila estrangeira. No Windows nenhuma existe: sao emuladas aqui (imagem LINEAR sobre memoria compartilhada
+                +    * importada por ponteiro; ver yvm_fix_image_create_info). Os campos EXT_* continuam falsos: o driver real nao as recebe.
+                +    */
+                +   if (physical_dev->EXT_external_memory_host && !physical_dev->EXT_external_memory_dma_buf) {
+                +      static const char *const fake[] = {
+                +         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                +         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+                +         VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+                +         VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
+                +         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+                +      };
+                +      VkExtensionProperties *new_exts = realloc(exts, sizeof(*exts) * (advertised_count + 5));
+                +      if (new_exts) {
+                +         exts = new_exts;
+                +         for (uint32_t f = 0; f < 5; f++) {
+                +            bool found = false;
+                +            for (uint32_t i = 0; i < advertised_count; i++)
+                +               if (!strcmp(exts[i].extensionName, fake[f]))
+                +                  found = true;
+                +            if (found)
+                +               continue;
+                +            memset(&exts[advertised_count], 0, sizeof(*exts));
+                +            strcpy(exts[advertised_count].extensionName, fake[f]);
+                +            exts[advertised_count].specVersion = vkr_extension_get_spec_version(fake[f]);
+                +            if (!exts[advertised_count].specVersion)
+                +               exts[advertised_count].specVersion = 1;
+                +            advertised_count++;
+                +         }
+                +         physical_dev->yvm_fake_dma_buf = true;
+                +         vkr_log("yvm: dma_buf/modificador/fila estrangeira emulados (%u extensoes anunciadas)", advertised_count);
+                +      }
+                +   }
+                +#endif
+                +
+                    physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);
+                    physical_dev->extension_count = advertised_count;
+                 }
+                @@ -735,6 +771,7 @@ vkr_dispatch_vkEnumerateDeviceExtensionProperties(
+                       return;
+                    }
+
+                +   vkr_log("yvm: convidado listou extensoes do dispositivo (%u, emuladas=%d)", physical_dev->extension_count, (int)physical_dev->yvm_fake_dma_buf);
+                    if (!args->pProperties) {
+                       *args->pPropertyCount = physical_dev->extension_count;
+                       args->ret = VK_SUCCESS;
+                @@ -921,6 +958,33 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+                    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
+                    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                                           args->pFormatProperties);
+                +
+                +   if (physical_dev->yvm_fake_dma_buf) {
+                +      /* yvm: unico modificador = DRM_FORMAT_MOD_LINEAR (0), 1 plano, com os recursos da imagem LINEAR do host */
+                +      const VkFormatFeatureFlags lin =
+                +         (uint32_t)args->format < 1000000000u
+                +            ? args->pFormatProperties->formatProperties.optimalTilingFeatures
+                +            : 0;
+                +      for (VkBaseOutStructure *s = args->pFormatProperties->pNext; s; s = s->pNext) {
+                +         if (s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT) {
+                +            VkDrmFormatModifierPropertiesListEXT *l = (void *)s;
+                +            if (lin && l->pDrmFormatModifierProperties && l->drmFormatModifierCount >= 1) {
+                +               l->pDrmFormatModifierProperties[0].drmFormatModifier = 0;
+                +               l->pDrmFormatModifierProperties[0].drmFormatModifierPlaneCount = 1;
+                +               l->pDrmFormatModifierProperties[0].drmFormatModifierTilingFeatures = lin;
+                +            }
+                +            l->drmFormatModifierCount = lin ? 1 : 0;
+                +         } else if (s->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT) {
+                +            VkDrmFormatModifierPropertiesList2EXT *l = (void *)s;
+                +            if (lin && l->pDrmFormatModifierProperties && l->drmFormatModifierCount >= 1) {
+                +               l->pDrmFormatModifierProperties[0].drmFormatModifier = 0;
+                +               l->pDrmFormatModifierProperties[0].drmFormatModifierPlaneCount = 1;
+                +               l->pDrmFormatModifierProperties[0].drmFormatModifierTilingFeatures = lin;
+                +            }
+                +            l->drmFormatModifierCount = lin ? 1 : 0;
+                +         }
+                +      }
+                +   }
+                 }
+
+                 static void
+                @@ -933,8 +997,46 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+                    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
+                    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+                +
+                +   bool yvm_dma_buf = false;
+                +   if (physical_dev->yvm_fake_dma_buf) {
+                +      /* yvm: modificador DRM -> imagem LINEAR; memoria dma_buf -> respondida aqui (importada por ponteiro) */
+                +      VkPhysicalDeviceImageFormatInfo2 *info = (void *)args->pImageFormatInfo;
+                +      VkBaseOutStructure *prev = (void *)info;
+                +      while (prev->pNext) {
+                +         VkBaseOutStructure *s = prev->pNext;
+                +         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT) {
+                +            prev->pNext = s->pNext;
+                +            continue;
+                +         }
+                +         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO &&
+                +             ((VkPhysicalDeviceExternalImageFormatInfo *)s)->handleType ==
+                +                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+                +            yvm_dma_buf = true;
+                +            prev->pNext = s->pNext;
+                +            continue;
+                +         }
+                +         prev = s;
+                +      }
+                +      if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+                +         info->tiling = VK_IMAGE_TILING_OPTIMAL;
+                +   }
+                +
+                    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+                       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+                +
+                +   if (yvm_dma_buf && args->ret == VK_SUCCESS) {
+                +      for (VkBaseOutStructure *s = args->pImageFormatProperties->pNext; s; s = s->pNext) {
+                +         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+                +            VkExternalMemoryProperties *p =
+                +               &((VkExternalImageFormatProperties *)s)->externalMemoryProperties;
+                +            p->externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                +                                        VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+                +            p->exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                +            p->compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                +         }
+                +      }
+                +   }
+                 }
+
+                 static void
+                @@ -961,6 +1063,15 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+                    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
+                    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+                +   if (physical_dev->yvm_fake_dma_buf &&
+                +       args->pExternalBufferInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+                +      VkExternalMemoryProperties *p = &args->pExternalBufferProperties->externalMemoryProperties;
+                +      p->externalMemoryFeatures =
+                +         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+                +      p->exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                +      p->compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                +      return;
+                +   }
+                    vk->GetPhysicalDeviceExternalBufferProperties(
+                       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
+                 }
+                @@ -975,6 +1086,17 @@ vkr_dispatch_vkGetPhysicalDeviceExternalSemaphoreProperties(
+                    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
+                    vn_replace_vkGetPhysicalDeviceExternalSemaphoreProperties_args_handle(args);
+                +   if (physical_dev->yvm_fake_dma_buf && args->pExternalSemaphoreInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+                +      /* yvm: sync_fd emulado (so semaforo binario; ver vkr_queue.c) */
+                +      const VkSemaphoreTypeCreateInfo *yt = NULL;
+                +      for (const VkBaseInStructure *s = args->pExternalSemaphoreInfo->pNext; s; s = s->pNext)
+                +         if (s->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) yt = (const void *)s;
+                +      const bool bin = !yt || yt->semaphoreType == VK_SEMAPHORE_TYPE_BINARY;
+                +      args->pExternalSemaphoreProperties->exportFromImportedHandleTypes = bin ? VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT : 0;
+                +      args->pExternalSemaphoreProperties->compatibleHandleTypes = bin ? VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT : 0;
+                +      args->pExternalSemaphoreProperties->externalSemaphoreFeatures = bin ? VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT : 0;
+                +      return;
+                +   }
+                    vk->GetPhysicalDeviceExternalSemaphoreProperties(args->physicalDevice,
+                                                                     args->pExternalSemaphoreInfo,
+                                                                     args->pExternalSemaphoreProperties);
+                @@ -990,6 +1112,12 @@ vkr_dispatch_vkGetPhysicalDeviceExternalFenceProperties(
+                    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
+                    vn_replace_vkGetPhysicalDeviceExternalFenceProperties_args_handle(args);
+                +   if (physical_dev->yvm_fake_dma_buf && args->pExternalFenceInfo->handleType == VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT) {
+                +      args->pExternalFenceProperties->exportFromImportedHandleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+                +      args->pExternalFenceProperties->compatibleHandleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+                +      args->pExternalFenceProperties->externalFenceFeatures = VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+                +      return;
+                +   }
+                    vk->GetPhysicalDeviceExternalFenceProperties(
+                       args->physicalDevice, args->pExternalFenceInfo, args->pExternalFenceProperties);
+                 }
+                diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+                index 6b7330f..eda4094 100644
+                --- a/src/venus/vkr_physical_device.h
+                +++ b/src/venus/vkr_physical_device.h
+                @@ -40,6 +40,7 @@ struct vkr_physical_device {
+                    bool is_dma_buf_fd_export_supported;
+                    bool is_opaque_fd_export_supported;
+                    bool use_host_ptr_import;
+                +   bool yvm_fake_dma_buf; /* yvm: dma_buf / modificador DRM / fila estrangeira emulados (Windows) */
+                    void *gbm_device;
+                    int udmabuf_dev_fd;
+
+                diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+                index e6b815e..f6cf30a 100644
+                --- a/src/venus/vkr_queue.c
+                +++ b/src/venus/vkr_queue.c
+                @@ -10,6 +10,8 @@
+                 #include "vkr_context.h"
+                 #include "vkr_physical_device.h"
+                 #include "vkr_queue_gen.h"
+                +#include "vkr_command_buffer.h"
+                +#include "vkr_image.h"
+
+                 static struct vkr_queue_sync *
+                 vkr_device_alloc_queue_sync(struct vkr_device *dev,
+                @@ -367,7 +369,18 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+                    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+                    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
+                +#ifdef _WIN32
+                +   for (uint32_t yi = 0; yi < args->submitCount; yi++)
+                +      for (uint32_t yj = 0; yj < args->pSubmits[yi].commandBufferCount; yj++) {
+                +         struct vkr_command_buffer *ycb = vkr_command_buffer_from_handle(args->pSubmits[yi].pCommandBuffers[yj]);
+                +         for (uint32_t yk = 0; ycb && yk < ycb->yvm_nrel; yk++)
+                +            yvm_present_mark(ycb->yvm_rel[yk]);
+                +      }
+                +#endif
+                    vn_replace_vkQueueSubmit_args_handle(args);
+                +#ifdef _WIN32
+                +   { extern volatile long long yvm_queue_epoch; yvm_queue_epoch++; }
+                +#endif
+
+                    mtx_lock(&queue->vk_mutex);
+                    args->ret =
+                @@ -408,7 +421,18 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+                    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+                    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
+                +#ifdef _WIN32
+                +   for (uint32_t yi = 0; yi < args->submitCount; yi++)
+                +      for (uint32_t yj = 0; yj < args->pSubmits[yi].commandBufferInfoCount; yj++) {
+                +         struct vkr_command_buffer *ycb = vkr_command_buffer_from_handle(args->pSubmits[yi].pCommandBufferInfos[yj].commandBuffer);
+                +         for (uint32_t yk = 0; ycb && yk < ycb->yvm_nrel; yk++)
+                +            yvm_present_mark(ycb->yvm_rel[yk]);
+                +      }
+                +#endif
+                    vn_replace_vkQueueSubmit2_args_handle(args);
+                +#ifdef _WIN32
+                +   { extern volatile long long yvm_queue_epoch; yvm_queue_epoch++; }
+                +#endif
+
+                    mtx_lock(&queue->vk_mutex);
+                    args->ret =
+                @@ -420,6 +444,12 @@ static void
+                 vkr_dispatch_vkCreateFence(struct vn_dispatch_context *dispatch,
+                                            struct vn_command_vkCreateFence *args)
+                 {
+                +#ifdef _WIN32
+                +   /* yvm: sync_fd e emulado; o driver real nao conhece a exportacao */
+                +   for (VkBaseOutStructure *yp = (void *)args->pCreateInfo; yp && yp->pNext;) {
+                +      if (yp->pNext->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO) yp->pNext = yp->pNext->pNext; else yp = yp->pNext;
+                +   }
+                +#endif
+                    vkr_fence_create_and_add(dispatch->data, args);
+                 }
+
+                @@ -477,6 +507,13 @@ vkr_dispatch_vkResetFenceResourceMESA(struct vn_dispatch_context *dispatch,
+                    int fd = -1;
+
+                    vn_replace_vkResetFenceResourceMESA_args_handle(args);
+                +#ifdef _WIN32
+                +   /* yvm: exportar sync_fd de uma cerca = esperar o trabalho e deixa-la de novo sem sinal */
+                +   (void)fd; (void)ctx;
+                +   vk->WaitForFences(args->device, 1, &args->fence, VK_TRUE, 3000000000ull);
+                +   vk->ResetFences(args->device, 1, &args->fence);
+                +   return;
+                +#endif
+
+                    const VkFenceGetFdInfoKHR info = {
+                       .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
+                @@ -497,6 +534,12 @@ static void
+                 vkr_dispatch_vkCreateSemaphore(struct vn_dispatch_context *dispatch,
+                                                struct vn_command_vkCreateSemaphore *args)
+                 {
+                +#ifdef _WIN32
+                +   /* yvm: sync_fd e emulado; o driver real nao conhece a exportacao */
+                +   for (VkBaseOutStructure *yp = (void *)args->pCreateInfo; yp && yp->pNext;) {
+                +      if (yp->pNext->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) yp->pNext = yp->pNext->pNext; else yp = yp->pNext;
+                +   }
+                +#endif
+                    vkr_semaphore_create_and_add(dispatch->data, args);
+                 }
+
+                @@ -554,6 +597,20 @@ vkr_dispatch_vkWaitSemaphoreResourceMESA(
+                    int fd = -1;
+
+                    vn_replace_vkWaitSemaphoreResourceMESA_args_handle(args);
+                +#ifdef _WIN32
+                +   {  /* yvm: exportar sync_fd de um semaforo = consumir o sinal dele (envio vazio que espera o semaforo) */
+                +      (void)fd;
+                +   struct vkr_queue *yq = list_is_empty(&dev->queues) ? NULL : list_first_entry(&dev->queues, struct vkr_queue, base.track_head);
+                +      if (!yq) { vkr_context_set_fatal(ctx); return; }
+                +      const VkPipelineStageFlags ys = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                +      const VkSubmitInfo yi = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &args->semaphore, .pWaitDstStageMask = &ys };
+                +      mtx_lock(&yq->vk_mutex);
+                +      VkResult yr = vk->QueueSubmit(yq->base.handle.queue, 1, &yi, VK_NULL_HANDLE);
+                +      mtx_unlock(&yq->vk_mutex);
+                +      if (yr != VK_SUCCESS) vkr_context_set_fatal(ctx);
+                +      return;
+                +   }
+                +#endif
+
+                    const VkSemaphoreGetFdInfoKHR info = {
+                       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+                @@ -586,6 +643,18 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
+
+                    /* resourceId 0 is for importing a signaled payload to sync_fd fence */
+                    assert(!res_info->resourceId);
+                +#ifdef _WIN32
+                +   {  /* yvm: importar sync_fd ja sinalizado = sinalizar o semaforo (envio vazio) */
+                +   struct vkr_queue *yq = list_is_empty(&dev->queues) ? NULL : list_first_entry(&dev->queues, struct vkr_queue, base.track_head);
+                +      if (!yq) { vkr_context_set_fatal(ctx); return; }
+                +      const VkSubmitInfo yi = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = 1, .pSignalSemaphores = &res_info->semaphore };
+                +      mtx_lock(&yq->vk_mutex);
+                +      VkResult yr = vk->QueueSubmit(yq->base.handle.queue, 1, &yi, VK_NULL_HANDLE);
+                +      mtx_unlock(&yq->vk_mutex);
+                +      if (yr != VK_SUCCESS) vkr_context_set_fatal(ctx);
+                +      return;
+                +   }
+                +#endif
+
+                    const VkImportSemaphoreFdInfoKHR import_info = {
+                       .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+                """;
+            case "native/vk/config.h": return """
+                // config.h do porte Windows do Venus (virglrenderer src/venus) usado pela yvmvk.dll. Feito a mao: o meson nao e usado.
+                #ifndef YVM_VK_CONFIG_H
+                #define YVM_VK_CONFIG_H
+                #define VERSION "yvm"
+                #define _GNU_SOURCE 1
+                #define HAVE___BUILTIN_BSWAP32 1
+                #define HAVE___BUILTIN_BSWAP64 1
+                #define HAVE___BUILTIN_CLZ 1
+                #define HAVE___BUILTIN_CLZLL 1
+                #define HAVE___BUILTIN_EXPECT 1
+                #define HAVE___BUILTIN_FFS 1
+                #define HAVE___BUILTIN_FFSLL 1
+                #define HAVE___BUILTIN_POPCOUNT 1
+                #define HAVE___BUILTIN_POPCOUNTLL 1
+                #define HAVE___BUILTIN_TYPES_COMPATIBLE_P 1
+                #define HAVE___BUILTIN_UNREACHABLE 1
+                #define HAVE_FUNC_ATTRIBUTE_CONST 1
+                #define HAVE_FUNC_ATTRIBUTE_FLATTEN 1
+                #define HAVE_FUNC_ATTRIBUTE_FORMAT 1
+                #define HAVE_FUNC_ATTRIBUTE_MALLOC 1
+                #define HAVE_FUNC_ATTRIBUTE_NORETURN 1
+                #define HAVE_FUNC_ATTRIBUTE_PACKED 1
+                #define HAVE_FUNC_ATTRIBUTE_PURE 1
+                #define HAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL 1
+                #define HAVE_FUNC_ATTRIBUTE_UNUSED 1
+                #define HAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT 1
+                #define HAVE_FUNC_ATTRIBUTE_WEAK 1
+                #define HAVE_TIMESPEC_GET 1
+                #define ENABLE_VENUS 1
+                #define ENABLE_VULKAN_DLOAD 1
+                #define ENABLE_RENDER_SERVER_WORKER_THREAD 1
+                #define UTIL_ARCH_LITTLE_ENDIAN 1
+                #define UTIL_ARCH_BIG_ENDIAN 0
+                #define PIPE_ARCH_X86_64 1
+                #endif
+                """;
+            case "native/vk/virgl-version.h": return """
+                #ifndef VIRGL_VERSION_H
+                #define VIRGL_VERSION_H
+                #define VIRGL_MAJOR_VERSION (1)
+                #define VIRGL_MINOR_VERSION (3)
+                #define VIRGL_MICRO_VERSION (0)
+                #define VIRGL_CHECK_VERSION(major,minor,micro) \\
+                  (VIRGL_MAJOR_VERSION > (major) || \\
+                   VIRGL_MAJOR_VERSION == (major) && VIRGL_MINOR_VERSION > (minor) || \\
+                   VIRGL_MAJOR_VERSION == (major) && VIRGL_MINOR_VERSION == (minor) && VIRGL_MICRO_VERSION >= (micro))
+                #endif
+                """;
+            case "native/vk/compat/yvm_posix.h": return """
+                // Incluido a forca (-include) em todo fonte do Venus: o que o codigo espera do POSIX e o Windows nao tem.
+                // "fd" de memoria compartilhada = numero >= YVM_FD_BASE que aponta para uma secao do Windows (CreateFileMapping); as
+                // funcoes abaixo ficam na yvmvk.c. Os fds comuns (da CRT) continuam indo para a CRT.
+                #ifndef YVM_POSIX_H
+                #define YVM_POSIX_H
+                #ifndef __ASSEMBLER__
+                #include <stddef.h>
+                #include <stdint.h>
+                #include <stdlib.h>
+                #include <string.h>
+                #include <errno.h>
+                #include <sys/types.h>
+                #include <sys/stat.h>
+                #include <fcntl.h>
+                #include <io.h>
+                #include <unistd.h>
+                #include <time.h>
+                #include <pthread_time.h>
+
+                #define YVM_FD_BASE 0x40000000
+
+                int yvm_shm_create(uint64_t size);                 // secao nova; -1 = falhou
+                int yvm_fd_dup(int fd);
+                int yvm_fd_close(int fd);
+                int64_t yvm_fd_size(int fd);                       // -1 = nao e um fd de secao
+                void *yvm_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
+                int yvm_munmap(void *addr, size_t len);
+
+                #undef getpagesize
+                #define getpagesize() 4096
+                #define close(fd) yvm_fd_close(fd)
+                #define thrd_current() ((void *) (intptr_t) -2)   // pseudo-handle da thread atual: o threads_win32.h do Mesa nao traz thrd_current e o thrd_equal compara por GetThreadId
+                #define setenv(n, v, o) _putenv_s((n), (v))
+                #endif
+                #endif
+                """;
+            case "native/vk/compat/dlfcn.h": return """
+                // dlfcn.h do porte Windows do Venus. O unico uso e carregar a biblioteca Vulkan do host: qualquer nome pedido vira vulkan-1.dll
+                #ifndef YVM_DLFCN_H
+                #define YVM_DLFCN_H
+                #define RTLD_NOW 0
+                #define RTLD_LOCAL 0
+                void *yvm_dlopen(const char *name, int flags);
+                void *yvm_dlsym(void *h, const char *name);
+                int yvm_dlclose(void *h);
+                char *yvm_dlerror(void);
+                #define dlopen yvm_dlopen
+                #define dlsym yvm_dlsym
+                #define dlclose yvm_dlclose
+                #define dlerror yvm_dlerror
+                #endif
+                """;
+            case "native/vk/compat/virtgpu_drm.h": return """
+                // virtgpu_drm.h do porte Windows do Venus: o original puxa cabecalhos do DRM do Linux; o Venus so usa o numero do capset
+                #ifndef YVM_VIRTGPU_DRM_H
+                #define YVM_VIRTGPU_DRM_H
+                #define VIRTGPU_DRM_CAPSET_VENUS 4
+                #endif
+                """;
+            case "native/vk/compat/sys/mman.h": return """
+                // sys/mman.h do porte Windows do Venus: mmap/munmap sobre secoes do Windows (ver yvm_posix.h e yvmvk.c)
+                #ifndef YVM_SYS_MMAN_H
+                #define YVM_SYS_MMAN_H
+                #include "yvm_posix.h"
+                #define PROT_NONE 0
+                #define PROT_READ 1
+                #define PROT_WRITE 2
+                #define PROT_EXEC 4
+                #define MAP_SHARED 1
+                #define MAP_PRIVATE 2
+                #define MAP_FIXED 0x10
+                #define MAP_ANONYMOUS 0x20
+                #define MAP_FAILED ((void *) -1)
+                #define mmap(a, l, p, f, fd, o) yvm_mmap((a), (l), (p), (f), (fd), (o))
+                #define munmap(a, l) yvm_munmap((a), (l))
+                #endif
+                """;
+            case "native/vk/compat/sys/resource.h": return """
+                // sys/resource.h do porte Windows do Venus: a prioridade pedida pelo convidado para a thread do anel e ignorada
+                #ifndef YVM_SYS_RESOURCE_H
+                #define YVM_SYS_RESOURCE_H
+                #define PRIO_PROCESS 0
+                static inline int setpriority(int which, int who, int prio) { (void) which; (void) who; (void) prio; return 0; }
+                #endif
+                """;
             case "tools/build-native.ps1": return """
                 # Compila native\\yvmjni.c -> D:\\files\\yvm\\build\\yvm.dll (gcc do msys2 ucrt64; MSVC nao esta instalado)
                 $ErrorActionPreference = 'Stop'
@@ -81331,6 +83259,68 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     -o "$out\\yvmgl.dll" "$root\\native\\yvmgl.c" -lvirglrenderer -lepoxy -lopengl32 -lgdi32 -luser32
                 if ($LASTEXITCODE -ne 0) { throw "gcc falhou" }
                 foreach ($n in 'libvirglrenderer-1.dll', 'libepoxy-0.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll') { Copy-Item "$bin\\$n" $out }
+                """;
+            case "tools/build-vk.ps1": return """
+                # Compila a yvmvk.dll (video Vulkan do convidado: lado do host do Venus) -> D:\\files\\yvm\\build\\vk\\yvmvk.dll
+                # Fontes: D:\\files\\yvm\\src\\virglrenderer (src\\venus, commit 0ac77b27 + native\\vk\\venus-win.patch), D:\\files\\yvm\\src\\venus-protocol (v1.1.3)
+                # e native\\vk (config.h, cabecalhos de compatibilidade POSIX, yvmvk.c). O meson nao e usado.
+                #   tools\\build-vk.ps1          compila o que mudou e liga
+                #   tools\\build-vk.ps1 -Gen     gera de novo os cabecalhos do protocolo (precisa do python-mako do msys2)
+                #   tools\\build-vk.ps1 -All     recompila tudo
+                param([switch]$Gen, [switch]$All, [switch]$NoLink)
+                $ErrorActionPreference = 'Stop'
+                $root = Split-Path $PSScriptRoot -Parent
+                $v = 'D:\\files\\yvm\\src\\virglrenderer'
+                $vp = 'D:\\files\\yvm\\src\\venus-protocol'
+                $n = "$root\\native\\vk"
+                $bd = 'D:\\files\\yvm\\build\\vk'
+                $o = "$bd\\obj"
+                $gd = "$bd\\gen"
+                $jh = 'c:\\programFiles\\java\\graalvm-jdk-21'
+                $bin = 'C:\\msys64\\ucrt64\\bin'
+                $env:PATH = "$bin;C:\\msys64\\usr\\bin;" + $env:PATH
+                New-Item -ItemType Directory -Force $o, $gd | Out-Null
+                if ($Gen -or -not (Test-Path "$gd\\vn_protocol_renderer.h")) {
+                    '/* This file is generated by venus-protocol git-ca19b635. */' | Set-Content -Encoding ascii "$bd\\banner"
+                    Push-Location $vp
+                    & python vn_protocol.py --outdir $gd --banner "$bd\\banner" --renderer
+                    if ($LASTEXITCODE -ne 0) { throw 'vn_protocol.py falhou' }
+                    Pop-Location
+                    & python "$v\\src\\venus\\vkr_device_object.py" -o $gd "$v\\src\\venus\\vkr_device_object.json"
+                    if ($LASTEXITCODE -ne 0) { throw 'vkr_device_object.py falhou' }
+                }
+                $inc = @("-I$n\\compat", "-I$n", "-I$v\\src", "-I$v\\src\\venus", "-I$v\\src\\mesa", "-I$v\\src\\mesa\\compat", "-I$v\\src\\mesa\\pipe", "-I$v\\src\\mesa\\util",
+                    "-I$v\\include", "-I$v\\src\\drm\\drm-uapi", "-I$gd", "-I$vp\\include", "-I$jh\\include", "-I$jh\\include\\win32")
+                $files = @(Get-ChildItem "$v\\src\\venus\\*.c" | Where-Object { $_.Name -ne 'vkr_android.c' -and $_.Name -ne 'vkr_allocator.c' } | ForEach-Object FullName)
+                foreach ($f in 'hash_table', 'ralloc', 'os_misc', 'u_debug', 'u_math', 'bitscan', 'u_cpu_detect') { $files += "$v\\src\\mesa\\util\\$f.c" }
+                $files += "$v\\src\\virgl_util.c"
+                $files += "$n\\yvmvk.c"
+                $hdr = (Get-ChildItem "$n" -Recurse -File | Where-Object Extension -eq '.h' | Measure-Object LastWriteTime -Maximum).Maximum
+                $objs = @(); $bad = 0
+                foreach ($f in $files) {
+                    $b = [IO.Path]::GetFileNameWithoutExtension($f)
+                    $ob = "$o\\$b.o"
+                    $objs += $ob
+                    if (-not $All -and (Test-Path $ob) -and (Get-Item $ob).LastWriteTime -gt (Get-Item $f).LastWriteTime -and (Get-Item $ob).LastWriteTime -gt $hdr) { continue }
+                    $log = "$o\\$b.log"
+                    $a = @('-c', '-O2', '-g1', '-std=gnu11', '-w', '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types', '-Werror=int-conversion',
+                        '-imacros', "$n\\config.h", '-include', "$n\\compat\\yvm_posix.h", '-DHAVE_CONFIG_H=1') + $inc + @('-o', $ob, $f)
+                    $p = Start-Process -FilePath "$bin\\gcc.exe" -ArgumentList ($a | ForEach-Object { '"' + $_ + '"' }) -NoNewWindow -Wait -PassThru -RedirectStandardError $log -RedirectStandardOutput "$o\\$b.out"
+                    if ($p.ExitCode -ne 0) {
+                        $bad++
+                        Remove-Item $ob -ErrorAction SilentlyContinue
+                        "FALHOU $b"
+                        Get-Content $log | Where-Object { $_ -match 'error' } | Select-Object -First 6 | ForEach-Object { "    $_" }
+                    } else { "ok     $b" }
+                }
+                if ($bad -ne 0) { throw "$bad arquivo(s) com erro" }
+                if ($NoLink) { return }
+                $log = "$o\\link.log"
+                $a = @('-shared', '-s', '-static-libgcc', '-o', "$bd\\yvmvk.dll") + $objs + @('-lwinpthread', '-lsynchronization')
+                $p = Start-Process -FilePath "$bin\\gcc.exe" -ArgumentList ($a | ForEach-Object { '"' + $_ + '"' }) -NoNewWindow -Wait -PassThru -RedirectStandardError $log -RedirectStandardOutput "$o\\link.out"
+                if ($p.ExitCode -ne 0) { Get-Content $log | Select-Object -First 40; throw 'link falhou' }
+                foreach ($d in 'libwinpthread-1.dll') { Copy-Item "$bin\\$d" $bd }
+                "yvmvk.dll: $((Get-Item "$bd\\yvmvk.dll").Length) bytes"
                 """;
             case "tools/build-agent.ps1": return """
                 # Compila native\\vm_agent_tools.c -> D:\\files\\yvm\\build\\vm_agent_tools.exe (gcc do msys2 ucrt64)
@@ -81396,6 +83386,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     $blobs['smbios-anchor.bin'] = @{ path = "$cap\\smbios-anchor.bin"; gz = $false }
                     foreach ($n in 'vgpusrv.exe', 'viogpuap.exe') { $blobs[$n] = @{ path = "$cap\\$n"; gz = $true } }   # Windows: servico que troca a resolucao (viogpudo\\w11\\amd64 do virtio-win.iso)
                     foreach ($n in 'yvmgl.dll', 'libvirglrenderer-1.dll', 'libepoxy-0.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll') { $blobs[$n] = @{ path = "D:\\files\\yvm\\build\\gl\\$n"; gz = $true } }   # video 3D (tools\\build-gl.ps1)
+                    $blobs['yvmvk.dll'] = @{ path = 'D:\\files\\yvm\\build\\vk\\yvmvk.dll'; gz = $true }   # video Vulkan do convidado (tools\\build-vk.ps1); usa a libwinpthread-1.dll do video 3D
                     $blobs['vm_agent_tools.exe'] = @{ path = 'D:\\files\\yvm\\build\\vm_agent_tools.exe'; gz = $true }   # agente de copiar e colar (tools\\build-agent.ps1): convidado Windows e host
                     foreach ($n in 1..16) {
                         foreach ($k in 'tables', 'rsdp', 'loader') {
@@ -81504,7 +83495,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                 # Fontes que nao sao Java (so o Vm.java vai para o git): entram como texto no Vm.java e saem com `y vm fontes PASTA`.
                 # Cada linha perde os espacos do fim; \\ vira \\\\ (bloco de texto do Java). So ASCII.
-                $srcFiles = 'native/yvmjni.c', 'native/yvmgl.c', 'native/vm_agent_tools.c', 'tools/build-native.ps1', 'tools/build-gl.ps1', 'tools/build-agent.ps1', 'tools/gen-blobs.ps1', 'tools/build-test.ps1', 'tools/capture.ps1', 'tools/capture-extract.ps1', 'tools/test/pc.S', 'tools/test/dump.S'
+                $srcFiles = 'native/yvmjni.c', 'native/yvmgl.c', 'native/vm_agent_tools.c', 'native/vk/yvmvk.c', 'native/vk/venus-win.patch', 'native/vk/config.h', 'native/vk/virgl-version.h', 'native/vk/compat/yvm_posix.h', 'native/vk/compat/dlfcn.h', 'native/vk/compat/virtgpu_drm.h', 'native/vk/compat/sys/mman.h', 'native/vk/compat/sys/resource.h', 'tools/build-native.ps1', 'tools/build-gl.ps1', 'tools/build-vk.ps1', 'tools/build-agent.ps1', 'tools/gen-blobs.ps1', 'tools/build-test.ps1', 'tools/capture.ps1', 'tools/capture-extract.ps1', 'tools/test/pc.S', 'tools/test/dump.S'
                 $q3 = '"' * 3
                 $sf = New-Object System.Text.StringBuilder
                 [void]$sf.AppendLine($srcMark + ' (DLL nativa, scripts de build e de teste): y vm fontes PASTA')
