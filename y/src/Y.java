@@ -3120,7 +3120,11 @@ cat buffer.log
                                             if ( isWindows() && !nome.endsWith(".bat") ){
                                                 results+=nome + " - nome invalido para uma proc windows\n";
                                                 continue;
-                                            }                                                                                        
+                                            }    
+                                            if ( nome.toLowerCase().endsWith(".manual.bat") && ( restart || s.trim().equals("start all") ) ){
+                                                results+=nome + " - manual, ignorado (use start " + nome + ")\n";
+                                                continue;
+                                            }                                            
                                             if ( restart ){                                                                   
                                                 kill_by_text("DAEMON" + nome); //kill_by_text(" -ignore DAEMON" + nome + " ");
                                             }                                            
