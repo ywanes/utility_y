@@ -60218,7 +60218,7 @@ class Vm{
                 Clique na tela captura o mouse; Ctrl+Alt libera. Com o mouse capturado a tecla Windows vai para o convidado.
                 O ponteiro e um tablet virtio-input (posicao absoluta): o cursor do convidado vai para o ponto clicado e, capturado,
                 nao sai da tela da VM. Linux e Android ja tem o driver; no Windows ele vem no instalador de tools (vioinput). Sem o
-                driver vale o mouse comum (o cursor segue de onde estava). Variavel YVM_TABLET=0 tira o tablet.
+                driver vale o mouse comum (o cursor segue de onde estava). Variavel YVM_TABLET=0 tira o tablet. No -android o tablet vem desligado (YVM_TABLET=1 liga).
                 Botao de energia = desligar limpo (ACPI). X = desliga na hora (como puxar a tomada).
                 Botao do olho = esconde a janela (a VM continua; volta com: y vm gui PID).
                 Botao da rede = tira/poe o cabo de rede do convidado (riscado = cabo fora; apagado = VM sem placa de rede).
@@ -73375,8 +73375,10 @@ class Vm{
                 a2.attach(0, null, true);
                 a2.start();
             }
-            // tablet virtio-input (ponteiro absoluto): em todos os perfis; YVM_TABLET=0 = sem ele. Slot depois de todos (nao muda os outros)
-            if (!"0".equals(System.getenv("YVM_TABLET"))) vinp = new VirtioInput(slot++);
+            // tablet virtio-input (ponteiro absoluto): em todos os perfis menos o android; YVM_TABLET=0 = sem ele, =1 = com ele tambem no android.
+            // Android trata o tablet como tela de toque e nao desenha cursor: la vale o mouse comum. Slot depois de todos (nao muda os outros)
+            String tbe = System.getenv("YVM_TABLET");
+            if ("1".equals(tbe) || (!"0".equals(tbe) && !"android".equals(profile))) vinp = new VirtioInput(slot++);
             // discos extras postos a quente antes de um reset: voltam nas mesmas portas
             if (cdAhci != null) synchronized (hotDisks) {
                 for (Object[] h : hotDisks) { int hp = (Integer) h[2]; if (!cdAhci.present[hp]) { cdAhci.attach(hp, (Blk) h[1], false); cdAhci.hot[hp] = true; } }
@@ -74850,12 +74852,22 @@ class Vm{
             }
             fr.setIconImages(icons);
         }
+        // Android trata o tablet (ponteiro absoluto) como tela de toque e nao desenha cursor; com o mouse capturado o do host fica
+        // escondido, entao a janela desenha a seta: soft = {ligado, x, y} na area do canvas
+        final int[] soft = {0, 0, 0};
         final java.awt.Canvas cv = new java.awt.Canvas() {
+            void seta(java.awt.Graphics g) {
+                if (soft[0] == 0 || !cap[0]) return;
+                int x = soft[1], y = soft[2];
+                int[] px = {x, x, x + 4, x + 7, x + 9, x + 6, x + 11}, py = {y, y + 16, y + 12, y + 19, y + 18, y + 11, y + 11};
+                g.setColor(java.awt.Color.WHITE); g.fillPolygon(px, py, 7);
+                g.setColor(java.awt.Color.BLACK); g.drawPolygon(px, py, 7);
+            }
             public void paint(java.awt.Graphics g) {
                 java.awt.image.BufferedImage im = cur[0];
                 int w = getWidth(), h = getHeight();
                 if (im == null) { g.setColor(java.awt.Color.BLACK); g.fillRect(0, 0, w, h); return; }
-                if (im.getWidth() == w && im.getHeight() == h) { g.drawImage(im, 0, 0, null); return; }
+                if (im.getWidth() == w && im.getHeight() == h) { g.drawImage(im, 0, 0, null); seta(g); return; }
                 // janela maximizada: escala mantendo a proporcao, centralizado, faixas pretas
                 double sc = Math.min((double) w / im.getWidth(), (double) h / im.getHeight());
                 int dw = (int) (im.getWidth() * sc), dh = (int) (im.getHeight() * sc), ox = (w - dw) / 2, oy = (h - dh) / 2;
@@ -74864,6 +74876,7 @@ class Vm{
                 g.setColor(java.awt.Color.BLACK);
                 if (ox > 0) { g.fillRect(0, 0, ox, h); g.fillRect(ox + dw, 0, w - ox - dw, h); }
                 if (oy > 0) { g.fillRect(0, 0, w, oy); g.fillRect(0, oy + dh, w, h - oy - dh); }
+                seta(g);
             }
             public void update(java.awt.Graphics g) { paint(g); }
         };
@@ -75207,7 +75220,7 @@ class Vm{
                 int cx = cv.getWidth() / 2, cy = cv.getHeight() / 2;
                 int dx = e.getX() - cx, dy = e.getY() - cy;
                 if (dx == 0 && dy == 0) return;
-                if (tl.abs()) { vx += dx; vy += dy; int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); }
+                if (tl.abs()) { vx += dx; vy += dy; int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); if (soft[0] != 0) { soft[1] = vx; soft[2] = vy; cv.repaint(); } }
                 else tl.mouse(dx, dy, 0, btn[0]);
                 java.awt.Point p = cv.getLocationOnScreen();
                 robot.mouseMove(p.x + cx, p.y + cy);
@@ -75255,7 +75268,12 @@ class Vm{
                     cv.setCursor(blank);
                     fr.setTitle("Vm - mouse capturado (Ctrl+Alt libera)");
                     vx = e.getX(); vy = e.getY();
-                    if (tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); }   // tablet: o cursor do convidado vai para o ponto clicado
+                    soft[0] = 0;
+                    if (tl.abs()) {   // tablet: o cursor do convidado vai para o ponto clicado
+                        int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]);
+                        TelaSt ts = tl.st();
+                        if (ts != null && "android".equals(ts.prof) && !"0".equals(System.getenv("YVM_SETA"))) { soft[1] = vx; soft[2] = vy; soft[0] = 1; cv.repaint(); }
+                    }
                     java.awt.Point p = cv.getLocationOnScreen();
                     robot.mouseMove(p.x + cv.getWidth() / 2, p.y + cv.getHeight() / 2);
                     return;
@@ -75742,8 +75760,22 @@ class Vm{
     // -script arq: linhas "wait S", "line TEXTO" (digita + Enter), "type TEXTO", "shot arq.png"; ao fim desliga a VM
     void runScript(String file, Pc[] ph) {
         try {
-            for (String ln : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(file))) {
+            java.util.ArrayDeque<String> fila = new java.util.ArrayDeque<>(java.nio.file.Files.readAllLines(java.nio.file.Paths.get(file)));
+            while (!fila.isEmpty()) {
+                String ln = fila.poll();
                 if (ln.trim().isEmpty() || ln.startsWith("#")) continue;
+                if (ln.startsWith("seguir ")) {   // seguir ARQ: executa as linhas que forem sendo acrescentadas em ARQ (comandos ao vivo); a linha "fim" encerra
+                    String[] sg = ln.substring(7).trim().split("\\|");
+                    int ja = sg.length > 1 ? Integer.parseInt(sg[1]) : 0;
+                    java.io.File sf = new java.io.File(sg[0]);
+                    java.util.List<String> nv = sf.isFile() ? java.nio.file.Files.readAllLines(sf.toPath()) : new java.util.ArrayList<>();
+                    boolean fim = false;
+                    for (int i = ja; i < nv.size(); i++) { if (nv.get(i).trim().equals("fim")) { fim = true; break; } fila.add(nv.get(i)); }
+                    if (nv.size() <= ja) Thread.sleep(200);
+                    if (winDone || (ph[0] != null && ph[0].stopping)) return;
+                    if (!fim) fila.add("seguir " + sg[0] + "|" + Math.max(ja, nv.size()));
+                    continue;
+                }
                 int sp = ln.indexOf(' ');
                 String cmd = sp < 0 ? ln : ln.substring(0, sp), arg = sp < 0 ? "" : ln.substring(sp + 1);
                 while (ph[0] == null && !winDone) Thread.sleep(100);
@@ -75826,6 +75858,15 @@ class Vm{
                         boolean ok = pc.vinp != null && pc.vinp.ready();
                         if (ok) pc.vinp.event(Integer.parseInt(m[0]), Integer.parseInt(m[1]), 0, m.length > 2 ? Integer.parseInt(m[2]) : 0);
                         System.out.println("[script] mabs " + arg.trim() + ": " + (ok ? "enviado" : "tablet nao ligado pelo convidado"));
+                        break;
+                    }
+                    case "mrel": {       // mrel DX DY [BOTOES]: mouse comum (relativo), em passos de ate 20 (botoes: 1 esq, 2 dir, 4 meio)
+                        String[] m = arg.trim().split("\\s+");
+                        int dx = Integer.parseInt(m[0]), dy = Integer.parseInt(m[1]), bt = m.length > 2 ? Integer.parseInt(m[2]) : 0;
+                        do {
+                            int sx = Math.max(-20, Math.min(20, dx)), sy = Math.max(-20, Math.min(20, dy));
+                            pc.mouseEvent(sx, sy, 0, bt); dx -= sx; dy -= sy; Thread.sleep(10);
+                        } while (dx != 0 || dy != 0);
                         break;
                     }
                     case "cad": ctrlAltDel(pc); System.out.println("[script] Ctrl+Alt+Del enviado"); break;   // igual ao botao do teclado da janela
