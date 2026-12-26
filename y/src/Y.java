@@ -60071,10 +60071,19 @@ class Vm{
         if (fs == null || fs.length == 0) return;
         java.util.Arrays.sort(fs);
         System.out.println("nomes:");
+        // so a exibicao: um parametro por linha (com ^ no fim, pronto para colar no cmd), todos os comandos na mesma coluna e uma
+        // linha em branco entre os nomes; o arquivo guarda 1 linha
+        int col = 0;
+        for (java.io.File f : fs) col = Math.max(col, f.getName().length() + 7);   // nome + " ->" + 4 espacos
+        String pad = " ".repeat(col);
         for (java.io.File f : fs) {
             String s;
             try { s = nameRead(f); } catch (Throwable e) { s = "(nao foi possivel ler: " + e + ")"; }
-            System.out.println(f.getName() + " -> " + (s.isEmpty() ? "(vazio)" : s));
+            String[] ps = s.trim().split("\\s+(?=-)");
+            String head = f.getName() + " ->";
+            StringBuilder o = new StringBuilder("\n" + head + " ".repeat(col - head.length()) + (s.isEmpty() ? "(vazio)" : ps[0] + (ps.length > 1 ? " " + ps[1] : "")));
+            for (int i = 2; i < ps.length; i++) o.append(" ^\n").append(pad).append(ps[i]);
+            System.out.println(o);
         }
     }
 
@@ -60234,8 +60243,9 @@ class Vm{
                     open-vm-tools-desktop da VMware (copiar/colar, arrastar arquivos, ajuste de tela em X11):
                         Ubuntu:  sudo apt install spice-vdagent      Alpine:  apk add spice-vdagent
                     Detalhes nas duas secoes abaixo.
+                - No -windows o INSTALAR tambem poe o vm_agent_tools, o agente do proprio Vm (texto, arquivos e pastas com Ctrl+C / Ctrl+V).
                 - open-vm-tools (VMware) e Guest Additions (VirtualBox) NAO funcionam no Vm.
-            COPIAR E COLAR (so texto)
+            COPIAR E COLAR
                 1) Ctrl+Alt+V: digita no convidado o texto copiado no host. Funciona em qualquer sistema, inclusive console,
                     sem instalar nada. So host -> convidado; o convidado precisa estar com teclado US; ~20 caracteres por segundo.
                     Apertar Ctrl+Alt+V de novo cancela.
@@ -60250,6 +60260,15 @@ class Vm{
                     do CD dentro do Windows. Ele instala os drivers e o servico "Spice Agent"; depois disso
                     Ctrl+C / Ctrl+V de texto funciona nos dois sentidos.
                     Conferir no convidado (powershell): get-service spice-agent  (deve estar Running)
+                3) Arquivos e pastas com Ctrl+C / Ctrl+V nos dois sentidos (so perfil -windows, por enquanto): o mesmo INSTALAR
+                    instala o servico "Vm Agent Tools" (vm_agent_tools). Copie no Explorer de um lado e cole no Explorer do outro:
+                    os dados so trafegam na hora de colar, com a barra de progresso do Explorer; pasta vai com as subpastas e as vazias.
+                    Ele tambem leva texto nos dois sentidos (o texto copiado no host vai ao convidado na hora, sem esperar o foco).
+                    Conferir no convidado (powershell): get-service vm_agent_tools  (deve estar Running)
+                    Limites: caminho de cada item (a partir da pasta copiada) ate 259 caracteres; links/juncoes de pasta nao vao;
+                    so para o usuario logado no console do convidado; no host, so na sessao de quem ligou a VM (nao vale para VM do
+                    SYSTEM nem para o visor y vm gui PID). Variavel YVM_AGENT=0 desliga no host. Desinstalar no convidado (administrador):
+                    "%ProgramFiles%\\yvm\\vm_agent_tools.exe" uninstall
                     Variavel YVM_VSERIAL=0 desliga esse dispositivo; YVM_VSERIAL=1 liga em qualquer perfil.
             ENVIAR ARQUIVOS E PASTAS (so host -> convidado; exige o mesmo agente spice-vdagent em sessao grafica X11)
                 Arraste arquivos ou pastas do host e solte na janela do Vm, ou copie-os no host (Ctrl+C no Explorer)
@@ -60760,12 +60779,24 @@ class Vm{
         System.out.println("aclTest: " + (n - bad) + "/" + n + " ok");
     }
 
+    // vm_agent_tools.exe (agente de copiar e colar): YVM_AGENT=caminho usa outro exe (desenvolvimento); senao o do VmCache.java
+    String agentExe() throws Exception {
+        String ev = System.getenv("YVM_AGENT");
+        if (ev != null && new java.io.File(ev).isFile()) return ev;
+        return extract("vm_agent_tools.exe");
+    }
+    byte[] agentBytes() throws Exception {
+        String ev = System.getenv("YVM_AGENT");
+        if (ev != null && new java.io.File(ev).isFile()) return java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(ev));
+        return blobBytes("vm_agent_tools.exe");
+    }
+
     // Extrai o blob para c:\tmp\yvm. Arquivo final existe = confiavel (sem checar).
     // Senao: grava nome.tmp, confere SHA-256, so entao renomeia. A DLL leva o prefixo do hash no nome.
     String extract(String name) throws Exception {
         String sha = blobSha(name);
         if (sha == null) throw new RuntimeException("blob desconhecido: " + name);
-        String fn = name.equals("yvm.dll") ? "yvm-" + sha.substring(0, 8) + ".dll" : name;
+        String fn = name.equals("yvm.dll") ? "yvm-" + sha.substring(0, 8) + ".dll" : name.equals("vm_agent_tools.exe") ? "vm_agent_tools-" + sha.substring(0, 8) + ".exe" : name;
         java.io.File dir = new java.io.File(TMPDIR);
         dir.mkdirs();
         java.io.File fin = new java.io.File(dir, fn);
@@ -71094,7 +71125,7 @@ class Vm{
         // convidado->host: o agente manda GRAB ao copiar; pedimos o texto na hora (REQUEST) e gravamos na area de transferencia do host.
         VirtioSerial vser;
         class VirtioSerial extends BarDev {
-            final int QS = 64, NQ = 6;
+            final int QS = 64, NQ = 8;
             volatile int status, isr;
             final int[] qpfn = new int[NQ], last = new int[NQ];
             int gfeat, qsel;
@@ -71119,7 +71150,105 @@ class Vm{
                 th = new Thread(this::work, "pv-serial");
                 th.setDaemon(true);
                 th.start();
-                closers.add(() -> { quit = true; synchronized (wl) { wl.notifyAll(); } try { th.join(3000); } catch (InterruptedException e) { /* fim */ } });
+                closers.add(() -> { quit = true; agStop(); synchronized (wl) { wl.notifyAll(); } try { th.join(3000); } catch (InterruptedException e) { /* fim */ } });
+            }
+
+            // ---- porta 2 "yvm.agent.0" (filas 6 host->convidado, 7 convidado->host): agente proprio vm_agent_tools ----
+            // Copiar e colar de texto, arquivos e pastas nos dois sentidos. O MESMO exe roda dos dois lados: no convidado como servico
+            // (abre a porta e lanca o agente na sessao do usuario) e aqui no host como "agent -host", lancado quando o convidado abre a
+            // porta. Este dispositivo so repassa bytes entre a porta e o stdin/stdout do agente do host (o protocolo esta no fonte C).
+            // YVM_AGENT=0 desliga; YVM_AGENT=caminho usa outro exe (desenvolvimento). Sem janela nesta sessao (visor, headless): nao sobe.
+            final java.util.ArrayDeque<byte[]> agq = new java.util.ArrayDeque<>();                                            // host -> convidado (sob wl)
+            final java.util.concurrent.LinkedBlockingQueue<byte[]> agOut = new java.util.concurrent.LinkedBlockingQueue<>();   // convidado -> agente do host
+            byte[] agCur; int agPos;                       // pedaco em entrega ao convidado (so a thread do dispositivo)
+            volatile Process agProc;
+
+            void agStop() {
+                Process p = agProc;
+                agProc = null;
+                if (p != null) p.destroy();
+                agOut.clear();
+                synchronized (wl) { agq.clear(); agCur = null; agPos = 0; wl.notifyAll(); }
+            }
+
+            void agStart() {
+                agStop();
+                if ("0".equals(System.getenv("YVM_AGENT")) || CLIPFILE != null || telaCli != null || java.awt.GraphicsEnvironment.isHeadless()) return;
+                try {
+                    ProcessBuilder pb = new ProcessBuilder(agentExe(), "agent", "-host");
+                    if (verbose) { pb.environment().put("VMAT_LOG", "stderr"); pb.redirectError(ProcessBuilder.Redirect.INHERIT); }
+                    else pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                    final Process p = pb.start();
+                    agProc = p;
+                    Thread r = new Thread(() -> {
+                        try {
+                            java.io.InputStream in = p.getInputStream();
+                            for (;;) {
+                                byte[] b = new byte[65536];
+                                int n = in.read(b);
+                                if (n <= 0) break;
+                                byte[] c = n == b.length ? b : java.util.Arrays.copyOf(b, n);
+                                synchronized (wl) {
+                                    while (agq.size() >= 32 && agProc == p && !quit) wl.wait(200);
+                                    if (agProc != p || quit) break;
+                                    agq.add(c);
+                                    wl.notifyAll();
+                                }
+                            }
+                        } catch (Exception e) { /* agente saiu */ }
+                    }, "agent-in");
+                    Thread w = new Thread(() -> {
+                        try {
+                            java.io.OutputStream o = p.getOutputStream();
+                            while (agProc == p && !quit) {
+                                byte[] b = agOut.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                if (b == null) continue;
+                                o.write(b);
+                                if (agOut.isEmpty()) o.flush();
+                                if (agOut.size() < 8) synchronized (wl) { kick = true; wl.notifyAll(); }
+                            }
+                        } catch (Exception e) { /* agente saiu */ }
+                    }, "agent-out");
+                    r.setDaemon(true); w.setDaemon(true);
+                    r.start(); w.start();
+                } catch (Throwable t) { System.out.println("[yvm] agente de copiar e colar (vm_agent_tools) nao subiu no host: " + t.getMessage()); }
+            }
+
+            // fluxo de bytes do agente do host para a porta 2: enche cada buffer do convidado com o que houver na fila
+            boolean toGuestAg() {
+                int q = 6, pfn = qpfn[q];
+                if (pfn == 0) return false;
+                boolean irq = false;
+                long desc = (pfn & 0xFFFFFFFFL) * 4096, avail = desc + 16L * QS;
+                while (!quit) {
+                    if (last[q] == u16(avail + 2)) break;
+                    if (agCur == null || agPos >= agCur.length) { synchronized (wl) { agCur = agq.poll(); wl.notifyAll(); } agPos = 0; if (agCur == null) break; }
+                    int head = u16(avail + 4 + 2L * (last[q] % QS)), idx = head, pos = 0;
+                    for (int i = 0; i < QS; i++) {
+                        java.nio.ByteBuffer db = le(gread(desc + 16L * (idx % QS), 16));
+                        int cap = db.getInt(8), o = 0;
+                        if (cap > 0 && (db.getShort(12) & 2) != 0) {
+                            while (o < cap) {
+                                if (agPos >= agCur.length) {
+                                    byte[] nx;
+                                    synchronized (wl) { nx = agq.poll(); wl.notifyAll(); }
+                                    if (nx == null) break;
+                                    agCur = nx; agPos = 0;
+                                }
+                                int n = Math.min(cap - o, agCur.length - agPos);
+                                gwrite(db.getLong(0) + o, java.util.Arrays.copyOfRange(agCur, agPos, agPos + n));
+                                agPos += n; o += n;
+                            }
+                            pos += o;
+                        }
+                        if ((db.getShort(12) & 1) == 0 || o < cap) break;
+                        idx = db.getShort(14) & 0xFFFF;
+                    }
+                    used(desc, head, pos);
+                    last[q] = (last[q] + 1) & 0xFFFF;
+                    if ((u16(avail) & 1) == 0) irq = true;
+                }
+                return irq;
             }
 
             int reg8(int o) {
@@ -71129,7 +71258,7 @@ class Vm{
                 if (o == 13) return qsel < NQ ? QS >> 8 : 0;
                 if (o == 18) return status & 255;
                 if (o == 19) { synchronized (lock) { int v = isr; isr = 0; pd.intx = false; updateIntx(); return v; } }
-                if (o == 24) return 2;                       // config: cols, rows (0), max_nr_ports = 2 (portas 0 e 1)
+                if (o == 24) return 3;                       // config: cols, rows (0), max_nr_ports = 3 (portas 0, 1 e 2)
                 return 0;
             }
 
@@ -71150,6 +71279,7 @@ class Vm{
                         if (status == 0) {
                             for (int q = 0; q < NQ; q++) { qpfn[q] = 0; last[q] = 0; }
                             synchronized (wl) { ctlq.clear(); datq.clear(); gOpen = false; }
+                            agStop();
                             synchronized (lock) { isr = 0; pd.intx = false; updateIntx(); }
                         }
                         break;
@@ -71171,15 +71301,16 @@ class Vm{
                     while (!quit) {
                         boolean c;
                         synchronized (wl) {
-                            if (!kick && !chk && !quit && !((!ctlq.isEmpty() && hasBuf(2)) || (!datq.isEmpty() && hasBuf(4)))) wl.wait(CLIPFILE != null ? 500 : 2000);
+                            if (!kick && !chk && !quit && !((!ctlq.isEmpty() && hasBuf(2)) || (!datq.isEmpty() && hasBuf(4)) || (((agCur != null && agPos < agCur.length) || !agq.isEmpty()) && hasBuf(6)))) wl.wait(CLIPFILE != null ? 500 : 2000);
                             kick = false; c = chk; chk = false;
                         }
                         if (quit) break;
                         if (CLIPFILE != null) { long tm = new java.io.File(CLIPFILE + ".host").lastModified(); if (tm != clipTm) { clipTm = tm; c = true; } }
                         if ((status & 4) == 0) continue;
                         boolean irq = fromGuest(3) | fromGuest(5);
+                        if (agOut.size() < 64) irq |= fromGuest(7);      // agente do host atrasado: os dados esperam na fila do convidado
                         if (c) offer(false);
-                        irq |= toGuest(2, ctlq, true) | toGuest(4, datq, false);
+                        irq |= toGuest(2, ctlq, true) | toGuest(4, datq, false) | toGuestAg();
                         if (irq) { synchronized (lock) { isr |= 1; pd.intx = true; updateIntx(); } }
                     }
                 } catch (InterruptedException e) { /* fim */ }
@@ -71218,7 +71349,7 @@ class Vm{
                     last[q] = (last[q] + 1) & 0xFFFF;
                     if ((u16(avail) & 1) == 0) irq = true;
                     byte[] all = fr.toByteArray();
-                    try { if (q == 3) ctl(all); else data(all); } catch (RuntimeException e) { if (verbose) System.err.println("[vserial] mensagem invalida: " + e); acc = new byte[0]; mb = new byte[0]; }
+                    try { if (q == 3) ctl(all); else if (q == 7) { if (agProc != null && all.length > 0) agOut.add(all); } else data(all); } catch (RuntimeException e) { if (verbose) System.err.println("[vserial] mensagem invalida: " + e); acc = new byte[0]; mb = new byte[0]; }
                 }
                 return irq;
             }
@@ -71266,7 +71397,12 @@ class Vm{
                 java.nio.ByteBuffer b = le(m);
                 int id = b.getInt(0), ev = b.getShort(4) & 0xFFFF, val = b.getShort(6) & 0xFFFF;
                 if (verbose) System.err.println("[vserial] controle id=" + id + " evento=" + ev + " valor=" + val);
-                if (ev == 0 && val == 1) sendCtl(1, 1, 1, null);
+                if (ev == 0 && val == 1) { sendCtl(1, 1, 1, null); sendCtl(2, 1, 1, null); }
+                else if (ev == 3 && id == 2 && val == 1) { sendCtl(2, 7, 1, "yvm.agent.0".getBytes(java.nio.charset.StandardCharsets.US_ASCII)); sendCtl(2, 6, 1, null); }
+                else if (ev == 6 && id == 2) {
+                    if (val != 0) agStart(); else agStop();
+                    if (verbose) System.err.println("[agent] vm_agent_tools do convidado " + (val != 0 ? "conectou" : "desconectou"));
+                }
                 else if (ev == 3 && id == 1 && val == 1) { sendCtl(1, 7, 1, "com.redhat.spice.0".getBytes(java.nio.charset.StandardCharsets.US_ASCII)); sendCtl(1, 6, 1, null); }
                 else if (ev == 6 && id == 1) {
                     gOpen = val != 0;
@@ -71909,7 +72045,6 @@ class Vm{
                 if ((pis[p] & pie[p]) != 0) is |= 1 << p;
                 irqUpdate();
             }
-
             synchronized void hbaReset() {
                 ghc = 0; is = 0;
                 for (int p = 0; p < NP; p++) {
@@ -71998,7 +72133,16 @@ class Vm{
                         break;
                     }
                     case 0x2C: sctl[p] = v; break;
-                    case 0x30: serr[p] &= ~v; break;
+                    case 0x30:
+                        serr[p] &= ~v;
+                        {
+                            // PxIS.PCS e PxIS.PRCS sao so leitura: espelham PxSERR.DIAG.X e DIAG.N e so baixam quando o convidado limpa o PxSERR
+                            if ((serr[p] & (1 << 26)) == 0) pis[p] &= ~(1 << 6);
+                            if ((serr[p] & (1 << 16)) == 0) pis[p] &= ~(1 << 22);
+                            if ((pis[p] & pie[p]) == 0) is &= ~(1 << p);
+                            irqUpdate();
+                        }
+                        break;
                     case 0x34: sact[p] |= v; break;
                     case 0x38: ci[p] |= v; wake(); break;
                     default: break;
@@ -78208,6 +78352,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         copy /y VGPUSRV.EXE "%S%\\vgpusrv.exe" >nul
         copy /y VIOGPUAP.EXE "%S%\\viogpuap.exe" >nul
         "%S%\\vgpusrv.exe" -i
+        echo Instalando o agente de copiar e colar (vm_agent_tools)...
+        start "" /wait VMAGENT.EXE install
+        if errorlevel 1 echo ERRO ao instalar o vm_agent_tools.
         echo Pronto.
         timeout /t 5 >nul
         """;
@@ -78221,8 +78368,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         if (!"windows".equals(profile)) throw new RuntimeException("so nos perfis -windows e -ubuntu");
         if (pc.cdAhci == null) throw new RuntimeException("VM sem leitor de CD");
         byte[] exe = toolsExe();
-        String[] nm = {"INSTALAR.CMD", "VGPUSRV.EXE", "VIOGPUAP.EXE", "WINTOOLS.EXE"};
-        byte[][] fd = {TOOLS_CMD.replace("\n", "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII), blobBytes("vgpusrv.exe"), blobBytes("viogpuap.exe"), exe};
+        String[] nm = {"INSTALAR.CMD", "VGPUSRV.EXE", "VIOGPUAP.EXE", "VMAGENT.EXE", "WINTOOLS.EXE"};
+        byte[][] fd = {TOOLS_CMD.replace("\n", "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII), blobBytes("vgpusrv.exe"), blobBytes("viogpuap.exe"), agentBytes(), exe};
         StringBuilder ks = new StringBuilder();
         for (byte[] d : fd) ks.append(shaOf(d));
         java.io.File iso = new java.io.File(TMPDIR, "yvm-tools-" + shaOf(ks.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII)).substring(0, 8) + ".iso");
@@ -78635,7 +78782,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "288ad548f3be8bb3b9e057878c90f19938e19eed3cc8fa0f9d224db71c9d944e";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "6768cac425debdd9656dc967f52486097f3f44c5823fbb13183f17e2cf15a808";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -78653,6 +78800,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
             case "libwinpthread-1.dll": return "8aea76a1541fa76faf73b2c44eeb718dacd988d05c5c6970761a5c4ef94b776c";
+            case "vm_agent_tools.exe": return "d469bf4bdc4ea47188f70a6ec7aba988cb61ac7aef093a2bb685020fec035119";
             case "acpi-smp1-tables.bin": return "461a4c36e301c0f954b52b4fa62b07ba50103d42f2825834ac20c834c7c4c1a4";
             case "acpi-smp1-rsdp.bin": return "06164884aca3ac5dafab1086f322cd0be1a404bca2e7b26cd7c0e12aef8f91ef";
             case "acpi-smp1-loader.bin": return "d69741df64ba0eacbbce7416de4b71c860b47bea77c42a487eea5507c22d6287";
@@ -78715,6 +78863,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "libepoxy-0.dll": return true;
             case "libgcc_s_seh-1.dll": return true;
             case "libwinpthread-1.dll": return true;
+            case "vm_agent_tools.exe": return true;
             case "acpi-smp1-tables.bin": return true;
             case "acpi-smp1-rsdp.bin": return true;
             case "acpi-smp1-loader.bin": return true;
@@ -78784,7 +78933,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
     // fontes que nao sao Java (DLL nativa, scripts de build e de teste): y vm fontes PASTA
     String[] srcNames() {
-        return new String[]{"native/yvmjni.c", "native/yvmgl.c", "tools/build-native.ps1", "tools/build-gl.ps1", "tools/gen-blobs.ps1", "tools/build-test.ps1", "tools/capture.ps1", "tools/capture-extract.ps1", "tools/test/pc.S", "tools/test/dump.S"};
+        return new String[]{"native/yvmjni.c", "native/yvmgl.c", "native/vm_agent_tools.c", "tools/build-native.ps1", "tools/build-gl.ps1", "tools/build-agent.ps1", "tools/gen-blobs.ps1", "tools/build-test.ps1", "tools/capture.ps1", "tools/capture-extract.ps1", "tools/test/pc.S", "tools/test/dump.S"};
     }
     String srcText(String n) {
         switch (n) {
@@ -79657,6 +79806,1204 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                 JNIEXPORT void JNICALL Java_Yvm_glReset(JNIEnv *env, jobject self) { if (g_inited) virgl_renderer_reset(); }
                 """;
+            case "native/vm_agent_tools.c": return """
+                /* vm_agent_tools - agente do Vm para copiar e colar (texto, arquivos e pastas) entre host e convidado.
+                 * Compilar com gcc (msys2 ucrt64) via tools\\build-agent.ps1.
+                 *
+                 * Um exe so, com modos:
+                 *   install | uninstall   (administrador) copia para %ProgramFiles%\\yvm e cria/remove o servico vm_agent_tools
+                 *   service               (SYSTEM) abre a porta virtio-serial \\\\.\\Global\\yvm.agent.0, lanca "agent" na sessao do usuario logado
+                 *                         e so repassa bytes entre a porta e o stdin/stdout dele
+                 *   agent [-host]         area de transferencia; fala o protocolo por stdin/stdout. No host o Vm lanca "agent -host".
+                 *
+                 * Protocolo (igual nos dois lados): quadros {u32 tipo, u32 tamanho, dados}, little-endian.
+                 *   1 HELLO   u32 magica, u32 versao
+                 *   2 TEXT    texto UTF-8
+                 *   3 OFFER   u32 oferta, u32 n. de itens copiados          (ha arquivos na area de transferencia deste lado)
+                 *   4 RELEASE u32 oferta
+                 *   5 LISTREQ u32 oferta                                     (quem cola pede a lista completa)
+                 *   6 LIST    u32 oferta, u32 lista, u32 flags (1 = ultimo pedaco, 2 = erro), itens {u32 attr (1 = pasta), u64 tamanho,
+                 *             u64 data (FILETIME), u16 n, nome UTF-8 relativo com '/'}
+                 *   7 READ    u32 pedido, u32 lista, u32 indice, u64 posicao, u32 n
+                 *   8 DATA    u32 pedido, bytes                              (a soma dos DATA de um READ da exatamente n)
+                 *   9 ERR     u32 pedido, u32 codigo
+                 *  10 CANCEL  u32 pedido
+                 * Colar: objeto de dados OLE com FileGroupDescriptorW + FileContents (IStream) + IDataObjectAsyncCapability; o Explorer le os
+                 * arquivos sob demanda (READ de 1 MB, ate 4 MB adiantados), em segundo plano e com a barra de progresso dele.
+                 */
+                #define UNICODE
+                #define _UNICODE
+                #define COBJMACROS
+                #define CINTERFACE
+                #define _WIN32_WINNT 0x0A00
+                #include <windows.h>
+                #include <ole2.h>
+                #include <shlobj.h>
+                #include <shellapi.h>
+                #include <wtsapi32.h>
+                #include <userenv.h>
+                #include <tlhelp32.h>
+                #include <stdio.h>
+                #include <stdarg.h>
+                #include <stdlib.h>
+                #include <string.h>
+                #include <stddef.h>
+
+                typedef unsigned long long u64;
+
+                #define SVC_NAME   L"vm_agent_tools"
+                #define EXE_NAME   L"vm_agent_tools.exe"
+                #define PORT_PATH  L"\\\\\\\\.\\\\Global\\\\yvm.agent.0"
+                #define MAGIC      0x414D5659u
+                #define MAXFRAME   (4u << 20)
+                #define CHUNK      65536u
+                #define RD_REQ     (1u << 20)
+                #define RD_WIN     (4ull << 20)
+
+                enum { T_HELLO = 1, T_TEXT, T_OFFER, T_RELEASE, T_LISTREQ, T_LIST, T_READ, T_DATA, T_ERR, T_CANCEL };
+
+                /* ---------------------------------------------------------------- log ---------------------------------------------------------------- */
+                static HANDLE g_log = INVALID_HANDLE_VALUE;
+                static CRITICAL_SECTION g_csLog;
+
+                static void lg(const char *fmt, ...) {
+                    if (g_log == INVALID_HANDLE_VALUE) return;
+                    char b[1200];
+                    SYSTEMTIME t;
+                    GetLocalTime(&t);
+                    int n = snprintf(b, 64, "%02d:%02d:%02d.%03d [%lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId());
+                    va_list ap;
+                    va_start(ap, fmt);
+                    int m = vsnprintf(b + n, sizeof b - n - 3, fmt, ap);
+                    va_end(ap);
+                    if (m < 0) m = 0;
+                    if (m > (int) sizeof b - n - 3) m = (int) sizeof b - n - 3;
+                    n += m;
+                    b[n++] = '\\r'; b[n++] = '\\n';
+                    DWORD w;
+                    EnterCriticalSection(&g_csLog);
+                    WriteFile(g_log, b, n, &w, NULL);
+                    LeaveCriticalSection(&g_csLog);
+                }
+
+                /* VMAT_LOG=stderr | VMAT_LOG=arquivo | arquivo vm_agent_tools.exe.debug ao lado do exe (log em %TEMP%\\vm_agent_tools-MODO.log) */
+                static void log_open(const WCHAR *mode) {
+                    WCHAR p[1024], e[800];
+                    InitializeCriticalSection(&g_csLog);
+                    DWORD n = GetEnvironmentVariableW(L"VMAT_LOG", e, 800);
+                    if (n > 0 && n < 800) {
+                        if (!lstrcmpiW(e, L"stderr")) { g_log = GetStdHandle(STD_ERROR_HANDLE); if (!g_log) g_log = INVALID_HANDLE_VALUE; return; }
+                        lstrcpyW(p, e);
+                    } else {
+                        if (!GetModuleFileNameW(NULL, e, 780)) return;
+                        lstrcatW(e, L".debug");
+                        if (GetFileAttributesW(e) == INVALID_FILE_ATTRIBUTES) return;
+                        if (!GetTempPathW(600, p)) return;
+                        lstrcatW(p, L"vm_agent_tools-"); lstrcatW(p, mode); lstrcatW(p, L".log");
+                    }
+                    g_log = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                }
+
+                /* -------------------------------------------------------------- utilitarios ----------------------------------------------------------- */
+                static void *xalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) ExitProcess(90); return p; }
+                static void *xrealloc(void *o, size_t n) { void *p = realloc(o, n ? n : 1); if (!p) ExitProcess(90); return p; }
+                static UINT g32(const BYTE *p) { UINT v; memcpy(&v, p, 4); return v; }
+                static u64 g64(const BYTE *p) { u64 v; memcpy(&v, p, 8); return v; }
+                static void p32(BYTE *p, UINT v) { memcpy(p, &v, 4); }
+                static void p64(BYTE *p, u64 v) { memcpy(p, &v, 8); }
+
+                static WCHAR *wdup(const WCHAR *s) { size_t n = (wcslen(s) + 1) * sizeof(WCHAR); WCHAR *r = xalloc(n); memcpy(r, s, n); return r; }
+
+                static char *to_utf8(const WCHAR *w, int wn, int *out) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL);
+                    char *r = xalloc(n + 1);
+                    if (n) WideCharToMultiByte(CP_UTF8, 0, w, wn, r, n, NULL, NULL);
+                    r[n] = 0;
+                    if (out) *out = n;
+                    return r;
+                }
+
+                static WCHAR *from_utf8(const char *s, int sn, int *out) {
+                    int n = sn ? MultiByteToWideChar(CP_UTF8, 0, s, sn, NULL, 0) : 0;
+                    WCHAR *r = xalloc((n + 1) * sizeof(WCHAR));
+                    if (n) MultiByteToWideChar(CP_UTF8, 0, s, sn, r, n);
+                    r[n] = 0;
+                    if (out) *out = n;
+                    return r;
+                }
+
+                /* caminho local com o prefixo que libera mais de 260 caracteres */
+                static WCHAR *lpath(const WCHAR *p) {
+                    size_t n = wcslen(p);
+                    WCHAR *r = xalloc((n + 10) * sizeof(WCHAR));
+                    if (n >= 3 && p[1] == L':' && p[2] == L'\\\\') { wcscpy(r, L"\\\\\\\\?\\\\"); wcscat(r, p); }
+                    else if (n >= 3 && p[0] == L'\\\\' && p[1] == L'\\\\' && p[2] != L'?' && p[2] != L'.') { wcscpy(r, L"\\\\\\\\?\\\\UNC"); wcscat(r, p + 1); }
+                    else wcscpy(r, p);
+                    return r;
+                }
+
+                static BOOL wr_all(HANDLE h, const void *buf, DWORD n) {
+                    const BYTE *p = buf;
+                    while (n) {
+                        DWORD w = 0;
+                        if (!WriteFile(h, p, n, &w, NULL) || !w) return FALSE;
+                        p += w; n -= w;
+                    }
+                    return TRUE;
+                }
+
+                static BOOL rd_all(HANDLE h, void *buf, DWORD n) {
+                    BYTE *p = buf;
+                    while (n) {
+                        DWORD r = 0;
+                        if (!ReadFile(h, p, n, &r, NULL) || !r) return FALSE;
+                        p += r; n -= r;
+                    }
+                    return TRUE;
+                }
+
+                /* ================================================================ modo agent ========================================================== */
+                static HANDLE g_in, g_out;
+                static CRITICAL_SECTION g_csOut, g_cs;
+                static volatile LONG g_dead;
+                static BOOL g_host;
+                static HWND g_hwnd;
+                static UINT g_cfFGD, g_cfFC, g_cfPDE;
+
+                #define WM_A_HELLO   (WM_APP + 1)
+                #define WM_A_TEXT    (WM_APP + 2)
+                #define WM_A_OFFER   (WM_APP + 3)
+                #define WM_A_RELEASE (WM_APP + 4)
+                #define WM_A_QUIT    (WM_APP + 5)
+
+                static void snd(UINT type, const void *a, DWORD an, const void *b, DWORD bn) {
+                    BYTE h[8];
+                    p32(h, type); p32(h + 4, an + bn);
+                    EnterCriticalSection(&g_csOut);
+                    if (!g_dead && (!wr_all(g_out, h, 8) || (an && !wr_all(g_out, a, an)) || (bn && !wr_all(g_out, b, bn)))) {
+                        g_dead = 1;
+                        lg("canal fechou na escrita (erro %lu)", GetLastError());
+                    }
+                    LeaveCriticalSection(&g_csOut);
+                }
+                static void snd1(UINT type, UINT a) { BYTE b[4]; p32(b, a); snd(type, b, 4, NULL, 0); }
+                static void snd2(UINT type, UINT a, UINT c) { BYTE b[8]; p32(b, a); p32(b + 4, c); snd(type, b, 8, NULL, 0); }
+
+                /* --------------------------------------------- lado que SERVE os arquivos (quem copiou) ---------------------------------------------- */
+                typedef struct { WCHAR *full; WCHAR *rel; DWORD attr; u64 size, mt; } LEnt;
+                typedef struct { UINT id; UINT n, cap; LEnt *e; } Listing;
+                typedef struct Job { struct Job *next; UINT type, a, b, c, len; u64 off; } Job;
+
+                static UINT g_loffer;              /* oferta local atual (0 = nao ha arquivos copiados aqui) */
+                static UINT g_lofferSeq;
+                static WCHAR **g_lroots; static UINT g_lnroots;
+                static Listing g_lists[4]; static UINT g_listSeq;
+                static Job *g_jobHead, *g_jobTail; static HANDLE g_jobEv;
+                static UINT g_cancel[32]; static UINT g_cancelPos;
+                static HANDLE g_fh = INVALID_HANDLE_VALUE; static UINT g_fList, g_fIdx; static u64 g_fPos;
+
+                static BOOL cancelled(UINT req) {
+                    BOOL r = FALSE;
+                    EnterCriticalSection(&g_cs);
+                    for (int i = 0; i < 32; i++) if (g_cancel[i] == req) { r = TRUE; break; }
+                    LeaveCriticalSection(&g_cs);
+                    return r;
+                }
+
+                static void job_add(UINT type, UINT a, UINT b, UINT c, u64 off, UINT len) {
+                    Job *j = xalloc(sizeof *j);
+                    j->type = type; j->a = a; j->b = b; j->c = c; j->off = off; j->len = len;
+                    EnterCriticalSection(&g_cs);
+                    if (g_jobTail) g_jobTail->next = j; else g_jobHead = j;
+                    g_jobTail = j;
+                    LeaveCriticalSection(&g_cs);
+                    SetEvent(g_jobEv);
+                }
+
+                static void list_free(Listing *L) {
+                    for (UINT i = 0; i < L->n; i++) { free(L->e[i].full); free(L->e[i].rel); }
+                    free(L->e);
+                    memset(L, 0, sizeof *L);
+                }
+
+                static void list_add(Listing *L, const WCHAR *full, const WCHAR *rel, DWORD attr, u64 size, u64 mt) {
+                    if (L->n == L->cap) { L->cap = L->cap ? L->cap * 2 : 256; L->e = xrealloc(L->e, L->cap * sizeof(LEnt)); }
+                    LEnt *e = &L->e[L->n++];
+                    e->full = wdup(full); e->rel = wdup(rel); e->attr = attr; e->size = size; e->mt = mt;
+                }
+
+                static void list_walk(Listing *L, const WCHAR *full, const WCHAR *rel) {
+                    size_t fn = wcslen(full), rn = wcslen(rel);
+                    WCHAR *pat = xalloc((fn + 3) * sizeof(WCHAR));
+                    wcscpy(pat, full); wcscat(pat, L"\\\\*");
+                    WIN32_FIND_DATAW fd;
+                    HANDLE h = FindFirstFileW(pat, &fd);
+                    free(pat);
+                    if (h == INVALID_HANDLE_VALUE) return;
+                    do {
+                        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                        if (L->n >= 2000000 || g_dead) break;
+                        size_t cn = wcslen(fd.cFileName);
+                        WCHAR *cf = xalloc((fn + cn + 2) * sizeof(WCHAR)), *cr = xalloc((rn + cn + 2) * sizeof(WCHAR));
+                        wcscpy(cf, full); wcscat(cf, L"\\\\"); wcscat(cf, fd.cFileName);
+                        wcscpy(cr, rel); wcscat(cr, L"\\\\"); wcscat(cr, fd.cFileName);
+                        u64 mt = ((u64) fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {      /* juncao/link de pasta: fora (evita laco) */
+                                list_add(L, cf, cr, 1, 0, mt);
+                                list_walk(L, cf, cr);
+                            }
+                        } else {
+                            list_add(L, cf, cr, 0, ((u64) fd.nFileSizeHigh << 32) | fd.nFileSizeLow, mt);
+                        }
+                        free(cf); free(cr);
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+
+                static void file_close(void) { if (g_fh != INVALID_HANDLE_VALUE) { CloseHandle(g_fh); g_fh = INVALID_HANDLE_VALUE; } }
+
+                static void srv_list(UINT offer) {
+                    WCHAR **roots = NULL; UINT nr = 0;
+                    EnterCriticalSection(&g_cs);
+                    if (offer == g_loffer && offer) {
+                        nr = g_lnroots;
+                        roots = xalloc(nr * sizeof(WCHAR *));
+                        for (UINT i = 0; i < nr; i++) roots[i] = wdup(g_lroots[i]);
+                    }
+                    LeaveCriticalSection(&g_cs);
+                    BYTE *buf = xalloc(CHUNK + 1024);
+                    if (!roots) {
+                        p32(buf, offer); p32(buf + 4, 0); p32(buf + 8, 3);
+                        snd(T_LIST, buf, 12, NULL, 0);
+                        free(buf);
+                        return;
+                    }
+                    Listing *L = &g_lists[g_listSeq % 4];
+                    if (g_fh != INVALID_HANDLE_VALUE && g_fList == L->id) file_close();
+                    list_free(L);
+                    L->id = ++g_listSeq;
+                    DWORD t0 = GetTickCount();
+                    for (UINT i = 0; i < nr; i++) {
+                        WCHAR *full = lpath(roots[i]);
+                        size_t n = wcslen(full);
+                        while (n > 0 && full[n - 1] == L'\\\\') full[--n] = 0;
+                        const WCHAR *nm = wcsrchr(roots[i], L'\\\\');
+                        nm = nm ? nm + 1 : roots[i];
+                        WCHAR one[4] = { roots[i][0], 0 };
+                        if (!*nm) nm = one;                                                  /* raiz de unidade (C:\\): vira a pasta "C" */
+                        WIN32_FILE_ATTRIBUTE_DATA ad;
+                        if (GetFileAttributesExW(*full && full[n - 1] == L':' ? roots[i] : full, GetFileExInfoStandard, &ad)) {
+                            u64 mt = ((u64) ad.ftLastWriteTime.dwHighDateTime << 32) | ad.ftLastWriteTime.dwLowDateTime;
+                            if (ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { list_add(L, full, nm, 1, 0, mt); list_walk(L, full, nm); }
+                            else list_add(L, full, nm, 0, ((u64) ad.nFileSizeHigh << 32) | ad.nFileSizeLow, mt);
+                        }
+                        free(full); free(roots[i]);
+                    }
+                    free(roots);
+                    lg("lista %u (oferta %u): %u itens em %lu ms", L->id, offer, L->n, GetTickCount() - t0);
+                    DWORD pos = 12;
+                    p32(buf, offer); p32(buf + 4, L->id);
+                    for (UINT i = 0; i < L->n; i++) {
+                        int un;
+                        char *u = to_utf8(L->e[i].rel, -1, &un);
+                        un = (int) strlen(u);
+                        if (un > 0 && un < 60000) {
+                            for (int k = 0; k < un; k++) if (u[k] == '\\\\') u[k] = '/';
+                            if (pos + 22 + un > CHUNK) { p32(buf + 8, 0); snd(T_LIST, buf, pos, NULL, 0); pos = 12; }
+                            p32(buf + pos, L->e[i].attr); p64(buf + pos + 4, L->e[i].size); p64(buf + pos + 12, L->e[i].mt);
+                            buf[pos + 20] = (BYTE) un; buf[pos + 21] = (BYTE) (un >> 8);
+                            memcpy(buf + pos + 22, u, un);
+                            pos += 22 + un;
+                        } else {                                                             /* mantem o indice: item sem nome e ignorado por quem recebe */
+                            if (pos + 22 > CHUNK) { p32(buf + 8, 0); snd(T_LIST, buf, pos, NULL, 0); pos = 12; }
+                            memset(buf + pos, 0, 22);
+                            pos += 22;
+                        }
+                        free(u);
+                    }
+                    p32(buf + 8, 1);
+                    snd(T_LIST, buf, pos, NULL, 0);
+                    free(buf);
+                }
+
+                static void srv_read(Job *j) {
+                    static BYTE buf[4 + CHUNK];
+                    UINT req = j->a;
+                    Listing *L = NULL;
+                    for (int i = 0; i < 4; i++) if (g_lists[i].id == j->b && j->b) L = &g_lists[i];
+                    if (!L || j->c >= L->n || L->e[j->c].attr) { snd2(T_ERR, req, 1); return; }
+                    if (cancelled(req)) return;
+                    if (g_fh == INVALID_HANDLE_VALUE || g_fList != L->id || g_fIdx != j->c) {
+                        file_close();
+                        g_fh = CreateFileW(L->e[j->c].full, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                        if (g_fh == INVALID_HANDLE_VALUE) { lg("nao abriu %ls (erro %lu)", L->e[j->c].full, GetLastError()); snd2(T_ERR, req, 2); return; }
+                        g_fList = L->id; g_fIdx = j->c; g_fPos = 0;
+                    }
+                    if (g_fPos != j->off) {
+                        LARGE_INTEGER li; li.QuadPart = (LONGLONG) j->off;
+                        if (!SetFilePointerEx(g_fh, li, NULL, FILE_BEGIN)) { file_close(); snd2(T_ERR, req, 3); return; }
+                        g_fPos = j->off;
+                    }
+                    p32(buf, req);
+                    UINT left = j->len;
+                    while (left) {
+                        if (g_dead || cancelled(req)) { file_close(); return; }
+                        DWORD got = 0, want = left < CHUNK ? left : CHUNK;
+                        if (!ReadFile(g_fh, buf + 4, want, &got, NULL) || !got) { file_close(); snd2(T_ERR, req, 4); return; }
+                        snd(T_DATA, buf, 4 + got, NULL, 0);
+                        left -= got; g_fPos += got;
+                    }
+                    if (g_fPos >= L->e[j->c].size) file_close();
+                }
+
+                static DWORD WINAPI srv_thread(LPVOID x) {
+                    for (;;) {
+                        DWORD w = WaitForSingleObject(g_jobEv, 5000);
+                        if (g_dead) break;
+                        if (w == WAIT_TIMEOUT) { file_close(); continue; }                  /* parado: solta o arquivo */
+                        for (;;) {
+                            EnterCriticalSection(&g_cs);
+                            Job *j = g_jobHead;
+                            if (j) { g_jobHead = j->next; if (!g_jobHead) g_jobTail = NULL; }
+                            LeaveCriticalSection(&g_cs);
+                            if (!j) break;
+                            if (j->type == T_LISTREQ) srv_list(j->a); else srv_read(j);
+                            free(j);
+                        }
+                    }
+                    file_close();
+                    return 0;
+                }
+
+                /* --------------------------------------------- lado que COLA (recebe a lista e le os arquivos) ---------------------------------------- */
+                typedef struct { WCHAR *name; DWORD attr; u64 size, mt; UINT ridx; } REnt;
+
+                static struct { BOOL active, done, err; UINT offer, list, ridx, n, cap; REnt *e; DWORD tick; HANDLE ev; } g_lrx;
+
+                typedef struct Chunk { struct Chunk *next; UINT len, off; BYTE d[1]; } Chunk;
+
+                typedef struct Stream {
+                    IStreamVtbl *vt;
+                    LONG ref;
+                    UINT list, idx, req;
+                    u64 size, pos, reqEnd, total;
+                    Chunk *head, *tail;
+                    BOOL err;
+                    HANDLE ev;
+                    DWORD t0;
+                } Stream;
+
+                static Stream **g_streams; static UINT g_nstreams, g_capstreams;
+                static UINT g_reqSeq;
+
+                /* nome vindo do outro lado: so caminho relativo simples (o outro lado nao e confiavel) */
+                static WCHAR *name_ok(const BYTE *s, int n) {
+                    if (n <= 0) return NULL;
+                    int wn;
+                    WCHAR *w = from_utf8((const char *) s, n, &wn);
+                    if (wn <= 0 || wn >= MAX_PATH) { free(w); return NULL; }
+                    int start = 0;
+                    for (int i = 0; i <= wn; i++) {
+                        WCHAR c = w[i];
+                        if (i == wn || c == L'/') {
+                            int len = i - start;
+                            if (len == 0 || w[i - 1] == L'.' || w[i - 1] == L' ') { free(w); return NULL; }   /* vazio, ".", "..", ponto/espaco no fim */
+                            if (i < wn) w[i] = L'\\\\';
+                            start = i + 1;
+                        } else if (c < 32 || c == L'\\\\' || c == L':' || c == L'*' || c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
+                            free(w); return NULL;
+                        }
+                    }
+                    return w;
+                }
+
+                static void lrx_clear(void) {
+                    for (UINT i = 0; i < g_lrx.n; i++) free(g_lrx.e[i].name);
+                    free(g_lrx.e);
+                    g_lrx.e = NULL; g_lrx.n = g_lrx.cap = 0; g_lrx.ridx = 0;
+                }
+
+                static void rx_list(const BYTE *d, UINT n) {
+                    if (n < 12) return;
+                    EnterCriticalSection(&g_cs);
+                    if (g_lrx.active && g32(d) == g_lrx.offer) {
+                        UINT flags = g32(d + 8), p = 12;
+                        g_lrx.list = g32(d + 4);
+                        while (p + 22 <= n) {
+                            UINT attr = g32(d + p), nl = d[p + 20] | (d[p + 21] << 8);
+                            if (p + 22 + nl > n) { flags |= 2; break; }
+                            WCHAR *nm = name_ok(d + p + 22, (int) nl);
+                            if (nm) {
+                                if (g_lrx.n == g_lrx.cap) { g_lrx.cap = g_lrx.cap ? g_lrx.cap * 2 : 256; g_lrx.e = xrealloc(g_lrx.e, g_lrx.cap * sizeof(REnt)); }
+                                REnt *e = &g_lrx.e[g_lrx.n++];
+                                e->name = nm; e->attr = attr & 1; e->size = (attr & 1) ? 0 : g64(d + p + 4); e->mt = g64(d + p + 12); e->ridx = g_lrx.ridx;
+                            }
+                            g_lrx.ridx++;
+                            p += 22 + nl;
+                        }
+                        g_lrx.tick = GetTickCount();
+                        if (flags & 2) g_lrx.err = TRUE;
+                        if (flags & 3) { g_lrx.done = TRUE; g_lrx.active = FALSE; }
+                        SetEvent(g_lrx.ev);
+                    }
+                    LeaveCriticalSection(&g_cs);
+                }
+
+                static void rx_data(const BYTE *d, UINT n, BOOL err) {
+                    if (n < 4) return;
+                    UINT req = g32(d);
+                    EnterCriticalSection(&g_cs);
+                    for (UINT i = 0; i < g_nstreams; i++) {
+                        Stream *s = g_streams[i];
+                        if (s->req != req) continue;
+                        if (err) s->err = TRUE;
+                        else if (n > 4) {
+                            Chunk *c = xalloc(sizeof(Chunk) + n - 4);
+                            c->len = n - 4;
+                            memcpy(c->d, d + 4, n - 4);
+                            if (s->tail) s->tail->next = c; else s->head = c;
+                            s->tail = c;
+                        }
+                        SetEvent(s->ev);
+                        break;
+                    }
+                    LeaveCriticalSection(&g_cs);
+                }
+
+                /* chamar com g_cs tomado */
+                static void stream_drop(Stream *s) {
+                    while (s->head) { Chunk *c = s->head; s->head = c->next; free(c); }
+                    s->tail = NULL;
+                }
+
+                static HRESULT STDMETHODCALLTYPE ST_QI(IStream *t, REFIID r, void **o) {
+                    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IStream) || IsEqualIID(r, &IID_ISequentialStream)) { *o = t; t->lpVtbl->AddRef(t); return S_OK; }
+                    *o = NULL;
+                    return E_NOINTERFACE;
+                }
+                static ULONG STDMETHODCALLTYPE ST_AddRef(IStream *t) { return InterlockedIncrement(&((Stream *) t)->ref); }
+                static ULONG STDMETHODCALLTYPE ST_Release(IStream *t) {
+                    Stream *s = (Stream *) t;
+                    LONG r = InterlockedDecrement(&s->ref);
+                    if (r) return r;
+                    EnterCriticalSection(&g_cs);
+                    for (UINT i = 0; i < g_nstreams; i++) if (g_streams[i] == s) { g_streams[i] = g_streams[--g_nstreams]; break; }
+                    stream_drop(s);
+                    LeaveCriticalSection(&g_cs);
+                    if (s->pos < s->size || s->reqEnd > s->pos) snd1(T_CANCEL, s->req);
+                    DWORD ms = GetTickCount() - s->t0;
+                    lg("arquivo %u fechado: %llu de %llu bytes em %lu ms (%.1f MB/s)%s", s->idx, s->total, s->size, ms, ms ? s->total / 1048576.0 / (ms / 1000.0) : 0.0, s->err ? " ERRO" : "");
+                    CloseHandle(s->ev);
+                    free(s);
+                    return 0;
+                }
+
+                static HRESULT STDMETHODCALLTYPE ST_Read(IStream *t, void *pv, ULONG cb, ULONG *pcb) {
+                    Stream *s = (Stream *) t;
+                    BYTE *out = pv;
+                    ULONG done = 0;
+                    while (done < cb && s->pos < s->size) {
+                        BYTE rq[24]; BOOL ask = FALSE, got = FALSE, bad;
+                        EnterCriticalSection(&g_cs);
+                        bad = s->err;
+                        if (!bad && s->head) {
+                            Chunk *c = s->head;
+                            UINT n = c->len - c->off;
+                            if (n > cb - done) n = cb - done;
+                            memcpy(out + done, c->d + c->off, n);
+                            c->off += n; done += n; s->pos += n; s->total += n;
+                            if (c->off == c->len) { s->head = c->next; if (!s->head) s->tail = NULL; free(c); }
+                            got = TRUE;
+                        }
+                        if (!bad && s->reqEnd < s->size && s->reqEnd - s->pos < RD_WIN) {
+                            u64 n = s->size - s->reqEnd;
+                            if (n > RD_REQ) n = RD_REQ;
+                            p32(rq, s->req); p32(rq + 4, s->list); p32(rq + 8, s->idx); p64(rq + 12, s->reqEnd); p32(rq + 20, (UINT) n);
+                            s->reqEnd += n;
+                            ask = TRUE;
+                        }
+                        LeaveCriticalSection(&g_cs);
+                        if (bad) break;
+                        if (ask) { snd(T_READ, rq, 24, NULL, 0); continue; }
+                        if (got) continue;
+                        DWORD w = 0;
+                        for (int k = 0; k < 60 && !g_dead; k++) { w = WaitForSingleObject(s->ev, 500); if (w != WAIT_TIMEOUT) break; }   /* 30 s sem dados = erro */
+                        if (g_dead || w == WAIT_TIMEOUT) { EnterCriticalSection(&g_cs); s->err = TRUE; LeaveCriticalSection(&g_cs); }
+                    }
+                    if (pcb) *pcb = done;
+                    if (done < cb && s->pos < s->size) return done ? S_OK : STG_E_READFAULT;
+                    return done == cb ? S_OK : S_FALSE;
+                }
+
+                static HRESULT STDMETHODCALLTYPE ST_Write(IStream *t, const void *pv, ULONG cb, ULONG *pcb) { return STG_E_ACCESSDENIED; }
+
+                static HRESULT STDMETHODCALLTYPE ST_Seek(IStream *t, LARGE_INTEGER mv, DWORD org, ULARGE_INTEGER *np) {
+                    Stream *s = (Stream *) t;
+                    LONGLONG base = org == STREAM_SEEK_SET ? 0 : org == STREAM_SEEK_CUR ? (LONGLONG) s->pos : org == STREAM_SEEK_END ? (LONGLONG) s->size : -1;
+                    if (base < 0) return STG_E_INVALIDFUNCTION;
+                    LONGLONG p = base + mv.QuadPart;
+                    if (p < 0) return STG_E_INVALIDFUNCTION;
+                    if ((u64) p > s->size) p = (LONGLONG) s->size;
+                    if ((u64) p != s->pos) {
+                        UINT old;
+                        BOOL pend;
+                        EnterCriticalSection(&g_cs);
+                        old = s->req; pend = s->reqEnd > s->pos || s->head;
+                        s->req = ++g_reqSeq;
+                        stream_drop(s);
+                        s->pos = s->reqEnd = (u64) p;
+                        LeaveCriticalSection(&g_cs);
+                        if (pend) snd1(T_CANCEL, old);
+                    }
+                    if (np) np->QuadPart = s->pos;
+                    return S_OK;
+                }
+
+                static HRESULT STDMETHODCALLTYPE ST_SetSize(IStream *t, ULARGE_INTEGER n) { return E_NOTIMPL; }
+                static HRESULT STDMETHODCALLTYPE ST_CopyTo(IStream *t, IStream *d, ULARGE_INTEGER cb, ULARGE_INTEGER *r, ULARGE_INTEGER *w) {
+                    static BYTE buf[1 << 20];                                               /* so o fio principal entra aqui */
+                    u64 left = cb.QuadPart, tr = 0, tw = 0;
+                    HRESULT hr = S_OK;
+                    while (left) {
+                        ULONG got = 0, put = 0, want = left > sizeof buf ? (ULONG) sizeof buf : (ULONG) left;
+                        hr = ST_Read(t, buf, want, &got);
+                        if (FAILED(hr) || !got) break;
+                        tr += got; left -= got;
+                        hr = d->lpVtbl->Write(d, buf, got, &put);
+                        tw += put;
+                        if (FAILED(hr) || put != got) { if (SUCCEEDED(hr)) hr = STG_E_MEDIUMFULL; break; }
+                    }
+                    if (r) r->QuadPart = tr;
+                    if (w) w->QuadPart = tw;
+                    return FAILED(hr) ? hr : S_OK;
+                }
+                static HRESULT STDMETHODCALLTYPE ST_Commit(IStream *t, DWORD f) { return S_OK; }
+                static HRESULT STDMETHODCALLTYPE ST_Revert(IStream *t) { return E_NOTIMPL; }
+                static HRESULT STDMETHODCALLTYPE ST_Lock(IStream *t, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { return STG_E_INVALIDFUNCTION; }
+                static HRESULT STDMETHODCALLTYPE ST_Unlock(IStream *t, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { return STG_E_INVALIDFUNCTION; }
+                static HRESULT STDMETHODCALLTYPE ST_Stat(IStream *t, STATSTG *st, DWORD f) {
+                    Stream *s = (Stream *) t;
+                    if (!st) return STG_E_INVALIDPOINTER;
+                    memset(st, 0, sizeof *st);
+                    st->type = STGTY_STREAM;
+                    st->cbSize.QuadPart = s->size;
+                    st->grfMode = STGM_READ;
+                    return S_OK;
+                }
+                static HRESULT STDMETHODCALLTYPE ST_Clone(IStream *t, IStream **o) { if (o) *o = NULL; return E_NOTIMPL; }
+
+                static IStreamVtbl g_stVtbl = { ST_QI, ST_AddRef, ST_Release, ST_Read, ST_Write, ST_Seek, ST_SetSize, ST_CopyTo, ST_Commit, ST_Revert, ST_Lock, ST_Unlock, ST_Stat, ST_Clone };
+
+                static IStream *stream_new(UINT list, UINT idx, u64 size) {
+                    Stream *s = xalloc(sizeof *s);
+                    s->vt = &g_stVtbl; s->ref = 1; s->list = list; s->idx = idx; s->size = size;
+                    s->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+                    s->t0 = GetTickCount();
+                    EnterCriticalSection(&g_cs);
+                    s->req = ++g_reqSeq;
+                    if (g_nstreams == g_capstreams) { g_capstreams = g_capstreams ? g_capstreams * 2 : 16; g_streams = xrealloc(g_streams, g_capstreams * sizeof(Stream *)); }
+                    g_streams[g_nstreams++] = s;
+                    LeaveCriticalSection(&g_cs);
+                    return (IStream *) s;
+                }
+
+                /* ------------------------------------------------------- objeto de dados (oferta remota) ---------------------------------------------- */
+                typedef struct AsyncVtbl {
+                    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+                    ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+                    ULONG (STDMETHODCALLTYPE *Release)(void *);
+                    HRESULT (STDMETHODCALLTYPE *SetAsyncMode)(void *, BOOL);
+                    HRESULT (STDMETHODCALLTYPE *GetAsyncMode)(void *, BOOL *);
+                    HRESULT (STDMETHODCALLTYPE *StartOperation)(void *, IBindCtx *);
+                    HRESULT (STDMETHODCALLTYPE *InOperation)(void *, BOOL *);
+                    HRESULT (STDMETHODCALLTYPE *EndOperation)(void *, HRESULT, IBindCtx *, DWORD);
+                } AsyncVtbl;
+
+                static const GUID IID_AsyncCap = { 0x3D8B0590, 0xF691, 0x11d2, { 0x8E, 0xA9, 0x00, 0x60, 0x97, 0xDF, 0x5B, 0xD4 } };
+
+                typedef struct DObj {
+                    IDataObjectVtbl *vt;
+                    AsyncVtbl *avt;
+                    LONG ref;
+                    UINT offer, list, n;
+                    REnt *e;
+                    DWORD tick;
+                    BOOL async, inOp;
+                } DObj;
+
+                static DObj *g_obj;                 /* oferta remota que esta (ou esteve) na area de transferencia daqui */
+
+                static BOOL obj_list(DObj *o) {
+                    if (o->e && (o->inOp || GetTickCount() - o->tick < 3000)) return TRUE;
+                    EnterCriticalSection(&g_cs);
+                    lrx_clear();
+                    g_lrx.active = TRUE; g_lrx.done = g_lrx.err = FALSE; g_lrx.offer = o->offer; g_lrx.tick = GetTickCount();
+                    ResetEvent(g_lrx.ev);
+                    LeaveCriticalSection(&g_cs);
+                    snd1(T_LISTREQ, o->offer);
+                    BOOL ok = FALSE;
+                    for (;;) {
+                        WaitForSingleObject(g_lrx.ev, 500);
+                        EnterCriticalSection(&g_cs);
+                        BOOL done = g_lrx.done, err = g_lrx.err, old = GetTickCount() - g_lrx.tick > 60000;
+                        if (done || err || old || g_dead) {
+                            g_lrx.active = FALSE;
+                            if (done && !err && !g_dead) {
+                                for (UINT i = 0; i < o->n; i++) free(o->e[i].name);
+                                free(o->e);
+                                o->e = g_lrx.e; o->n = g_lrx.n; o->list = g_lrx.list; o->tick = GetTickCount();
+                                g_lrx.e = NULL; g_lrx.n = g_lrx.cap = 0;
+                                ok = TRUE;
+                            }
+                            LeaveCriticalSection(&g_cs);
+                            break;
+                        }
+                        LeaveCriticalSection(&g_cs);
+                    }
+                    lg("lista da oferta %u: %s, %u itens", o->offer, ok ? "ok" : "FALHOU", ok ? o->n : 0);
+                    return ok;
+                }
+
+                static HRESULT STDMETHODCALLTYPE DO_QI(IDataObject *t, REFIID r, void **out) {
+                    DObj *o = (DObj *) t;
+                    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDataObject)) *out = o;
+                    else if (IsEqualIID(r, &IID_AsyncCap)) *out = &o->avt;
+                    else { *out = NULL; return E_NOINTERFACE; }
+                    InterlockedIncrement(&o->ref);
+                    return S_OK;
+                }
+                static ULONG STDMETHODCALLTYPE DO_AddRef(IDataObject *t) { return InterlockedIncrement(&((DObj *) t)->ref); }
+                static ULONG STDMETHODCALLTYPE DO_Release(IDataObject *t) {
+                    DObj *o = (DObj *) t;
+                    LONG r = InterlockedDecrement(&o->ref);
+                    if (r) return r;
+                    for (UINT i = 0; i < o->n; i++) free(o->e[i].name);
+                    free(o->e);
+                    free(o);
+                    return 0;
+                }
+
+                static HRESULT STDMETHODCALLTYPE DO_GetData(IDataObject *t, FORMATETC *fe, STGMEDIUM *sm) {
+                    DObj *o = (DObj *) t;
+                    if (!fe || !sm) return E_INVALIDARG;
+                    memset(sm, 0, sizeof *sm);
+                    if (fe->cfFormat == g_cfFGD && (fe->tymed & TYMED_HGLOBAL)) {
+                        if (!obj_list(o) || !o->n) return E_FAIL;
+                        SIZE_T sz = sizeof(UINT) + (SIZE_T) o->n * sizeof(FILEDESCRIPTORW);
+                        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sz);
+                        if (!h) return E_OUTOFMEMORY;
+                        FILEGROUPDESCRIPTORW *g = GlobalLock(h);
+                        g->cItems = o->n;
+                        for (UINT i = 0; i < o->n; i++) {
+                            FILEDESCRIPTORW *d = &g->fgd[i];
+                            d->dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_WRITESTIME | FD_PROGRESSUI;
+                            d->dwFileAttributes = o->e[i].attr ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+                            d->ftLastWriteTime.dwLowDateTime = (DWORD) o->e[i].mt; d->ftLastWriteTime.dwHighDateTime = (DWORD) (o->e[i].mt >> 32);
+                            d->nFileSizeLow = (DWORD) o->e[i].size; d->nFileSizeHigh = (DWORD) (o->e[i].size >> 32);
+                            lstrcpynW(d->cFileName, o->e[i].name, MAX_PATH);
+                        }
+                        GlobalUnlock(h);
+                        sm->tymed = TYMED_HGLOBAL; sm->hGlobal = h;
+                        return S_OK;
+                    }
+                    if (fe->cfFormat == g_cfFC && (fe->tymed & TYMED_ISTREAM)) {
+                        if (!o->e && !obj_list(o)) return E_FAIL;
+                        if (fe->lindex < 0 || (UINT) fe->lindex >= o->n || o->e[fe->lindex].attr) return DV_E_LINDEX;
+                        sm->tymed = TYMED_ISTREAM;
+                        sm->pstm = stream_new(o->list, o->e[fe->lindex].ridx, o->e[fe->lindex].size);
+                        return S_OK;
+                    }
+                    if (fe->cfFormat == g_cfPDE && (fe->tymed & TYMED_HGLOBAL)) {
+                        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+                        if (!h) return E_OUTOFMEMORY;
+                        *(DWORD *) GlobalLock(h) = DROPEFFECT_COPY;
+                        GlobalUnlock(h);
+                        sm->tymed = TYMED_HGLOBAL; sm->hGlobal = h;
+                        return S_OK;
+                    }
+                    return DV_E_FORMATETC;
+                }
+                static HRESULT STDMETHODCALLTYPE DO_GetDataHere(IDataObject *t, FORMATETC *fe, STGMEDIUM *sm) { return E_NOTIMPL; }
+                static HRESULT STDMETHODCALLTYPE DO_QueryGetData(IDataObject *t, FORMATETC *fe) {
+                    if (!fe) return E_INVALIDARG;
+                    if ((fe->cfFormat == g_cfFGD || fe->cfFormat == g_cfPDE) && (fe->tymed & TYMED_HGLOBAL)) return S_OK;
+                    if (fe->cfFormat == g_cfFC && (fe->tymed & TYMED_ISTREAM)) return S_OK;
+                    return DV_E_FORMATETC;
+                }
+                static HRESULT STDMETHODCALLTYPE DO_Canon(IDataObject *t, FORMATETC *a, FORMATETC *b) { if (b) b->ptd = NULL; return E_NOTIMPL; }
+                static HRESULT STDMETHODCALLTYPE DO_SetData(IDataObject *t, FORMATETC *fe, STGMEDIUM *sm, BOOL rel) {
+                    if (rel && sm) ReleaseStgMedium(sm);                                    /* o Explorer avisa "Paste Succeeded" etc.: aceita e ignora */
+                    return S_OK;
+                }
+                static HRESULT STDMETHODCALLTYPE DO_Enum(IDataObject *t, DWORD dir, IEnumFORMATETC **out) {
+                    if (dir != DATADIR_GET) return E_NOTIMPL;
+                    FORMATETC f[3] = {
+                        { (CLIPFORMAT) g_cfFGD, NULL, DVASPECT_CONTENT, 0, TYMED_HGLOBAL },
+                        { (CLIPFORMAT) g_cfFC, NULL, DVASPECT_CONTENT, 0, TYMED_ISTREAM },     /* lindex 0 (nao -1): senao o OLE recusa os pedidos por indice */
+                        { (CLIPFORMAT) g_cfPDE, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL } };
+                    return SHCreateStdEnumFmtEtc(3, f, out);
+                }
+                static HRESULT STDMETHODCALLTYPE DO_DAdvise(IDataObject *t, FORMATETC *fe, DWORD f, IAdviseSink *s, DWORD *c) { return OLE_E_ADVISENOTSUPPORTED; }
+                static HRESULT STDMETHODCALLTYPE DO_DUnadvise(IDataObject *t, DWORD c) { return OLE_E_ADVISENOTSUPPORTED; }
+                static HRESULT STDMETHODCALLTYPE DO_EnumDAdvise(IDataObject *t, IEnumSTATDATA **e) { return OLE_E_ADVISENOTSUPPORTED; }
+
+                static IDataObjectVtbl g_doVtbl = { DO_QI, DO_AddRef, DO_Release, DO_GetData, DO_GetDataHere, DO_QueryGetData, DO_Canon, DO_SetData, DO_Enum, DO_DAdvise, DO_DUnadvise, DO_EnumDAdvise };
+
+                #define AOBJ(p) ((DObj *) ((char *) (p) - offsetof(DObj, avt)))
+                static HRESULT STDMETHODCALLTYPE AS_QI(void *p, REFIID r, void **o) { return DO_QI((IDataObject *) AOBJ(p), r, o); }
+                static ULONG STDMETHODCALLTYPE AS_AddRef(void *p) { return DO_AddRef((IDataObject *) AOBJ(p)); }
+                static ULONG STDMETHODCALLTYPE AS_Release(void *p) { return DO_Release((IDataObject *) AOBJ(p)); }
+                static HRESULT STDMETHODCALLTYPE AS_SetMode(void *p, BOOL b) { AOBJ(p)->async = b; return S_OK; }
+                static HRESULT STDMETHODCALLTYPE AS_GetMode(void *p, BOOL *b) { if (!b) return E_INVALIDARG; *b = AOBJ(p)->async ? VARIANT_TRUE : FALSE; return S_OK; }
+                static HRESULT STDMETHODCALLTYPE AS_Start(void *p, IBindCtx *c) { AOBJ(p)->inOp = TRUE; lg("colagem comecou (oferta %u)", AOBJ(p)->offer); return S_OK; }
+                static HRESULT STDMETHODCALLTYPE AS_InOp(void *p, BOOL *b) { if (!b) return E_INVALIDARG; *b = AOBJ(p)->inOp; return S_OK; }
+                static HRESULT STDMETHODCALLTYPE AS_End(void *p, HRESULT hr, IBindCtx *c, DWORD eff) { AOBJ(p)->inOp = FALSE; lg("colagem terminou (oferta %u, hr %08lx)", AOBJ(p)->offer, (unsigned long) hr); return S_OK; }
+                static AsyncVtbl g_asVtbl = { AS_QI, AS_AddRef, AS_Release, AS_SetMode, AS_GetMode, AS_Start, AS_InOp, AS_End };
+
+                /* ------------------------------------------------------- area de transferencia local -------------------------------------------------- */
+                static char *g_lastText;            /* ultimo texto enviado ou recebido, sem os CR (evita eco) */
+
+                static BOOL clip_open(void) {
+                    for (int i = 0; i < 20; i++) { if (OpenClipboard(g_hwnd)) return TRUE; Sleep(15); }
+                    return FALSE;
+                }
+
+                static char *strip_cr(const char *s) {
+                    char *r = xalloc(strlen(s) + 1), *o = r;
+                    for (; *s; s++) if (*s != '\\r') *o++ = *s;
+                    *o = 0;
+                    return r;
+                }
+
+                static void obj_forget(BOOL clear) {
+                    if (!g_obj) return;
+                    if (clear && OleIsCurrentClipboard((IDataObject *) g_obj) == S_OK) OleSetClipboard(NULL);
+                    DO_Release((IDataObject *) g_obj);
+                    g_obj = NULL;
+                }
+
+                static void local_offer_set(WCHAR **roots, UINT n) {
+                    UINT old, id = 0;
+                    EnterCriticalSection(&g_cs);
+                    old = g_loffer;
+                    for (UINT i = 0; i < g_lnroots; i++) free(g_lroots[i]);
+                    free(g_lroots);
+                    g_lroots = roots; g_lnroots = n;
+                    g_loffer = id = n ? ++g_lofferSeq : 0;
+                    LeaveCriticalSection(&g_cs);
+                    if (id) { snd2(T_OFFER, id, n); lg("arquivos copiados aqui: oferta %u, %u itens", id, n); }
+                    else if (old) snd1(T_RELEASE, old);
+                }
+
+                /* a area de transferencia daqui mudou (ou force: o outro lado acabou de conectar) */
+                static void on_clip(BOOL force) {
+                    if (g_obj && OleIsCurrentClipboard((IDataObject *) g_obj) == S_OK) {    /* fomos nos (oferta remota): os arquivos locais sairam */
+                        EnterCriticalSection(&g_cs);
+                        for (UINT i = 0; i < g_lnroots; i++) free(g_lroots[i]);
+                        free(g_lroots);
+                        g_lroots = NULL; g_lnroots = 0; g_loffer = 0;
+                        LeaveCriticalSection(&g_cs);
+                        return;
+                    }
+                    obj_forget(FALSE);
+                    if (!force && GetClipboardOwner() == g_hwnd) return;                   /* texto que nos mesmos pusemos */
+                    if (IsClipboardFormatAvailable(CF_HDROP)) {
+                        WCHAR **roots = NULL; UINT n = 0;
+                        if (clip_open()) {
+                            HDROP h = (HDROP) GetClipboardData(CF_HDROP);
+                            if (h) {
+                                UINT c = DragQueryFileW(h, 0xFFFFFFFF, NULL, 0);
+                                roots = xalloc((c + 1) * sizeof(WCHAR *));
+                                for (UINT i = 0; i < c; i++) {
+                                    UINT l = DragQueryFileW(h, i, NULL, 0);
+                                    if (!l) continue;
+                                    WCHAR *p = xalloc((l + 2) * sizeof(WCHAR));
+                                    DragQueryFileW(h, i, p, l + 1);
+                                    roots[n++] = p;
+                                }
+                            }
+                            CloseClipboard();
+                        }
+                        if (n) { local_offer_set(roots, n); return; }
+                        free(roots);
+                    }
+                    local_offer_set(NULL, 0);
+                    if (IsClipboardFormatAvailable(CF_UNICODETEXT) && clip_open()) {
+                        char *u = NULL;
+                        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+                        if (h) {
+                            const WCHAR *w = GlobalLock(h);
+                            if (w) {
+                                SIZE_T max = GlobalSize(h) / sizeof(WCHAR), len = 0;
+                                while (len < max && w[len]) len++;
+                                if (len > 0 && len < (1u << 20)) u = to_utf8(w, (int) len, NULL);
+                                GlobalUnlock(h);
+                            }
+                        }
+                        CloseClipboard();
+                        if (u) {
+                            char *nrm = strip_cr(u);
+                            if (!g_lastText || strcmp(g_lastText, nrm)) {
+                                free(g_lastText);
+                                g_lastText = nrm;
+                                snd(T_TEXT, u, (DWORD) strlen(u), NULL, 0);
+                                lg("texto daqui enviado: %u bytes", (UINT) strlen(u));
+                            } else free(nrm);
+                            free(u);
+                        }
+                    }
+                }
+
+                static void on_text(char *u) {
+                    char *nrm = strip_cr(u);
+                    free(u);
+                    free(g_lastText);
+                    g_lastText = nrm;
+                    size_t n = strlen(nrm), extra = 0;
+                    for (size_t i = 0; i < n; i++) if (nrm[i] == '\\n') extra++;
+                    char *crlf = xalloc(n + extra + 1), *o = crlf;
+                    for (size_t i = 0; i < n; i++) { if (nrm[i] == '\\n') *o++ = '\\r'; *o++ = nrm[i]; }
+                    *o = 0;
+                    int wn;
+                    WCHAR *w = from_utf8(crlf, (int) strlen(crlf), &wn);
+                    free(crlf);
+                    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, ((SIZE_T) wn + 1) * sizeof(WCHAR));
+                    if (h) {
+                        memcpy(GlobalLock(h), w, ((SIZE_T) wn + 1) * sizeof(WCHAR));
+                        GlobalUnlock(h);
+                        if (clip_open()) {
+                            EmptyClipboard();
+                            if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+                            CloseClipboard();
+                            lg("texto do outro lado: %d caracteres", wn);
+                        } else GlobalFree(h);
+                    }
+                    free(w);
+                }
+
+                static void on_offer(UINT id) {
+                    obj_forget(FALSE);
+                    DObj *o = xalloc(sizeof *o);
+                    o->vt = &g_doVtbl; o->avt = &g_asVtbl; o->ref = 1; o->offer = id; o->async = TRUE;
+                    HRESULT hr = E_FAIL;
+                    for (int i = 0; i < 20; i++) { hr = OleSetClipboard((IDataObject *) o); if (hr != CLIPBRD_E_CANT_OPEN) break; Sleep(15); }
+                    lg("oferta %u do outro lado na area de transferencia: hr %08lx", id, (unsigned long) hr);
+                    if (FAILED(hr)) { DO_Release((IDataObject *) o); return; }
+                    g_obj = o;
+                }
+
+                static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+                    switch (m) {
+                        case WM_CLIPBOARDUPDATE: SetTimer(h, 1, 80, NULL); return 0;        /* espera quem copiou terminar de mexer na area de transferencia */
+                        case WM_TIMER: KillTimer(h, 1); on_clip(FALSE); return 0;
+                        case WM_A_HELLO:
+                            obj_forget(TRUE);
+                            free(g_lastText); g_lastText = NULL;
+                            if (g_host) on_clip(TRUE);                                      /* so o host anuncia o que ja tinha copiado */
+                            else {                                                          /* convidado: so os arquivos, se houver */
+                                EnterCriticalSection(&g_cs);
+                                UINT id = g_loffer, n = g_lnroots;
+                                LeaveCriticalSection(&g_cs);
+                                if (id) snd2(T_OFFER, id, n);
+                            }
+                            return 0;
+                        case WM_A_TEXT: on_text((char *) l); return 0;
+                        case WM_A_OFFER: on_offer((UINT) w); return 0;
+                        case WM_A_RELEASE: if (g_obj && g_obj->offer == (UINT) w) obj_forget(TRUE); return 0;
+                        case WM_A_QUIT: PostQuitMessage(0); return 0;
+                    }
+                    return DefWindowProcW(h, m, w, l);
+                }
+
+                static DWORD WINAPI rx_thread(LPVOID x) {
+                    BYTE h[8];
+                    BYTE *buf = xalloc(MAXFRAME + 16);
+                    for (;;) {
+                        if (!rd_all(g_in, h, 8)) break;
+                        UINT type = g32(h), n = g32(h + 4);
+                        if (n > MAXFRAME) { lg("quadro invalido: tipo %u, %u bytes", type, n); break; }
+                        if (n && !rd_all(g_in, buf, n)) break;
+                        switch (type) {
+                            case T_HELLO:
+                                if (n >= 8 && g32(buf) == MAGIC) { lg("outro lado conectado (versao %u)", g32(buf + 4)); PostMessageW(g_hwnd, WM_A_HELLO, 0, 0); }
+                                break;
+                            case T_TEXT: {
+                                char *u = xalloc(n + 1);
+                                memcpy(u, buf, n);
+                                if (strlen(u) == n) PostMessageW(g_hwnd, WM_A_TEXT, 0, (LPARAM) u); else free(u);
+                                break;
+                            }
+                            case T_OFFER: if (n >= 8) PostMessageW(g_hwnd, WM_A_OFFER, g32(buf), 0); break;
+                            case T_RELEASE: if (n >= 4) PostMessageW(g_hwnd, WM_A_RELEASE, g32(buf), 0); break;
+                            case T_LISTREQ: if (n >= 4) job_add(T_LISTREQ, g32(buf), 0, 0, 0, 0); break;
+                            case T_READ: if (n >= 24) job_add(T_READ, g32(buf), g32(buf + 4), g32(buf + 8), g64(buf + 12), g32(buf + 20)); break;
+                            case T_CANCEL:
+                                if (n >= 4) { EnterCriticalSection(&g_cs); g_cancel[g_cancelPos++ % 32] = g32(buf); LeaveCriticalSection(&g_cs); }
+                                break;
+                            case T_LIST: rx_list(buf, n); break;
+                            case T_DATA: rx_data(buf, n, FALSE); break;
+                            case T_ERR: rx_data(buf, n, TRUE); break;
+                            default: break;
+                        }
+                    }
+                    g_dead = 1;
+                    lg("canal fechou na leitura");
+                    SetEvent(g_jobEv);
+                    PostMessageW(g_hwnd, WM_A_QUIT, 0, 0);
+                    return 0;
+                }
+
+                static int agent_main(BOOL host) {
+                    g_host = host;
+                    log_open(host ? L"host" : L"agent");
+                    g_in = GetStdHandle(STD_INPUT_HANDLE);
+                    g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+                    if (!g_in || g_in == INVALID_HANDLE_VALUE || !g_out || g_out == INVALID_HANDLE_VALUE) { lg("sem stdin/stdout"); return 2; }
+                    InitializeCriticalSection(&g_csOut);
+                    InitializeCriticalSection(&g_cs);
+                    g_jobEv = CreateEventW(NULL, FALSE, FALSE, NULL);
+                    g_lrx.ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+                    if (FAILED(OleInitialize(NULL))) { lg("OleInitialize falhou"); return 3; }
+                    g_cfFGD = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW);
+                    g_cfFC = RegisterClipboardFormatW(CFSTR_FILECONTENTS);
+                    g_cfPDE = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+                    WNDCLASSW wc;
+                    memset(&wc, 0, sizeof wc);
+                    wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"vm_agent_tools";
+                    RegisterClassW(&wc);
+                    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"vm_agent_tools", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+                    if (!g_hwnd) { lg("sem janela"); return 4; }
+                    AddClipboardFormatListener(g_hwnd);
+                    lg("agente no ar (%s)", host ? "host" : "convidado");
+                    BYTE hello[8];
+                    p32(hello, MAGIC); p32(hello + 4, 1);
+                    snd(T_HELLO, hello, 8, NULL, 0);
+                    CloseHandle(CreateThread(NULL, 0, rx_thread, NULL, 0, NULL));
+                    HANDLE st = CreateThread(NULL, 0, srv_thread, NULL, 0, NULL);
+                    MSG m;
+                    while (GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+                    g_dead = 1;
+                    SetEvent(g_jobEv);
+                    RemoveClipboardFormatListener(g_hwnd);
+                    obj_forget(TRUE);
+                    WaitForSingleObject(st, 3000);
+                    OleUninitialize();
+                    lg("agente saiu");
+                    return 0;
+                }
+
+                /* ================================================================ modo service ======================================================== */
+                static SERVICE_STATUS_HANDLE g_ssh;
+                static HANDLE g_stop;
+                static HANDLE g_port, g_cIn, g_cOut;            /* porta; escrita no stdin do agente; leitura do stdout do agente */
+
+                static void svc_state(DWORD st) {
+                    SERVICE_STATUS s;
+                    memset(&s, 0, sizeof s);
+                    s.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+                    s.dwCurrentState = st;
+                    s.dwControlsAccepted = st == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+                    SetServiceStatus(g_ssh, &s);
+                }
+
+                static DWORD WINAPI svc_ctrl(DWORD c, DWORD t, LPVOID d, LPVOID x) {
+                    if (c == SERVICE_CONTROL_STOP || c == SERVICE_CONTROL_SHUTDOWN) { svc_state(SERVICE_STOP_PENDING); SetEvent(g_stop); }
+                    return NO_ERROR;
+                }
+
+                static BOOL port_io(BOOL write, BYTE *p, DWORD n, DWORD *done) {
+                    OVERLAPPED ov;
+                    memset(&ov, 0, sizeof ov);
+                    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    BOOL ok = write ? WriteFile(g_port, p, n, NULL, &ov) : ReadFile(g_port, p, n, NULL, &ov);
+                    if (!ok && GetLastError() != ERROR_IO_PENDING) { CloseHandle(ov.hEvent); return FALSE; }
+                    ok = GetOverlappedResult(g_port, &ov, done, TRUE);
+                    CloseHandle(ov.hEvent);
+                    return ok;
+                }
+
+                static DWORD WINAPI relay_p2c(LPVOID x) {                                   /* porta -> agente */
+                    BYTE *b = xalloc(CHUNK);
+                    for (;;) {
+                        DWORD n = 0;
+                        if (!port_io(FALSE, b, CHUNK, &n)) { lg("porta: leitura parou (erro %lu)", GetLastError()); break; }
+                        if (n && !wr_all(g_cIn, b, n)) break;
+                    }
+                    free(b);
+                    return 0;
+                }
+
+                static DWORD WINAPI relay_c2p(LPVOID x) {                                   /* agente -> porta, em pedacos de ate 32 KB */
+                    BYTE *b = xalloc(32768);
+                    for (;;) {
+                        DWORD n = 0, w = 0, o = 0;
+                        if (!ReadFile(g_cOut, b, 32768, &n, NULL) || !n) break;
+                        while (o < n) { if (!port_io(TRUE, b + o, n - o, &w) || !w) { lg("porta: escrita parou (erro %lu)", GetLastError()); free(b); return 0; } o += w; }
+                    }
+                    free(b);
+                    return 0;
+                }
+
+                static BOOL svc_wait(DWORD ms) { return WaitForSingleObject(g_stop, ms) == WAIT_OBJECT_0; }
+
+                static void svc_session(DWORD sid, HANDLE tok) {
+                    WCHAR exe[600], cmd[700];
+                    HANDLE inR = NULL, inW = NULL, outR = NULL, outW = NULL, ptok = NULL;
+                    void *env = NULL;
+                    PROCESS_INFORMATION pi;
+                    STARTUPINFOW si;
+                    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+                    memset(&pi, 0, sizeof pi);
+                    g_port = CreateFileW(PORT_PATH, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+                    if (g_port == INVALID_HANDLE_VALUE) { lg("porta %ls nao abriu (erro %lu)", PORT_PATH, GetLastError()); svc_wait(5000); return; }
+                    if (!CreatePipe(&inR, &inW, &sa, 1 << 20) || !CreatePipe(&outR, &outW, &sa, 1 << 20)) goto end;
+                    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+                    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+                    if (!DuplicateTokenEx(tok, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &ptok)) { lg("DuplicateTokenEx: erro %lu", GetLastError()); goto end; }
+                    CreateEnvironmentBlock(&env, ptok, FALSE);
+                    GetModuleFileNameW(NULL, exe, 600);
+                    wsprintfW(cmd, L"\\"%s\\" agent", exe);
+                    memset(&si, 0, sizeof si);
+                    si.cb = sizeof si;
+                    si.dwFlags = STARTF_USESTDHANDLES;
+                    si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = NULL;
+                    si.lpDesktop = L"winsta0\\\\default";
+                    if (!CreateProcessAsUserW(ptok, exe, cmd, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env, NULL, &si, &pi)) { lg("CreateProcessAsUser: erro %lu", GetLastError()); goto end; }
+                    lg("agente lancado na sessao %lu (pid %lu)", sid, pi.dwProcessId);
+                    CloseHandle(inR); inR = NULL;
+                    CloseHandle(outW); outW = NULL;
+                    g_cIn = inW; g_cOut = outR;
+                    HANDLE w[4];
+                    w[0] = g_stop; w[1] = pi.hProcess;
+                    w[2] = CreateThread(NULL, 0, relay_p2c, NULL, 0, NULL);
+                    w[3] = CreateThread(NULL, 0, relay_c2p, NULL, 0, NULL);
+                    for (;;) {
+                        DWORD r = WaitForMultipleObjects(4, w, FALSE, 2000);
+                        if (r != WAIT_TIMEOUT) break;
+                        if (WTSGetActiveConsoleSessionId() != sid) { lg("sessao ativa mudou"); break; }
+                    }
+                    TerminateProcess(pi.hProcess, 0);
+                    WaitForSingleObject(pi.hProcess, 3000);
+                    CancelIoEx(g_port, NULL);
+                    CloseHandle(inW); inW = NULL;                                           /* solta o relay_p2c se estiver escrevendo */
+                    WaitForSingleObject(w[3], 3000);                                        /* o stdout do agente fechou com ele */
+                    CloseHandle(g_port); g_port = INVALID_HANDLE_VALUE;
+                    WaitForSingleObject(w[2], 3000);
+                    CloseHandle(w[2]); CloseHandle(w[3]);
+                    lg("sessao %lu encerrada", sid);
+                end:
+                    if (pi.hProcess) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+                    if (env) DestroyEnvironmentBlock(env);
+                    if (ptok) CloseHandle(ptok);
+                    if (inR) CloseHandle(inR);
+                    if (inW) CloseHandle(inW);
+                    if (outR) CloseHandle(outR);
+                    if (outW) CloseHandle(outW);
+                    if (g_port && g_port != INVALID_HANDLE_VALUE) { CloseHandle(g_port); g_port = INVALID_HANDLE_VALUE; }
+                    svc_wait(1000);
+                }
+
+                static void WINAPI svc_main(DWORD argc, LPWSTR *argv) {
+                    g_ssh = RegisterServiceCtrlHandlerExW(SVC_NAME, svc_ctrl, NULL);
+                    if (!g_ssh) return;
+                    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    svc_state(SERVICE_RUNNING);
+                    lg("servico no ar");
+                    while (!svc_wait(0)) {
+                        DWORD sid = WTSGetActiveConsoleSessionId();
+                        HANDLE tok = NULL;
+                        if (sid == 0xFFFFFFFF || !WTSQueryUserToken(sid, &tok)) { if (svc_wait(2000)) break; continue; }   /* ninguem logado ainda */
+                        svc_session(sid, tok);
+                        CloseHandle(tok);
+                    }
+                    lg("servico parou");
+                    svc_state(SERVICE_STOPPED);
+                }
+
+                /* ============================================================ install / uninstall ===================================================== */
+                static void kill_others(const WCHAR *target) {
+                    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                    if (s == INVALID_HANDLE_VALUE) return;
+                    PROCESSENTRY32W pe;
+                    pe.dwSize = sizeof pe;
+                    if (Process32FirstW(s, &pe)) do {
+                        if (pe.th32ProcessID == GetCurrentProcessId() || lstrcmpiW(pe.szExeFile, EXE_NAME)) continue;
+                        HANDLE p = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                        if (!p) continue;
+                        WCHAR path[600];
+                        DWORD n = 600;
+                        if (QueryFullProcessImageNameW(p, 0, path, &n) && !lstrcmpiW(path, target)) { TerminateProcess(p, 0); WaitForSingleObject(p, 3000); }
+                        CloseHandle(p);
+                    } while (Process32NextW(s, &pe));
+                    CloseHandle(s);
+                }
+
+                static void svc_stop_delete(SC_HANDLE scm, BOOL del) {
+                    SC_HANDLE sv = OpenServiceW(scm, SVC_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+                    if (!sv) return;
+                    SERVICE_STATUS st;
+                    ControlService(sv, SERVICE_CONTROL_STOP, &st);
+                    for (int i = 0; i < 50; i++) { if (!QueryServiceStatus(sv, &st) || st.dwCurrentState == SERVICE_STOPPED) break; Sleep(200); }
+                    if (del) DeleteService(sv);
+                    CloseServiceHandle(sv);
+                }
+
+                static int install_main(BOOL un) {
+                    WCHAR self[600], dir[600], target[700], cmd[800];
+                    log_open(L"install");
+                    GetModuleFileNameW(NULL, self, 600);
+                    if (!GetEnvironmentVariableW(L"ProgramFiles", dir, 500)) lstrcpyW(dir, L"C:\\\\Program Files");
+                    lstrcatW(dir, L"\\\\yvm");
+                    wsprintfW(target, L"%s\\\\%s", dir, EXE_NAME);
+                    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+                    if (!scm) { lg("OpenSCManager: erro %lu (precisa de administrador)", GetLastError()); return 5; }
+                    svc_stop_delete(scm, un);
+                    kill_others(target);
+                    if (un) {
+                        if (!DeleteFileW(target)) MoveFileExW(target, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+                        RemoveDirectoryW(dir);
+                        CloseServiceHandle(scm);
+                        return 0;
+                    }
+                    CreateDirectoryW(dir, NULL);
+                    if (lstrcmpiW(self, target)) {
+                        BOOL ok = FALSE;
+                        for (int i = 0; i < 20 && !ok; i++) { ok = CopyFileW(self, target, FALSE); if (!ok) Sleep(250); }
+                        if (!ok) { lg("copia para %ls: erro %lu", target, GetLastError()); CloseServiceHandle(scm); return 6; }
+                    }
+                    wsprintfW(cmd, L"\\"%s\\" service", target);
+                    SC_HANDLE sv = CreateServiceW(scm, SVC_NAME, L"Vm Agent Tools", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+                    if (!sv && GetLastError() == ERROR_SERVICE_EXISTS) {
+                        sv = OpenServiceW(scm, SVC_NAME, SERVICE_ALL_ACCESS);
+                        if (sv) ChangeServiceConfigW(sv, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL, L"Vm Agent Tools");
+                    }
+                    if (!sv) { lg("CreateService: erro %lu", GetLastError()); CloseServiceHandle(scm); return 7; }
+                    SERVICE_DESCRIPTIONW sd = { L"Copiar e colar (texto, arquivos e pastas) entre o host e esta maquina virtual do Vm." };
+                    ChangeServiceConfig2W(sv, SERVICE_CONFIG_DESCRIPTION, &sd);
+                    int rc = StartServiceW(sv, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING ? 0 : 8;
+                    if (rc) lg("StartService: erro %lu", GetLastError());
+                    CloseServiceHandle(sv);
+                    CloseServiceHandle(scm);
+                    return rc;
+                }
+
+                int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int show) {
+                    int argc = 0;
+                    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+                    const WCHAR *mode = argc > 1 ? argv[1] : L"";
+                    if (!lstrcmpiW(mode, L"agent")) return agent_main(argc > 2 && !lstrcmpiW(argv[2], L"-host"));
+                    if (!lstrcmpiW(mode, L"install")) return install_main(FALSE);
+                    if (!lstrcmpiW(mode, L"uninstall")) return install_main(TRUE);
+                    if (!lstrcmpiW(mode, L"service")) {
+                        log_open(L"service");
+                        SERVICE_TABLE_ENTRYW t[] = { { (LPWSTR) SVC_NAME, svc_main }, { NULL, NULL } };
+                        return StartServiceCtrlDispatcherW(t) ? 0 : 9;
+                    }
+                    MessageBoxW(NULL, L"vm_agent_tools: agente do Vm (copiar e colar entre host e convidado).\\n\\nUso: vm_agent_tools install | uninstall", L"vm_agent_tools", MB_OK);
+                    return 1;
+                }
+                """;
             case "tools/build-native.ps1": return """
                 # Compila native\\yvmjni.c -> D:\\files\\yvm\\build\\yvm.dll (gcc do msys2 ucrt64; MSVC nao esta instalado)
                 $ErrorActionPreference = 'Stop'
@@ -79685,6 +81032,20 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 if ($LASTEXITCODE -ne 0) { throw "gcc falhou" }
                 foreach ($n in 'libvirglrenderer-1.dll', 'libepoxy-0.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll') { Copy-Item "$bin\\$n" $out }
                 """;
+            case "tools/build-agent.ps1": return """
+                # Compila native\\vm_agent_tools.c -> D:\\files\\yvm\\build\\vm_agent_tools.exe (gcc do msys2 ucrt64)
+                # O mesmo exe roda no Windows convidado (servico + agente) e no host (agent -host, lancado pelo Vm).
+                $ErrorActionPreference = 'Stop'
+                $root = Split-Path $PSScriptRoot -Parent
+                $out = 'D:\\files\\yvm\\build'
+                New-Item -ItemType Directory -Force $out | Out-Null
+                $env:PATH = 'C:\\msys64\\ucrt64\\bin;' + $env:PATH   # gcc precisa das DLLs do ucrt64 no PATH
+                & 'C:\\msys64\\ucrt64\\bin\\gcc.exe' -O2 -s -Wall -mwindows -static-libgcc `
+                    -o "$out\\vm_agent_tools.exe" "$root\\native\\vm_agent_tools.c" `
+                    -lole32 -lshell32 -luuid -ladvapi32 -luser32 -lwtsapi32 -luserenv
+                if ($LASTEXITCODE -ne 0) { throw "gcc falhou" }
+                Get-Item "$out\\vm_agent_tools.exe" | Select-Object Name, Length
+                """;
             case "tools/gen-blobs.ps1": return """
                 # Regenera a regiao @@BLOBS do Vm.java.
                 #   tools\\gen-blobs.ps1          (padrao) so a yvm.dll (se D:\\files\\yvm\\build\\yvm.dll existir) e os fontes que nao sao Java.
@@ -79692,7 +81053,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 #                                Nao precisa de nada fora da pasta yvm (sem a DLL compilada, a embutida e mantida).
                 #   tools\\gen-blobs.ps1 -Cache   tudo: recria tambem o yvm\\VmCache.java (driver AEHD, firmware OVMF, ACPI, SMBIOS) e o SHA dele.
                 #                                So quando um arquivo fixo mudar; o VmCache.java novo precisa ser SUBIDO no git do utility_y.
-                #                                Precisa de ..\\qemuVhdx-projeto\\aehd e de D:\\files\\yvm\\capture\\bin (tools\\capture-extract.ps1).
+                #                                Precisa de ..\\qemuVhdx-projeto\\aehd, de D:\\files\\yvm\\capture\\bin (tools\\capture-extract.ps1) e do vm_agent_tools.exe (tools\\build-agent.ps1).
                 # Base64 em pedacos de 4000 caracteres + SHA-256 do conteudo final. Blobs marcados gz vao comprimidos (GZIP) e o Java
                 # descomprime ao extrair; o SHA-256 e do arquivo ja descomprimido. Rode antes: tools\\build-native.ps1 (DLL).
                 param([switch]$Cache)
@@ -79735,6 +81096,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     $blobs['smbios-anchor.bin'] = @{ path = "$cap\\smbios-anchor.bin"; gz = $false }
                     foreach ($n in 'vgpusrv.exe', 'viogpuap.exe') { $blobs[$n] = @{ path = "$cap\\$n"; gz = $true } }   # Windows: servico que troca a resolucao (viogpudo\\w11\\amd64 do virtio-win.iso)
                     foreach ($n in 'yvmgl.dll', 'libvirglrenderer-1.dll', 'libepoxy-0.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll') { $blobs[$n] = @{ path = "D:\\files\\yvm\\build\\gl\\$n"; gz = $true } }   # video 3D (tools\\build-gl.ps1)
+                    $blobs['vm_agent_tools.exe'] = @{ path = 'D:\\files\\yvm\\build\\vm_agent_tools.exe'; gz = $true }   # agente de copiar e colar (tools\\build-agent.ps1): convidado Windows e host
                     foreach ($n in 1..16) {
                         foreach ($k in 'tables', 'rsdp', 'loader') {
                             $blobs["acpi-smp$n-$k.bin"] = @{ path = "$cap\\acpi-smp$n-$k.bin"; gz = $true }
@@ -79842,7 +81204,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                 # Fontes que nao sao Java (so o Vm.java vai para o git): entram como texto no Vm.java e saem com `y vm fontes PASTA`.
                 # Cada linha perde os espacos do fim; \\ vira \\\\ (bloco de texto do Java). So ASCII.
-                $srcFiles = 'native/yvmjni.c', 'native/yvmgl.c', 'tools/build-native.ps1', 'tools/build-gl.ps1', 'tools/gen-blobs.ps1', 'tools/build-test.ps1', 'tools/capture.ps1', 'tools/capture-extract.ps1', 'tools/test/pc.S', 'tools/test/dump.S'
+                $srcFiles = 'native/yvmjni.c', 'native/yvmgl.c', 'native/vm_agent_tools.c', 'tools/build-native.ps1', 'tools/build-gl.ps1', 'tools/build-agent.ps1', 'tools/gen-blobs.ps1', 'tools/build-test.ps1', 'tools/capture.ps1', 'tools/capture-extract.ps1', 'tools/test/pc.S', 'tools/test/dump.S'
                 $q3 = '"' * 3
                 $sf = New-Object System.Text.StringBuilder
                 [void]$sf.AppendLine($srcMark + ' (DLL nativa, scripts de build e de teste): y vm fontes PASTA')
