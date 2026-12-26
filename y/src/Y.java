@@ -75532,6 +75532,17 @@ class Vm{
     // -ubuntu / -alpine [-iso a.iso] [-disco b.vhdx]... [-cpu N] [-ram X] [-snapshot] [-fwd H:V] [-v]
     void profileCmd(String[] a) throws Exception {
         String p = a[0].substring(1);
+        // recusa o que nao conhece: uma opcao digitada errado ou um pedaco solto (ex.: lixo depois do ^ no cmd) era ignorado calado e a VM subia diferente do pedido
+        {
+            java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
+            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-comSom", "-comMic", "-3D", "-nogui", "-v", "-nat-v");
+            for (int i = 1; i < a.length; i++) {
+                String x = a[i];
+                if (com.contains(x)) { if (i + 1 >= a.length) throw new RuntimeException("falta o valor de " + x); i++; }
+                else if (x.equals("-tap") || x.equals("-bridge")) { if (i + 1 < a.length && !a[i + 1].startsWith("-")) i++; }
+                else if (!sem.contains(x)) throw new RuntimeException("opcao desconhecida: \"" + x + "\" (argumento " + i + "). Veja: y vm -h. No cmd, o ^ de continuar a linha tem de ser o ultimo caractere.");
+            }
+        }
         boolean andr = p.equals("android");   // Android x86 (LineageOS-pc): disco AHCI, rede e1000, video paravirtual com 3D
         boolean win = p.equals("windows");
         profile = p;
