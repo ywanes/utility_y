@@ -44976,7 +44976,8 @@ class Particao {
             // NTFS/ReFS maior que o FS, em VHDX e como Administrador: clona do tamanho do FS e depois o maximum
             // (diskpart extend) cresce particao e FS juntos; sem Administrador ou FAT32/exFAT: so a particao fica maior
             // (ReFS cresce em faixas de 64 MB: menos que isso o FS nao muda e a particao fica so maior)
-            boolean crescer = !soJava && admin() && (fsNome.equals("NTFS") && desejado - minimo >= MiB
+            // (o resize e em Java: nao precisa mais de Administrador)
+            boolean crescer = !soJava && (fsNome.equals("NTFS") && desejado - minimo >= MiB
                     || fsNome.equals("ReFS") && desejado - minimo >= 64 * MiB);
             if (!dst.temGpt) dst.criarGpt();                    // o livre ja e o que a GPT criada deixa (livreAposInicializar)
             long ini = livre[0], fim = ini + (crescer ? minimo : desejado) / dst.setor - 1;
@@ -52908,14 +52909,14 @@ class Particao {
                 recusa("use:", d, "resize", d + "#1");
                 return null;
             });
-            teste("resize menor que a particao ReFS: recusa (ReFS nao reduz)", () -> {
+            teste("resize da particao ReFS para menos de uma faixa de 64 MB: recusa", () -> {
                 String d = disco("e03.vhdx", 128, 512, 1, p(1, 1, 64, REFS, 64));
-                recusa("ReFS nao pode ser reduzido", d, "resize", d + "#1", "32");
+                recusa("multiplo de 64 MB", d, "resize", d + "#1", "32");
                 return null;
             });
             teste("resize de particao sem espaco livre depois: recusa", () -> {
                 String d = disco("e04.vhdx", 128, 512, 1, p(1, 1, 126, NTFS, 126));
-                recusa("aumente o VHDX antes", d, "resize", d + "#1", "127");
+                recusa("aumente o disco antes", d, "resize", d + "#1", "127");
                 return null;
             });
             teste("resize de particao com outra logo depois: recusa", () -> {
@@ -52933,16 +52934,18 @@ class Particao {
                 recusa("ja tem", d, "resize", d + "#1", "64");
                 return null;
             });
-            teste("resize de particao FAT32: recusa", () -> {
-                String d = disco("e09.vhdx", 128, 512, 1, p(1, 1, 64, FAT32, 64));
-                recusa("so estende NTFS e ReFS", d, "resize", d + "#1", "100");
-                return null;
-            });
-            teste("resize de particao exFAT: recusa", () -> {
-                String d = disco("e10.vhdx", 128, 512, 1, p(1, 1, 64, EXFAT, 64));
-                recusa("so estende NTFS e ReFS", d, "resize", d + "#1", "100");
-                return null;
-            });
+            for (String fs : new String[]{"fat32", "exfat"})
+                teste("resize de particao " + (fs.equals("fat32") ? "FAT32" : "exFAT") + " maior e menor (em Java): FS acompanha a particao", () -> {
+                    String d = disco("e09" + fs + ".vhdx", 300, 512, 1, p(1, 1, 100, NTFS, 100));
+                    roda("format_" + fs, d + "#1");
+                    roda("resize", d + "#1", "200");
+                    confereFat(d, 1, 200);
+                    roda("resize", d + "#1", "120");
+                    confereFat(d, 1, 120);
+                    recusa("ja tem", d, "resize", d + "#1", "120");
+                    recusa("nao cabe", d, "resize", d + "#1", "400");
+                    return null;
+                });
             teste("detach de arquivo que nao e VHDX: recusa", () -> {
                 recusa("VHDX nao encontrado", s, "detach", s + ".txt");
                 return null;
@@ -53094,9 +53097,9 @@ class Particao {
                 return null;
             });
             if (refs)
-                teste("resize " + nomeReal + "#" + n + " menor (ReFS): recusa", () -> {
+                teste("resize " + nomeReal + "#" + n + " menor que o minimo do ReFS (1088 MB): recusa", () -> {
                     String c = copia(real, "r" + n + "-menor.vhdx");
-                    recusa("ReFS nao pode ser reduzido", c, "resize", c + "#" + n, String.valueOf(mbPart - 100));
+                    recusa("ReFS: o minimo e", c, "resize", c + "#" + n, String.valueOf(mbPart - 100));
                     return null;
                 });
             if ((Boolean) x[4])
@@ -53127,9 +53130,8 @@ class Particao {
             return null;
         });
 
-        if (!admin()) System.out.println("  --         resize com diskpart: pulados (rode como Administrador)");
-        else {
-            teste("resize " + nomeReal + " ate o minimo e de volta +256 MB (diskpart aceita o VHDX reduzido)", () -> {
+        {                                                       // resize em Java: nao precisa de Administrador
+            teste("resize " + nomeReal + " ate o minimo e de volta +256 MB", () -> {
                 String c = copia(real, "x-menor-maior.vhdx");
                 String antes = layout(c);
                 long min = minimoVhdx.apply(c);
@@ -53146,6 +53148,8 @@ class Particao {
                 confereVhdx(c, mbReal + 256, antes);
                 return null;
             });
+            if (!admin()) System.out.println("  --         anexar/detach com diskpart: pulados (rode como Administrador)");
+            else {
             teste("VHDX anexado: maximum e clone pedem detach; o detach desanexa", () -> {
                 String c = copia(real, "x-anexado.vhdx");
                 diskpart("anexar o VHDX", "select vdisk file=\"" + c + "\"", "attach vdisk");
@@ -53163,6 +53167,7 @@ class Particao {
                 recusa("diskpart falhou ao desanexar", c, "detach", c);
                 return null;
             });
+            }
             teste("resize do VHDX: falha (copia somente leitura)", () -> {
                 String c = copia(real, "x-leitura.vhdx");
                 var f = new java.io.File(c);
@@ -53176,8 +53181,10 @@ class Particao {
                 if (!(Boolean) x[4] && mbLivre >= 2)
                     teste("resize " + nomeReal + "#" + n + " (" + x[3] + ") +" + Math.min(50, mbLivre - 1) + " MB, numa copia", () -> {
                         String c = copia(real, "x" + n + "-particao.vhdx");
-                        roda("resize", c + "#" + n, String.valueOf(mbPart + Math.min(50, mbLivre - 1)));
-                        confereParticao(c, n, mbPart + Math.min(50, mbLivre - 1), fsAntes);
+                        long pede = mbPart + Math.min(50, mbLivre - 1);
+                        roda("resize", c + "#" + n, String.valueOf(pede));
+                        // ReFS cresce em faixas de 64 MB: a particao fica no multiplo de 64 MB abaixo do pedido
+                        confereParticao(c, n, x[3].equals("ReFS") ? Math.max(mbPart, pede / 64 * 64) : pede, fsAntes);
                         return null;
                     });
                 teste("clone de " + nomeReal + "#" + n + " (" + x[3] + ") -> VHDX vazio com max: particao e FS crescem juntos", () -> {
@@ -53193,14 +53200,19 @@ class Particao {
                     String antes = layout(d);
                     roda("resize", d, String.valueOf(mbPart + 8 + 256));
                     confereVhdx(d, mbPart + 8 + 256, antes);
+                    boolean faixas = x[3].equals("ReFS");             // ReFS: particao e FS em multiplos de 64 MB
                     roda("resize", d + "#1", String.valueOf(mbPart + 200));
-                    confereParticao(d, 1, mbPart + 200, fsAntes);
-                    // max: ate a GPT de backup (VHDX de mbPart+264 MB, particao em 1 MB, GPT no ultimo MB)
-                    long fsMeio;
+                    confereParticao(d, 1, faixas ? Math.max(mbPart, (mbPart + 200) / 64 * 64) : mbPart + 200, fsAntes);
+                    // max: ate o ultimo setor usavel da GPT (logo antes das entradas de backup)
+                    long fsMeio, ateFim;
                     var dd = dispositivo(d, false);
-                    try { fsMeio = (Long) dd.fsInfo(dd.particao(1))[1]; } finally { dd.fechar(); }
+                    try {
+                        Object[] q = dd.particao(1);
+                        fsMeio = (Long) dd.fsInfo(q)[1];
+                        ateFim = (dd.gptUltimo + 1) * dd.setor - pOff(q);
+                    } finally { dd.fechar(); }
                     roda("resize", d + "#1", "max");
-                    confereParticao(d, 1, mbPart + 262, fsMeio);
+                    confereParticaoBytes(d, 1, faixas ? ateFim / (64 * MiB) * (64 * MiB) : ateFim, fsMeio);
                     return null;
                 });
                 if (x[3].equals("NTFS")) {
@@ -53222,18 +53234,18 @@ class Particao {
                         String d = novoVhdx("x" + n + "-minimo.vhdx", mbPart + 8, setorReal, 32);
                         roda(real + "#" + n, d + "#TAIL");
                         try { roda("resize", d + "#1", "1"); throw new Exception("deveria falhar"); }
-                        catch (Exception e) { checa(String.valueOf(e.getMessage()).matches(".*#1 tem dados gravados; o minimo possivel eh \\d+ MB"), "erro inesperado: " + e.getMessage()); }
+                        catch (Exception e) { checa(String.valueOf(e.getMessage()).startsWith("nao cabe: o NTFS tem "), "erro inesperado: " + e.getMessage()); }
                         var vd = dispositivo(d, false);
                         try { checa(pTam(vd.particao(1)) == mbPart * MiB, "a particao mudou"); } finally { vd.fechar(); }
                         return null;
                     });
                 }
-                teste("resize da particao: falha ao anexar (somente leitura)", () -> {
+                teste("resize da particao: falha ao abrir (somente leitura)", () -> {
                     String d = novoVhdx("x" + n + "-leitura.vhdx", mbPart + 264, setorReal, 32);
                     roda(real + "#" + n, d + "#TAIL");
                     var f = new java.io.File(d);
                     checa(f.setReadOnly(), "nao consegui marcar somente leitura");
-                    try { recusa("anexar", d, "resize", d + "#1", String.valueOf(mbPart + 100)); } finally { f.setWritable(true); }
+                    try { recusa("nao consegui abrir", d, "resize", d + "#1", String.valueOf(mbPart + 100)); } finally { f.setWritable(true); }
                     return null;
                 });
             }
@@ -53317,11 +53329,13 @@ class Particao {
     }
 
     /** Depois do maximum da particao: particao com mb, FS maior e do tamanho dela, GPT backup no fim do disco. */
-    private void confereParticao(String arq, int num, long mb, long fsAntes) throws Exception {
+    private void confereParticao(String arq, int num, long mb, long fsAntes) throws Exception { confereParticaoBytes(arq, num, mb * MiB, fsAntes); }
+
+    private void confereParticaoBytes(String arq, int num, long bytes, long fsAntes) throws Exception {
         var d = dispositivo(arq, false);
         try {
             Object[] q = d.particao(num), fs = d.fsInfo(q);
-            checa(pTam(q) == mb * MiB, "particao com " + mb(pTam(q)) + ", esperado " + mb + " MB");
+            checa(pTam(q) == bytes, "particao com " + pTam(q) + " bytes, esperado " + bytes);
             // NTFS ocupa a particao toda; ReFS cresce em blocos e deixa uns MB no fim (o 1G_refs.vhdx original deixava 6 MB)
             checa(fs != null && (Long) fs[1] > fsAntes && (Long) fs[1] >= pTam(q) - (fs[0].equals("NTFS") ? MiB : 64 * MiB),
                     (fs == null ? "FS" : fs[0] + " com " + mb((Long) fs[1])) + " (antes " + mb(fsAntes) + ") numa particao de " + mb(pTam(q)));
