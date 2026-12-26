@@ -85631,8 +85631,10 @@ Exemplos...
         Ubuntu, instalar a partir da ISO:
             y vm vhdxCreate D:\\vm\\ubuntu.vhdx 20G
             y vm -ubuntu -iso D:\\iso\\ubuntu-live-server-amd64.iso -disco D:\\vm\\ubuntu.vhdx
-        Alpine ligado ao adaptador TAP do host chamado "tap0" (sem NAT):
+        Alpine com internet e tambem ligado ao adaptador TAP do host chamado "tap0" (2 placas):
             y vm -alpine -disco D:\\vm\\alpine.vhdx -tap tap0
+        Ubuntu com IP proprio na rede local, como outro computador da casa (bridge; exige o Npcap no host):
+            y vm -ubuntu -disco D:\\vm\\ubuntu.vhdx -bridge
         Testar sem gravar nada no disco:
             y vm -ubuntu -disco D:\\vm\\ubuntu.vhdx -snapshot -tmp D:\\tmp
         Android x86 instalado (video 3D pela placa de video do host):
@@ -85648,6 +85650,9 @@ Exemplos...
         Ver as VMs ligadas e desligar uma delas de forma limpa (outro terminal):
             y vm list
             y vm poweroff 1234
+        Salvar a linha de comando com um nome e depois ligar so pelo nome:
+            y vm -windows -disco D:\\vm\\win11.vhdx -cpu 4 -nome win
+            y vm win
     USO
         y vm -PERFIL [opcoes]
     PERFIS
@@ -85659,36 +85664,67 @@ Exemplos...
         -disco arq.vhdx  disco (pode repetir)            -iso arq.iso    CD de instalacao (boota primeiro)
         -cpu N           numero de CPUs                  -ram X          memoria (ex.: 2G, 4G, 8G)
         -snapshot        nao grava no disco (mudancas somem ao fechar; temporario em -tmp DIR, padrao c:\\tmp)
+        -trim            o espaco apagado no convidado (Linux: sudo fstrim -av) volta para o host. So com -ctl pv e .vhdx
+                         dinamico; sem efeito com -snapshot. Ver DISCOS. Ja vem ligado no -ubuntu e no -alpine.
+        -semTrim         desliga o -trim
         -net pv|e1000|none       placa de rede (NAT: o convidado sai para a internet pelo host)
         -fwd H:V         porta H do host (127.0.0.1) -> porta V do convidado (pode repetir)
-        -tap [NOME]      em vez do NAT, liga a placa a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
-                         ou GUID; sem NOME = 1o adaptador TAP livre). Exige o driver tap-windows6 instalado no host.
+        -tap [NOME]      liga o convidado a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
+                         ou GUID; sem NOME = 1o adaptador TAP livre). Exige o driver tap-windows6 no host: y vm install_tap
+                         No -ubuntu e no -alpine sao 2 placas: a 1a com internet (NAT; no Ubuntu, ens3) e a 2a no TAP (ens4).
+                         No -windows e no -android a placa unica vai para o TAP, em vez do NAT.
                          Sem ponte/compartilhamento no Windows o convidado so fala com o host (IP fixo nos dois lados).
-        -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP).
+        -bridge [NOME]   poe o convidado na rede local pela placa do host: ele pega IP do roteador, como outro computador.
+                         NOME = nome da conexao de rede ou GUID; sem NOME = a placa em uso (cabo ou Wi-Fi).
+                         Exige o driver Npcap no host: y vm install_bridge. Nao precisa do TAP nem de ponte no Windows.
+                         Pode ser usado em varias VMs ao mesmo tempo, e junto com o -tap: uma placa para cada.
+                         No -ubuntu e no -alpine a 1a placa continua com a internet do NAT (ens3); a do bridge e a seguinte
+                         (ens4; com -tap, ens5). No -windows e no -android a placa unica vai para a rede local.
+                         Convidado e o PROPRIO host: se falam no Wi-Fi e no cabo (testado); se em outra rede nao se falarem, use -fwd (Linux) ou -tap.
+                         No Wi-Fi o convidado sai com o MAC do host; alguns roteadores podem recusar.
+        -mac XX:XX:XX:XX:XX:XX   MAC da placa do -bridge (ou do -tap, sem -bridge). Sem -mac, no -bridge, cada VM tem o seu e ele nao muda.
+        -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP; com -bridge, a rede local).
                          Sem -comRede a placa existe com o cabo desligado: o botao de rede da janela liga a qualquer momento.
-        -comSom          sobe com a placa de som (vale em todos os perfis). Sem ele a VM nao tem som.
                          -net none = sem placa. O Windows 11 ja tem o driver da e1000 (rede sem instalar nada).
                          -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
+        -comSom          ja nasce com o som ligado (vale em todos os perfis).
+                         Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
+        -comMic          ja nasce com o microfone ligado (o microfone padrao do host; vale em todos os perfis). Ver SOM.
+                         Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
+        -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android ja vem ligado.
+                         So acelera se o convidado tiver driver 3D virtio-gpu: o Linux costuma ter; o Windows nao.
         -ctl pv|ahci     controladora de disco
         -timeout S       encerra apos S segundos         -script arq     teclas automaticas
+        -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\config\\yvm\\names\\NOME; ligar de novo: y vm NOME
+                         Sem espaco nem - no nome. Caminho relativo e salvo completo. Repetir o nome substitui a linha. Os nomes aparecem no fim do y vm list. Para tirar um, apague o arquivo.
         -nogui           inicia sem janela (nao usa a parte grafica; mostrar depois: y vm gui PID)
         -v               mostra os parametros internos e a serial do convidado
     VMS EM EXECUCAO (outro terminal)
-        y vm list        lista as VMs ligadas neste host: PID, tela (gui/nogui), perfil, CPUs, RAM, discos
+        y vm list        lista as VMs ligadas neste host: comando que mostra a janela (y vm gui PID), nome salvo, tela (gui/nogui), perfil, CPUs, RAM, discos; no fim, os nomes salvos
         y vm nogui PID   esconde a janela da VM (ela continua rodando)
         y vm gui PID     mostra a janela de novo, no mesmo tamanho e posicao (iniciada com -nogui: tela padrao)
+                         VM ligada por outro usuario ou pelo SYSTEM: a janela abre na sua tela. Cada VM tem uma tela por vez: ela some
+                         de onde estava. Ali o X tambem desliga a VM (o botao do olho so esconde) e o som do convidado nao e transmitido.
         y vm poweroff PID   desliga o convidado de forma limpa (botao de energia ACPI, como o da janela)
         Cada VM abre o pipe \\\\.\\pipe\\yvmPID, que so aceita clientes deste computador (recusa acesso pela rede).
+        Qualquer usuario logado neste computador pode listar, abrir a tela e desligar as VMs. ISO, HD e arquivos arrastados abrem com os direitos dele.
         Usa a biblioteca JNA (c:\\y_lib\\jna-5.14.0.jar; baixada do repositorio utility_y na 1a vez).
-    ARQUIVOS FIXOS (YvmCache.java)
-        O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em YvmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
-        repositorio utility_y (y/utils_exe) para c:\\config\\yvm\\YvmCache.java e conferido por SHA-256. Sem internet: copie o
-        YvmCache.java desta versao para c:\\config\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
+    ARQUIVOS FIXOS (VmCache.java)
+        O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em VmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
+        repositorio utility_y (y/utils_exe) para c:\\config\\yvm\\VmCache.java e conferido por SHA-256. Sem internet: copie o
+        VmCache.java desta versao para c:\\config\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
     ACELERADORES DO HOST
         y vm -accel                  mostra o estado de aehd, haxm e whpx neste computador
-        y vm -accel install_aehd     instala e inicia o driver aehd (exige terminal de administrador);
+        y vm install_aehd            instala e inicia o driver aehd (exige terminal de administrador);
                                      ele passa a iniciar sozinho com o Windows
-        y vm -accel deinstall_aehd   desinstala o driver aehd (exige terminal de administrador)
+        y vm uninstall_aehd          desinstala o driver aehd (exige terminal de administrador; VMs desligadas)
+    DRIVERS DE REDE DO HOST (so para -bridge e -tap; a rede NAT nao precisa de nada)
+        y vm install_bridge  driver do -bridge: baixa o Npcap 1.90 (npcap.com), confere e abre o instalador dele: aceite a licenca e siga ate o fim
+        y vm install_tap     baixa o tap-windows 9.24.7 (openvpn.net), confere, instala e deixa o adaptador com o nome tap0
+        y vm uninstall_bridge  desinstala o Npcap (outros programas podem usar, como o Wireshark)
+        y vm uninstall_tap     remove o adaptador tap0; o driver so sai se nao houver outro adaptador TAP (ex.: do OpenVPN)
+        Todos pedem a permissao de administrador do Windows. A rede do host pode cair por alguns segundos: desligue as VMs antes.
+        Instalar de novo nao mexe no que ja estiver instalado. Desinstalar com VM ligada e recusado.
     JANELA
         Clique na tela captura o mouse; Ctrl+Alt libera. Com o mouse capturado a tecla Windows vai para o convidado.
         Botao de energia = desligar limpo (ACPI). X = desliga na hora (como puxar a tomada).
@@ -85714,13 +85750,19 @@ Exemplos...
         do convidado acompanha o tamanho da janela (GNOME/Wayland e X11), sem instalar nada. YVM_VGPU=0 volta a VGA comum,
         YVM_VGPU=1 liga a placa paravirtual em outro perfil.
         No -windows o desktop tambem acompanha a janela, depois de rodar o INSTALAR do botao da caixa de ferramentas (1 vez).
+        No -android tambem, sem instalar nada: a tela congela uns segundos na troca (para o Android, o monitor sai e volta).
+        Ele ja sobe em 1600x900, ou menos se nao couber no monitor do host.
         Com a VGA comum, o agente spice-vdagent (ver abaixo, so X11) troca a resolucao; sem ele a tela e so esticada.
         YVM_WINRES=0 desliga a troca de resolucao. No -script: resize W H  (ex.: resize 1280 800).
     SOM
-        Todos os perfis: placa de som Intel HDA (so reproducao, sem microfone). O som do convidado sai pela
+        Todos os perfis: placa de som Intel HDA. O som do convidado sai pela
         saida de audio padrao do host; o volume/mudo do convidado valem. Nada a instalar no Ubuntu (driver snd_hda_intel).
         O som nao depende da janela: continua tocando com -nogui / nogui PID.
-        O botao de som da barra da janela cala/liga o som no host. O padrao e SEM placa de som: use -comSom. No Windows vale o driver "High Definition Audio" dele.
+        O botao de som da barra da janela cala/liga o som no host. A VM nasce calada; com -comSom ja nasce com som. No Windows vale o driver "High Definition Audio" dele.
+        Microfone: a VM nasce com ele mudo; com -comMic ja nasce ligado. O host so abre o microfone enquanto algum programa do convidado grava. O botao do microfone na
+        barra deixa mudo/liga (riscado = mudo: o convidado grava silencio e o microfone do host fica fechado); o botao de som nao mexe nele. Precisa estar liberado no Windows do host: Privacidade > Microfone > aplicativos da area de trabalho.
+        Ligue a VM com o usuario que esta logado: VM do SYSTEM nao deve enxergar o microfone dele, e o visor (y vm gui PID) nao transmite audio.
+        YVM_MIC=0 tira o microfone da placa de som.
     TOOLS NO CONVIDADO (o que instalar dentro da VM; equivale ao "VMware Tools")
         O Vm nao tem pacote proprio de tools. O botao da caixa de ferramentas da janela ajuda a instalar (ver JANELA).
         No Linux usa o que ele ja traz:
@@ -85762,6 +85804,10 @@ Exemplos...
         y vm vhdxCreate arq.vhdx TAMANHO   (ex.: 20G; sem sufixo = MB) disco dinamico: o arquivo cresce conforme o uso
         y vm vhdxCreate arq.vhdx TAMANHO -cheio   arquivo ja do tamanho inteiro
         y vm vhdxInfo arq.vhdx
+        y vm vhdxCompact arq.vhdx   diminui o arquivo (VM desligada): junta os blocos e corta os vazios do fim
+        Para devolver espaco ao host: com a VM em -trim (padrao no -ubuntu e no -alpine), rode  sudo fstrim -av  no convidado, desligue e rode o vhdxCompact.
+        O bloco do disco tem 32 MB e so e liberado quando esta todo vazio.
+""").append("""
 [y particao|par]
     exemplos:
         # list discos
