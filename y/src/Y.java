@@ -60202,6 +60202,9 @@ class Vm{
                 Instalar de novo nao mexe no que ja estiver instalado. Desinstalar com VM ligada e recusado.
             JANELA
                 Clique na tela captura o mouse; Ctrl+Alt libera. Com o mouse capturado a tecla Windows vai para o convidado.
+                O ponteiro e um tablet virtio-input (posicao absoluta): o cursor do convidado vai para o ponto clicado e, capturado,
+                nao sai da tela da VM. Linux e Android ja tem o driver; no Windows ele vem no instalador de tools (vioinput). Sem o
+                driver vale o mouse comum (o cursor segue de onde estava). Variavel YVM_TABLET=0 tira o tablet.
                 Botao de energia = desligar limpo (ACPI). X = desliga na hora (como puxar a tomada).
                 Botao do olho = esconde a janela (a VM continua; volta com: y vm gui PID).
                 Botao da rede = tira/poe o cabo de rede do convidado (riscado = cabo fora; apagado = VM sem placa de rede).
@@ -71633,6 +71636,195 @@ class Vm{
         }
 
         // ---- e1000 (Intel 82540EM, 8086:100E): MMIO 128K, EEPROM microwire + EERD, PHY por MDIC, aneis legados, TSO simplificado ----
+        // ---- tablet virtio-input (1AF4:1052, virtio moderno, INTx): ponteiro ABSOLUTO ----
+        // O mouse PS/2 so manda deslocamentos: ao clicar na janela o cursor do convidado seguia de onde estava. Com o tablet a janela
+        // manda a posicao (0..32767 nos dois eixos) e o cursor do convidado vai para o ponto clicado. Driver: Linux/Android ja tem
+        // (virtio_input); Windows = vioinput (vem no instalador de tools). Enquanto o driver nao liga, vale o mouse PS/2 de sempre.
+        // BAR0 (memoria): 0x0000 comum, 0x1000 ISR, 0x2000 configuracao do dispositivo, 0x3000 avisos. Fila 0 = eventos (8 bytes:
+        // tipo u16, codigo u16, valor u32), fila 1 = estado (LEDs; so consumida). Identidade igual a do "QEMU Virtio Tablet".
+        class VirtioInput extends BarDev {
+            final Mem U = unsafe();
+            int status, dfSel, gfSel, qSel, isr, sel, subsel, lastB;
+            final int[] gf = new int[2], qsz = {64, 64}, qen = new int[2], last = new int[2];
+            final long[] qd = new long[2], qa = new long[2], qu = new long[2];
+            final java.util.ArrayDeque<int[]> evs = new java.util.ArrayDeque<>();
+
+            VirtioInput(int slot) {
+                pd = new PciDev(0x1AF4, 0x1052, 0x098000, 1, 0);
+                pd.setBar(0, 0x4000, 0);
+                bar = 0; len = 0x4000; io = false;
+                byte[] c = pd.cfg;
+                c[6] |= 0x10; c[0x34] = 0x40; c[0x3d] = 1;
+                int[][] caps = {{0x40, 0x50, 16, 1, 0x0000}, {0x50, 0x64, 20, 2, 0x3000}, {0x64, 0x74, 16, 3, 0x1000}, {0x74, 0, 16, 4, 0x2000}};
+                for (int[] k : caps) {
+                    c[k[0]] = 9; c[k[0] + 1] = (byte) k[1]; c[k[0] + 2] = (byte) k[2]; c[k[0] + 3] = (byte) k[3]; c[k[0] + 4] = 0;
+                    le(c).putInt(k[0] + 8, k[4]);
+                    le(c).putInt(k[0] + 12, 0x1000);
+                }
+                le(c).putInt(0x50 + 16, 4);
+                pd.roLo = 0x40; pd.roHi = 0x84;
+                pci[slot << 3] = pd;
+                barDevs.add(this);
+                if (verbose) System.err.println("[tablet] tablet virtio-input ligado (1af4:1052, slot " + slot + ")");
+            }
+
+            synchronized boolean ready() { return (status & 4) != 0 && qen[0] != 0; }
+
+            void raise() { synchronized (lock) { isr |= 1; pd.intx = true; updateIntx(); } }
+
+            // resposta da configuracao para (sel, subsel)
+            byte[] info() {
+                switch (sel) {
+                    case 0x01: return "QEMU Virtio Tablet".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                    case 0x03: { byte[] r = new byte[8]; java.nio.ByteBuffer b = le(r); b.putShort(0, (short) 6); b.putShort(2, (short) 0x0627); b.putShort(4, (short) 3); b.putShort(6, (short) 2); return r; }
+                    case 0x11: {
+                        if (subsel == 1) { byte[] r = new byte[35]; r[0x110 >> 3] = 7; return r; }       // EV_KEY: BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
+                        if (subsel == 2) return new byte[]{0, 1};                                        // EV_REL: REL_WHEEL
+                        if (subsel == 3) return new byte[]{3};                                           // EV_ABS: ABS_X, ABS_Y
+                        return new byte[0];
+                    }
+                    case 0x12: { if (subsel > 1) return new byte[0]; byte[] r = new byte[20]; le(r).putInt(4, 0x7FFF); return r; }
+                    default: return new byte[0];
+                }
+            }
+
+            synchronized int rd(long off, int size) {
+                int o = (int) off;
+                byte[] s = new byte[0x100];
+                java.nio.ByteBuffer b = le(s);
+                if (o >= 0x3000) return 0;
+                if (o >= 0x2000) {
+                    o -= 0x2000;
+                    byte[] d = info();
+                    s[0] = (byte) sel; s[1] = (byte) subsel; s[2] = (byte) d.length;
+                    System.arraycopy(d, 0, s, 8, Math.min(d.length, 128));
+                } else if (o >= 0x1000) {
+                    if (o != 0x1000) return 0;
+                    synchronized (lock) { int v = isr; isr = 0; pd.intx = false; updateIntx(); return v; }
+                } else {
+                    int q = qSel;
+                    b.putInt(0, dfSel); b.putInt(4, dfSel == 1 ? 1 : 0);                 // bit 32 = VIRTIO_F_VERSION_1
+                    b.putInt(8, gfSel); b.putInt(12, gfSel >= 0 && gfSel < 2 ? gf[gfSel] : 0);
+                    b.putShort(16, (short) 0xFFFF); b.putShort(18, (short) 2);
+                    s[20] = (byte) status; b.putShort(22, (short) qSel); b.putShort(26, (short) 0xFFFF);
+                    if (q < 2) {
+                        b.putShort(24, (short) qsz[q]); b.putShort(28, (short) qen[q]); b.putShort(30, (short) q);
+                        b.putLong(32, qd[q]); b.putLong(40, qa[q]); b.putLong(48, qu[q]);
+                    }
+                }
+                int v = 0;
+                for (int i = 0; i < size && i < 4; i++) if (o + i < s.length) v |= (s[o + i] & 255) << (8 * i);
+                return v;
+            }
+
+            long half(long cur, boolean hi, int v) { return hi ? (cur & 0xFFFFFFFFL) | ((long) v << 32) : (cur & 0xFFFFFFFF00000000L) | (v & 0xFFFFFFFFL); }
+
+            void wr(long off, int size, int v) {
+                int o = (int) off;
+                boolean kick0 = false, kick1 = false, reset = false;
+                synchronized (this) {
+                    if (o >= 0x3000) { int q = (o - 0x3000) >> 2; kick0 = q == 0; kick1 = q == 1; }
+                    else if (o >= 0x2000) {
+                        if (o == 0x2000) { sel = v & 255; if (size > 1) subsel = (v >> 8) & 255; }
+                        else if (o == 0x2001) subsel = v & 255;
+                    } else if (o < 0x1000) {
+                        int q = qSel;
+                        switch (o) {
+                            case 0: dfSel = v; break;
+                            case 8: gfSel = v; break;
+                            case 12: if (gfSel >= 0 && gfSel < 2) gf[gfSel] = v; break;
+                            case 20:
+                                status = v & 255;
+                                if (status == 0) {
+                                    reset = true; evs.clear(); lastB = 0; dfSel = gfSel = qSel = 0; gf[0] = gf[1] = 0;
+                                    for (int k = 0; k < 2; k++) { qsz[k] = 64; qen[k] = 0; last[k] = 0; qd[k] = qa[k] = qu[k] = 0; }
+                                }
+                                if (verbose) System.err.println("[tablet] status=" + Integer.toHexString(status));
+                                break;
+                            case 22: qSel = v & 0xFFFF; break;
+                            case 24: { int n = v & 0xFFFF; if (q < 2 && n >= 2 && n <= 64 && (n & (n - 1)) == 0) qsz[q] = n; break; }
+                            case 28: if (q < 2) qen[q] = v & 1; break;
+                            case 32: case 36: if (q < 2) qd[q] = half(qd[q], o == 36, v); break;
+                            case 40: case 44: if (q < 2) qa[q] = half(qa[q], o == 44, v); break;
+                            case 48: case 52: if (q < 2) qu[q] = half(qu[q], o == 52, v); break;
+                            default: break;
+                        }
+                    }
+                }
+                if (reset) synchronized (lock) { isr = 0; pd.intx = false; updateIntx(); }
+                if (kick0) flush();
+                if (kick1) drain();
+            }
+
+            int g16(long gpa) { long h = hva(gpa, 2); return h == 0 ? 0 : U.getShort(h) & 0xFFFF; }
+            void used(int q, int head, int n) {
+                int ui = g16(qu[q] + 2);
+                long h = hva(qu[q] + 4 + 8L * (ui % qsz[q]), 8);
+                if (h != 0) { U.putInt(h, head); U.putInt(h + 4, n); }
+                h = hva(qu[q] + 2, 2);
+                if (h != 0) U.putShort(h, (short) (ui + 1));
+            }
+
+            // entrega os eventos pendentes nos buffers que o convidado deixou na fila 0
+            void flush() {
+                boolean any = false;
+                synchronized (this) {
+                    if ((status & 4) == 0 || qen[0] == 0) { evs.clear(); return; }
+                    while (!evs.isEmpty() && g16(qa[0] + 2) != last[0]) {
+                        int head = g16(qa[0] + 4 + 2L * (last[0] % qsz[0]));
+                        last[0] = (last[0] + 1) & 0xFFFF;
+                        long dh = head < qsz[0] ? hva(qd[0] + 16L * head, 16) : 0;
+                        int n = 0;
+                        if (dh != 0 && U.getInt(dh + 8) >= 8) {
+                            long h = hva(U.getLong(dh), 8);
+                            if (h != 0) {
+                                int[] e = evs.poll();
+                                U.putShort(h, (short) e[0]); U.putShort(h + 2, (short) e[1]); U.putInt(h + 4, e[2]);
+                                n = 8;
+                            }
+                        }
+                        used(0, head, n);
+                        any = true;
+                    }
+                }
+                if (any) raise();
+            }
+
+            // fila 1 (LEDs e afins): so devolve os buffers
+            void drain() {
+                boolean any = false;
+                synchronized (this) {
+                    if ((status & 4) == 0 || qen[1] == 0) return;
+                    for (int guard = 0; guard < 256 && g16(qa[1] + 2) != last[1]; guard++) {
+                        int head = g16(qa[1] + 4 + 2L * (last[1] % qsz[1]));
+                        last[1] = (last[1] + 1) & 0xFFFF;
+                        used(1, head, 0);
+                        any = true;
+                    }
+                }
+                if (any) raise();
+            }
+
+            // posicao absoluta (0..32767), roda (dz > 0 = para baixo, como o Java) e botoes (1 esq, 2 dir, 4 meio)
+            void event(int x, int y, int dz, int buttons) {
+                synchronized (this) {
+                    if ((status & 4) == 0 || qen[0] == 0) return;
+                    if (evs.size() > 240) return;
+                    evs.add(new int[]{3, 0, Math.max(0, Math.min(0x7FFF, x))});
+                    evs.add(new int[]{3, 1, Math.max(0, Math.min(0x7FFF, y))});
+                    int ch = buttons ^ lastB;
+                    if ((ch & 1) != 0) evs.add(new int[]{1, 0x110, buttons & 1});
+                    if ((ch & 2) != 0) evs.add(new int[]{1, 0x111, (buttons >> 1) & 1});
+                    if ((ch & 4) != 0) evs.add(new int[]{1, 0x112, (buttons >> 2) & 1});
+                    lastB = buttons & 7;
+                    if (dz != 0) evs.add(new int[]{2, 8, -dz});
+                    evs.add(new int[]{0, 0, 0});
+                }
+                flush();
+            }
+        }
+        VirtioInput vinp;
+
         class E1000 extends BarDev {
             final NetBack nt;
             final int[] r = new int[0x8000];
@@ -73169,6 +73361,8 @@ class Vm{
                 a2.attach(0, null, true);
                 a2.start();
             }
+            // tablet virtio-input (ponteiro absoluto): em todos os perfis; YVM_TABLET=0 = sem ele. Slot depois de todos (nao muda os outros)
+            if (!"0".equals(System.getenv("YVM_TABLET"))) vinp = new VirtioInput(slot++);
             // discos extras postos a quente antes de um reset: voltam nas mesmas portas
             if (cdAhci != null) synchronized (hotDisks) {
                 for (Object[] h : hotDisks) { int hp = (Integer) h[2]; if (!cdAhci.present[hp]) { cdAhci.attach(hp, (Blk) h[1], false); cdAhci.hot[hp] = true; } }
@@ -74096,17 +74290,17 @@ class Vm{
     // ---- a VM vista pela janela: na propria VM (TelaLocal) ou pelo pipe, na sessao de outro usuario (TelaPipe) ----
     // estado mostrado na barra; vai como 1 linha chave=valor pelo pipe
     class TelaSt {
-        boolean net, link, snd, mute, mic, micMute, cd, tools, busy, rz;   // rz = o convidado aceita trocar de resolucao
+        boolean net, link, snd, mute, mic, micMute, cd, tools, busy, rz, abs;   // abs = tablet ligado pelo convidado; rz = o convidado aceita trocar de resolucao
         String iso, prof = "";
         String[] hds = {};
         String text() {
-            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tmic=" + mic + "\tmicmute=" + micMute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz
+            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tmic=" + mic + "\tmicmute=" + micMute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz + "\tabs=" + abs
                 + "\tiso=" + (iso == null ? "" : iso) + "\tprof=" + prof + "\thds=" + String.join("|", hds);
         }
         TelaSt from(String s) {
             java.util.HashMap<String, String> m = ctlMap(s);
             java.util.function.Predicate<String> b = k -> "true".equals(m.get(k));
-            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); mic = b.test("mic"); micMute = b.test("micmute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz");
+            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); mic = b.test("mic"); micMute = b.test("micmute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz"); abs = b.test("abs");
             iso = m.getOrDefault("iso", "").isEmpty() ? null : m.get("iso");
             prof = m.getOrDefault("prof", "");
             hds = m.getOrDefault("hds", "").isEmpty() ? new String[0] : m.get("hds").split("\\|");
@@ -74122,6 +74316,8 @@ class Vm{
         abstract java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old);
         abstract void key(int vk, int loc, boolean down);
         abstract void mouse(int dx, int dy, int dz, int buttons);
+        abstract void mouseAbs(int x, int y, int dz, int buttons);   // tablet: posicao 0..32767 nos dois eixos
+        abstract boolean abs();                         // o convidado ligou o tablet (senao vale o mouse relativo)
         abstract boolean resize(int w, int h);          // pede a resolucao ao convidado; true = ele aceita trocar
         abstract void cmd(String c, String arg);        // botoes da barra (ver telaCmd)
         abstract void clip();                           // a janela ganhou o foco: o texto copiado no host vai para o convidado
@@ -74141,6 +74337,7 @@ class Vm{
         s.cd = p != null && p.cdAhci != null;
         s.tools = toolsHas();
         s.busy = toolsBusy;
+        s.abs = p != null && p.vinp != null && p.vinp.ready();
         s.iso = cdPath;
         s.prof = profile == null ? "" : profile;
         synchronized (hotDisks) { s.hds = new String[hotDisks.size()]; for (int i = 0; i < s.hds.length; i++) s.hds[i] = (String) hotDisks.get(i)[0]; }
@@ -74206,6 +74403,8 @@ class Vm{
         java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old) { Pc p = ph[0]; return p == null ? null : p.grab(old); }
         void key(int vk, int loc, boolean down) { Pc p = ph[0]; if (p != null) p.keyEvent(vk, loc, down); }
         void mouse(int dx, int dy, int dz, int buttons) { Pc p = ph[0]; if (p != null) p.mouseEvent(dx, dy, dz, buttons); }
+        void mouseAbs(int x, int y, int dz, int buttons) { Pc p = ph[0]; if (p != null && p.vinp != null) p.vinp.event(x, y, dz, buttons); }
+        boolean abs() { Pc p = ph[0]; return p != null && p.vinp != null && p.vinp.ready(); }
         boolean resize(int w, int h) { return telaResize(ph[0], w, h); }
         void cmd(String c, String arg) { telaCmd(ph, c, arg, msg); }
         void clip() { Pc p = ph[0]; if (p != null && p.vser != null) p.vser.hostClip(); }
@@ -74338,6 +74537,7 @@ class Vm{
                     break;
                 }
                 case 2: { int dx = in.readInt(), dy = in.readInt(), dz = in.readInt(), b = in.readInt(); if (p != null) p.mouseEvent(dx, dy, dz, b); break; }
+                case 9: { int x = in.readInt(), y = in.readInt(), dz = in.readInt(), b = in.readInt(); if (p != null && p.vinp != null) p.vinp.event(x, y, dz, b); break; }
                 case 3: { int w = in.readInt(), hh = in.readInt(); rz = telaResize(p, w, hh); break; }
                 case 4: clipHost = txt(in); if (p != null && p.vser != null) p.vser.hostClip(); break;
                 case 5: {
@@ -74495,6 +74695,8 @@ class Vm{
         java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old) { return img; }
         void key(int vk, int loc, boolean down) { put(() -> { q.writeByte(1); q.writeInt(vk); q.writeInt(loc); q.writeBoolean(down); }); }
         void mouse(int dx, int dy, int dz, int buttons) { put(() -> { q.writeByte(2); q.writeInt(dx); q.writeInt(dy); q.writeInt(dz); q.writeInt(buttons); }); }
+        void mouseAbs(int x, int y, int dz, int buttons) { put(() -> { q.writeByte(9); q.writeInt(x); q.writeInt(y); q.writeInt(dz); q.writeInt(buttons); }); }
+        boolean abs() { return st.abs; }
         boolean resize(int w, int h) { put(() -> { q.writeByte(3); q.writeInt(w); q.writeInt(h); }); return st.rz; }
         void cmd(String c, String arg) { put(() -> { q.writeByte(5); q.writeUTF(c); txt(arg); }); }
         void clip() {
@@ -74971,8 +75173,28 @@ class Vm{
             }
         });
         java.awt.event.MouseAdapter ma = new java.awt.event.MouseAdapter() {
+            // tablet: posicao do ponteiro dentro da imagem (a janela maximizada tem faixas pretas) em 0..32767
+            int[] absPos(java.awt.event.MouseEvent e) {
+                java.awt.image.BufferedImage im = cur[0];
+                int w = cv.getWidth(), h = cv.getHeight(), ox = 0, oy = 0, dw = w, dh = h;
+                if (im != null && (im.getWidth() != w || im.getHeight() != h)) {
+                    double sc = Math.min((double) w / im.getWidth(), (double) h / im.getHeight());
+                    dw = (int) (im.getWidth() * sc); dh = (int) (im.getHeight() * sc); ox = (w - dw) / 2; oy = (h - dh) / 2;
+                }
+                int x = Math.max(0, Math.min(dw - 1, e.getX() - ox)), y = Math.max(0, Math.min(dh - 1, e.getY() - oy));
+                return new int[]{dw <= 1 ? 0 : (int) ((long) x * 0x7FFF / (dw - 1)), dh <= 1 ? 0 : (int) ((long) y * 0x7FFF / (dh - 1))};
+            }
+            // mouse capturado com tablet: o ponteiro do host nao sai da tela da VM (Ctrl+Alt libera)
+            void hold(java.awt.event.MouseEvent e) {
+                int x = Math.max(0, Math.min(cv.getWidth() - 1, e.getX())), y = Math.max(0, Math.min(cv.getHeight() - 1, e.getY()));
+                if (x == e.getX() && y == e.getY()) return;
+                java.awt.Point p = cv.getLocationOnScreen();
+                robot.mouseMove(p.x + x, p.y + y);
+            }
+            public void mouseExited(java.awt.event.MouseEvent e) { if (cap[0] && tl.abs()) hold(e); }
             void move(java.awt.event.MouseEvent e) {
                 if (!cap[0]) return;
+                if (tl.abs()) { hold(e); int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 int cx = cv.getWidth() / 2, cy = cv.getHeight() / 2;
                 int dx = e.getX() - cx, dy = e.getY() - cy;
                 if (dx == 0 && dy == 0) return;
@@ -75022,12 +75244,14 @@ class Vm{
                     cap[0] = true;
                     cv.setCursor(blank);
                     fr.setTitle("Vm - mouse capturado (Ctrl+Alt libera)");
+                    if (tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }   // tablet: o cursor do convidado vai para o ponto clicado
                     java.awt.Point p = cv.getLocationOnScreen();
                     robot.mouseMove(p.x + cv.getWidth() / 2, p.y + cv.getHeight() / 2);
                     return;
                 }
                 int b = e.getButton();
                 btn[0] |= b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0;
+                if (tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseReleased(java.awt.event.MouseEvent e) {
@@ -75039,10 +75263,12 @@ class Vm{
                 if (!cap[0]) return;
                 int b = e.getButton();
                 btn[0] &= ~(b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0);
+                if (tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseWheelMoved(java.awt.event.MouseWheelEvent e) {
-                if (cap[0]) tl.mouse(0, 0, e.getWheelRotation(), btn[0]);
+                if (cap[0] && tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], e.getWheelRotation(), btn[0]); }
+                else if (cap[0]) tl.mouse(0, 0, e.getWheelRotation(), btn[0]);
             }
         };
         // soltar arquivos/pastas do host na tela: vao para a pasta de downloads do convidado pelo agente spice-vdagent
@@ -75571,6 +75797,13 @@ class Vm{
                     case "iso": {        // iso CAMINHO | iso off: poe/tira a midia do leitor de CD (igual ao botao ISO da janela)
                         String er = cdSet(pc, arg.trim().equals("off") ? null : arg.trim());
                         if (er != null) System.out.println("[script] iso: " + er);
+                        break;
+                    }
+                    case "mabs": {       // mabs X Y [BOTOES]: tablet, posicao 0..32767 (botoes: 1 esq, 2 dir, 4 meio)
+                        String[] m = arg.trim().split("\\s+");
+                        boolean ok = pc.vinp != null && pc.vinp.ready();
+                        if (ok) pc.vinp.event(Integer.parseInt(m[0]), Integer.parseInt(m[1]), 0, m.length > 2 ? Integer.parseInt(m[2]) : 0);
+                        System.out.println("[script] mabs " + arg.trim() + ": " + (ok ? "enviado" : "tablet nao ligado pelo convidado"));
                         break;
                     }
                     case "cad": ctrlAltDel(pc); System.out.println("[script] Ctrl+Alt+Del enviado"); break;   // igual ao botao do teclado da janela
