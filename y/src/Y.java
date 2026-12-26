@@ -75174,31 +75174,27 @@ class Vm{
         });
         java.awt.event.MouseAdapter ma = new java.awt.event.MouseAdapter() {
             // tablet: posicao do ponteiro dentro da imagem (a janela maximizada tem faixas pretas) em 0..32767
-            int[] absPos(java.awt.event.MouseEvent e) {
+            int[] absPos() {
                 java.awt.image.BufferedImage im = cur[0];
                 int w = cv.getWidth(), h = cv.getHeight(), ox = 0, oy = 0, dw = w, dh = h;
                 if (im != null && (im.getWidth() != w || im.getHeight() != h)) {
                     double sc = Math.min((double) w / im.getWidth(), (double) h / im.getHeight());
                     dw = (int) (im.getWidth() * sc); dh = (int) (im.getHeight() * sc); ox = (w - dw) / 2; oy = (h - dh) / 2;
                 }
-                int x = Math.max(0, Math.min(dw - 1, e.getX() - ox)), y = Math.max(0, Math.min(dh - 1, e.getY() - oy));
+                vx = Math.max(ox, Math.min(ox + dw - 1, vx)); vy = Math.max(oy, Math.min(oy + dh - 1, vy));   // o ponteiro nao passa da imagem
+                int x = vx - ox, y = vy - oy;
                 return new int[]{dw <= 1 ? 0 : (int) ((long) x * 0x7FFF / (dw - 1)), dh <= 1 ? 0 : (int) ((long) y * 0x7FFF / (dh - 1))};
             }
-            // mouse capturado com tablet: o ponteiro do host nao sai da tela da VM (Ctrl+Alt libera)
-            void hold(java.awt.event.MouseEvent e) {
-                int x = Math.max(0, Math.min(cv.getWidth() - 1, e.getX())), y = Math.max(0, Math.min(cv.getHeight() - 1, e.getY()));
-                if (x == e.getX() && y == e.getY()) return;
-                java.awt.Point p = cv.getLocationOnScreen();
-                robot.mouseMove(p.x + x, p.y + y);
-            }
-            public void mouseExited(java.awt.event.MouseEvent e) { if (cap[0] && tl.abs()) hold(e); }
+            // mouse capturado com tablet: o ponteiro do host fica parado no meio da tela (como no mouse comum) e a posicao que vai ao convidado
+            // e esta, somada dos deslocamentos e presa dentro da imagem. Prender o ponteiro do host na borda nao funciona por Area de Trabalho Remota.
+            int vx, vy;
             void move(java.awt.event.MouseEvent e) {
                 if (!cap[0]) return;
-                if (tl.abs()) { hold(e); int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 int cx = cv.getWidth() / 2, cy = cv.getHeight() / 2;
                 int dx = e.getX() - cx, dy = e.getY() - cy;
                 if (dx == 0 && dy == 0) return;
-                tl.mouse(dx, dy, 0, btn[0]);
+                if (tl.abs()) { vx += dx; vy += dy; int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); }
+                else tl.mouse(dx, dy, 0, btn[0]);
                 java.awt.Point p = cv.getLocationOnScreen();
                 robot.mouseMove(p.x + cx, p.y + cy);
             }
@@ -75244,14 +75240,15 @@ class Vm{
                     cap[0] = true;
                     cv.setCursor(blank);
                     fr.setTitle("Vm - mouse capturado (Ctrl+Alt libera)");
-                    if (tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }   // tablet: o cursor do convidado vai para o ponto clicado
+                    vx = e.getX(); vy = e.getY();
+                    if (tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); }   // tablet: o cursor do convidado vai para o ponto clicado
                     java.awt.Point p = cv.getLocationOnScreen();
                     robot.mouseMove(p.x + cv.getWidth() / 2, p.y + cv.getHeight() / 2);
                     return;
                 }
                 int b = e.getButton();
                 btn[0] |= b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0;
-                if (tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
+                if (tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseReleased(java.awt.event.MouseEvent e) {
@@ -75263,11 +75260,11 @@ class Vm{
                 if (!cap[0]) return;
                 int b = e.getButton();
                 btn[0] &= ~(b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0);
-                if (tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
+                if (tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseWheelMoved(java.awt.event.MouseWheelEvent e) {
-                if (cap[0] && tl.abs()) { int[] a = absPos(e); tl.mouseAbs(a[0], a[1], e.getWheelRotation(), btn[0]); }
+                if (cap[0] && tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], e.getWheelRotation(), btn[0]); }
                 else if (cap[0]) tl.mouse(0, 0, e.getWheelRotation(), btn[0]);
             }
         };
