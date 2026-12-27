@@ -69995,7 +69995,8 @@ class Vm{
                         int r3 = g3(() -> { glLoad(); int e = glInit(); if (e == 0 && again) glReset(); return e; });   // solta o que sobrou da partida anterior
                         if (r3 != 0) throw new RuntimeException("video 3D nao iniciou (etapa " + r3 + "): " + glError());
                         g3d = true;
-                        System.err.println("[vgpu] 3D ligado: " + g3(() -> glInfo()));
+                        g3(() -> glReadScan(-1, null, verbose ? 1 : 0, 0));   // recado a yvmgl.dll: avisos de diagnostico so com -v
+                        if (verbose) System.err.println("[vgpu] 3D ligado: " + g3(() -> glInfo()));
                     }
                     // Vulkan do convidado (Venus): padrao no -android e no -ubuntu (venusWanted); precisa do 3D e do AEHD (memoria do host dentro do convidado).
                     // Se o host nao tiver Vulkan, o padrao segue sem ele (so OpenGL); pedido com -vulkan ou YVM_VENUS=1 vira erro
@@ -70029,7 +70030,8 @@ class Vm{
                         dev.roHi = sc + 24;
                         gVk = true;
                         gVkStart();
-                        System.err.println("[vgpu] Vulkan do convidado ligado (venus, regiao de " + (HVSIZE >> 30) + " GiB)");
+                        vkResRead(-1, 1L, verbose ? 1 : 0);   // recado a yvmvk.dll: avisos de diagnostico so com -v
+                        if (verbose) System.err.println("[vgpu] Vulkan do convidado ligado (venus, regiao de " + (HVSIZE >> 30) + " GiB)");
                     }
                     if (verbose) System.err.println("[vgpu] video paravirtual ligado (1af4:1050)");
                 }
@@ -70589,7 +70591,7 @@ class Vm{
             int gVkNSlow;
             void gVkSlow(String what, long t0) {
                 long ms = (System.nanoTime() - t0) / 1000000;
-                if (ms < 100) return;
+                if (ms < 100 || !verbose) return;
                 gVkNSlow++;
                 if (gVkNSlow <= 10 || gVkNSlow % 200 == 0) System.err.println("[vgpu] lento: " + what + " levou " + ms + " ms (" + gVkNSlow + " vezes)");
             }
@@ -70603,7 +70605,8 @@ class Vm{
                 long now = System.nanoTime(), e = vkEpoch();
                 if (e != gVkEp) { gVkEp = e; gVkEpT = now; }
                 else if (now - gVkEpT > 150_000_000L) return;
-                if (now - gVkUpT < 8_000_000L) return;
+                // sem intervalo minimo entre passadas: o quadro que o convidado acabou de entregar tem de estar na textura antes de a tela
+                // ser montada (a yvmvk.dll espera a copia, ate YVM_VKWAIT ms; janela sem barreira de entrega copia no maximo a cada 8 ms)
                 gVkUpT = now;
                 for (final GRes g : gVkImp.values()) {
                     final int[] a = {g.id, 0, 0, g.w * 4, 0, 0, 0, 0, g.w, g.h, 1};
@@ -70752,7 +70755,7 @@ class Vm{
                         final byte[] nm = java.util.Arrays.copyOfRange(c, 32, 96);
                         int r = gCtxK.containsKey(ctx) ? -1 : vkCtxCreate(ctx, nm, nlen);
                         if (r != 0) rt = 0x1200; else gCtxK.put(ctx, 4);
-                        System.err.println("[vgpu] Vulkan: contexto " + ctx + " (" + new String(nm, 0, Math.max(0, Math.min(64, nlen)), java.nio.charset.StandardCharsets.ISO_8859_1).trim() + ") -> " + r);
+                        if (verbose) System.err.println("[vgpu] Vulkan: contexto " + ctx + " (" + new String(nm, 0, Math.max(0, Math.min(64, nlen)), java.nio.charset.StandardCharsets.ISO_8859_1).trim() + ") -> " + r);
                         break;
                     }
                     case 0x201: if (!gIsVk(ctx)) return null; gVkCtxGone(ctx); break;
@@ -79647,7 +79650,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "dd3be2665e1e4eedbeb00dad20531ab3402e36e64fbcc3a1035f9a778dfeec5a";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "88e5dc152982eaae54ecbfc6692933c3ea529f4b73ef4a5aba4e8dd4cbb10162";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79660,12 +79663,12 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "88f2f42b57fa815e405fa9f8346a6b5010e283088ab3268fcaaf5c33b26ea748";
+            case "yvmgl.dll": return "15f41e0a8d4d86481ed914ce7744d82e3d8e38742b21d6810d92c88931fd893f";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
             case "libwinpthread-1.dll": return "8aea76a1541fa76faf73b2c44eeb718dacd988d05c5c6970761a5c4ef94b776c";
-            case "yvmvk.dll": return "c87b3fb7ce737debf43daabacabc1f6bf814ea5ec9259cee8a88cc08f02b2c00";
+            case "yvmvk.dll": return "6f29d9e7d2f990e05995d73427b0e95802d3bcb0e0ba980362b7afb210bac685";
             case "vm_agent_tools.exe": return "d469bf4bdc4ea47188f70a6ec7aba988cb61ac7aef093a2bb685020fec035119";
             case "acpi-smp1-tables.bin": return "461a4c36e301c0f954b52b4fa62b07ba50103d42f2825834ac20c834c7c4c1a4";
             case "acpi-smp1-rsdp.bin": return "06164884aca3ac5dafab1086f322cd0be1a404bca2e7b26cd7c0e12aef8f91ef";
@@ -80442,7 +80445,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 static volatile LONG g_fence;        // ultima cerca (fence) concluida
                 static char g_err[256];
                 static int g_inited;
-                static HGLRC g_rctx;                 // contexto proprio da leitura da tela (modo 3 do glReadScan)
+                static int g_verbose;                // 1 = -v
+                static HGLRC g_rctx;                // contexto proprio da leitura da tela (modo 3 do glReadScan)
                 static GLuint g_fbo3;
 
                 static void gl_write_fence(void *cookie, uint32_t fence) { InterlockedExchange(&g_fence, (LONG) fence); }
@@ -80669,6 +80673,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 {
                     struct virgl_renderer_resource_info info;
                     memset(&info, 0, sizeof info);
+                    if (res == -1) { g_verbose = w; return 0; }    // recado do Vm: w = 1 com -v (so entao os avisos de diagnostico saem no console)
                     int r = virgl_renderer_resource_get_info(res, &info);
                     if (r) return r;
                     if ((int) info.width < w || (int) info.height < h || !info.tex_id) return -22;
@@ -80698,7 +80703,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     // diagnostico (so depois de uma leitura lenta): le 1 ponto. Se ele sozinho ja demora, a demora e uma espera fixa do driver e nao
                     // o tamanho da imagem. O tempo de processador da thread (usuario/nucleo) diz se a copia trabalha ou fica parada esperando
                     double tp = -1, cu0 = 0, ck0 = 0, cu1 = 0, ck1 = 0, tr = -1, tm = -1;
-                    if (g_rslow > 0 && g_rlog < 30) {
+                    if (g_verbose && g_rslow > 0 && g_rlog < 30) {
                         uint32_t one = 0;
                         glReadPixels(0, 0, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &one);
                         tp = rs_ms() - t2;
@@ -80729,7 +80734,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo2);
                     }
                     // estado do contexto do virgl que pode empurrar a leitura para um caminho lento do driver (1 vez por modo, so depois de leitura lenta)
-                    if (g_rslow > 0 && !(g_rst & (1 << mode))) {
+                    if (g_verbose && g_rslow > 0 && !(g_rst & (1 << mode))) {
                         g_rst |= 1 << mode;
                         GLint v[12] = {0}, enc = 0, rsz = 0, asz = 0, prof = 0;
                         glGetIntegerv(GL_PACK_SWAP_BYTES, &v[0]); glGetIntegerv(GL_PACK_LSB_FIRST, &v[1]); glGetIntegerv(GL_PACK_SKIP_ROWS, &v[2]);
@@ -80768,8 +80773,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                         wglMakeCurrent(g_dc, prev);
                         if (!ok) {                                 // nao deu: volta de vez ao modo direto
                             g_rmode = 0; g_rfix = 1; mode = 0;
-                            fprintf(stderr, "[vgpu] leitura da tela: modo 3 (contexto proprio) falhou, voltando ao modo 0\\n");
-                            fflush(stderr);
+                            if (g_verbose) { fprintf(stderr, "[vgpu] leitura da tela: modo 3 (contexto proprio) falhou, voltando ao modo 0\\n"); fflush(stderr); }
                         }
                     }
                     if (mode == 3) ;
@@ -80787,7 +80791,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     } else glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, p);
                     double t3 = rs_ms();
                     rs_cpu(&cu1, &ck1);
-                    if (t3 - t0 >= 50 && g_rlog < 30) {
+                    if (g_verbose && t3 - t0 >= 50 && g_rlog < 30) {
                         g_rlog++;
                         fprintf(stderr, "[vgpu] leitura da tela lenta (modo %d): troca de contexto %.0f ms, espera da placa %.0f ms, copia %.0f ms (processador: usuario %.0f ms, nucleo %.0f ms",
                                 mode, t1 - t0, t2 - t1, t3 - t2, cu1 - cu0, ck1 - ck0);
@@ -80799,8 +80803,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     if (t3 - t2 >= 50) {
                         if (++g_rslow >= 3 && !g_rfix && g_rmode < 3) {
                             g_rmode++; g_rslow = 0;
-                            fprintf(stderr, "[vgpu] leitura da tela: copia lenta 3 vezes seguidas, trocando para o modo %d\\n", g_rmode);
-                            fflush(stderr);
+                            if (g_verbose) { fprintf(stderr, "[vgpu] leitura da tela: copia lenta 3 vezes seguidas, trocando para o modo %d\\n", g_rmode); fflush(stderr); }
                         }
                     } else g_rslow = 0;
                     if (info.flags & 1) {                          // medido com o Android (recurso 3D, sem Y_0_TOP): a leitura ja sai com a linha 0 no topo; com Y_0_TOP vira (NAO conferido)
@@ -82294,8 +82297,10 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                 // copia para ptr a imagem do Vulkan ligada ao recurso (buffer de janela). 1 = copiou; 0 = nenhuma imagem ligada; <0 = erro
                 int yvm_present_read(uint32_t res_id, void *dst, uint64_t dst_size);
+                int yvm_verbose;                                      // 1 = -v: so entao os avisos de diagnostico saem no console
                 JNIEXPORT jint JNICALL Java_Vm_vkResRead(JNIEnv *env, jobject self, jint res, jlong ptr, jlong size)
                 {
+                    if (res == -1) { yvm_verbose = (int) size; return 0; }     // recado do Vm (ptr qualquer, size = 1 com -v)
                     return ptr ? yvm_present_read((uint32_t) res, (void *) (intptr_t) ptr, (uint64_t) size) : -9;
                 }
 
@@ -82571,10 +82576,10 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                  VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
 
                 diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
-                index e1dee8e..5bde6b7 100644
+                index e1dee8e..faa3b0e 100644
                 --- a/src/venus/vkr_image.c
                 +++ b/src/venus/vkr_image.c
-                @@ -8,10 +8,534 @@
+                @@ -8,10 +8,583 @@
                  #include "vkr_image_gen.h"
                  #include "vkr_physical_device.h"
 
@@ -82598,6 +82603,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +   uint64_t dst_size;
                 +   int ready;   /* a secao tem quadro novo ainda nao mostrado */
                 +   int hold;    /* a placa de video do Vm esta lendo a secao: a thread de copia espera */
+                +   long long t_start;   /* ultima copia enviada (ms): imagem sem barreira de entrega copia no maximo a cada 8 ms */
                 +};
                 +struct yvm_present_dev {
                 +   struct vkr_device *dev;
@@ -82627,8 +82633,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +yvm_slow(const char *what)
                 +{
                 +   static int n;
+                +   extern int yvm_verbose;
                 +   n++;
-                +   if (n <= 10 || n % 200 == 0) {
+                +   if (yvm_verbose && (n <= 10 || n % 200 == 0)) {
                 +      fprintf(stderr, "[yvmvk] espera longa: %s (%d vezes)\\n", what, n);
                 +      fflush(stderr);
                 +   }
@@ -83011,7 +83018,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +}
                 +
                 +/* a secao dst do recurso tem quadro novo? 1 = sim (RGBA de 4 bytes, linhas coladas; a secao fica reservada ate a chamada
-                + * com dst_size = UINT64_MAX, que a libera); 0 = nao; <0 = erro. Quem copia e a thread de copia: aqui a espera e de poucos ms */
+                + * com dst_size = UINT64_MAX, que a libera); 0 = nao; <0 = erro. Quem copia e a thread de copia: aqui so se espera (ate
+                + * YVM_VKWAIT ms, padrao 100) quando ha quadro entregue a caminho */
                 +int
                 +yvm_present_read(uint32_t res_id, void *dst, uint64_t dst_size)
                 +{
@@ -83037,16 +83045,36 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +   for (int i = 0; i < YVM_PRESENT_DEVS; i++)
                 +      if (yvm_devs[i].dev == e->dev)
                 +         pd = &yvm_devs[i];
-                +   if (!e->ready && !(pd && pd->pend) && (e->dirty || !e->marks)) {
+                +   static int wait_max = -1, trace;
+                +   static long long st_t0, st_reads, st_waits, st_over6, st_max, st_tmo;
+                +   if (wait_max < 0) {
+                +      const char *s = getenv("YVM_VKWAIT");   /* ms que a placa de video do Vm espera o quadro entregue chegar a secao */
+                +      wait_max = s ? atoi(s) : 100;
+                +      if (wait_max < 0)
+                +         wait_max = 0;
+                +      trace = getenv("YVM_VKTRACE") != NULL;
+                +   }
+                +   const long long t0 = yvm_now_ms();
+                +   if (!e->ready && !(pd && pd->pend) && (e->dirty || (!e->marks && t0 - e->t_start >= 8))) {
                 +      e->dirty = 0;
+                +      e->t_start = t0;
                 +      pd = yvm_present_start(e, dst_size);
                 +      if (!pd) {
                 +         ret = -1;
                 +         goto out;
                 +      }
                 +   }
-                +   /* copia desta janela em andamento: da um tempo curto para ela chegar neste quadro */
-                +   for (int w = 0; w < 3 && !e->ready && pd && pd->pend && pd->pend_res == res_id; w++) {
+                +   /* o convidado ja entregou um quadro desta janela e a copia ainda nao chegou a secao (em andamento, ou esperando a vez atras da
+                +    * copia de outra janela): espera. Sem isso a tela e montada com o quadro velho deste buffer (a imagem "volta no tempo") */
+                +   int waited = 0;
+                +   while (!e->ready && pd && pd->pend && (pd->pend_res == res_id || (e->dirty && e->marks))) {
+                +      if (yvm_now_ms() - t0 >= wait_max) {
+                +         st_tmo++;
+                +         if (wait_max > 0)
+                +            yvm_slow("quadro novo nao chegou a tempo (tela montada com o anterior)");
+                +         break;
+                +      }
+                +      waited = 1;
                 +      yvm_present_wait(2);
                 +      e = NULL;
                 +      for (int i = 0; i < YVM_PRESENT_MAX; i++)
@@ -83054,6 +83082,32 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +            e = &yvm_imgs[i];
                 +      if (!e)
                 +         goto out;
+                +      pd = NULL;
+                +      for (int i = 0; i < YVM_PRESENT_DEVS; i++)
+                +         if (yvm_devs[i].dev == e->dev)
+                +            pd = &yvm_devs[i];
+                +   }
+                +   if (trace) {
+                +      const long long t1 = yvm_now_ms(), dt = t1 - t0;
+                +      st_reads++;
+                +      if (waited) {
+                +         st_waits++;
+                +         if (dt > 6)
+                +            st_over6++;
+                +         if (dt > st_max)
+                +            st_max = dt;
+                +      }
+                +      if (!st_t0)
+                +         st_t0 = t1;
+                +      if (t1 - st_t0 >= 5000) {
+                +         if (st_waits || st_tmo) {
+                +            fprintf(stderr, "[yvmvk] leituras %lld, esperaram %lld (mais de 6 ms: %lld, maior %lld ms), prazo estourado %lld\\n",
+                +                    st_reads, st_waits, st_over6, st_max, st_tmo);
+                +            fflush(stderr);
+                +         }
+                +         st_t0 = t1;
+                +         st_reads = st_waits = st_over6 = st_max = st_tmo = 0;
+                +      }
                 +   }
                 +   if (e->ready) {
                 +      e->ready = 0;
@@ -83109,7 +83163,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
                      * good.  If it is not chained, we might still bind an external memory to
                      * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
-                @@ -31,13 +555,21 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                @@ -31,13 +604,21 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                      * situation because the app does not consider the memory external.
                      */
 
@@ -83132,7 +83186,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vkr_image_destroy_and_remove(dispatch->data, args);
                  }
 
-                @@ -105,9 +637,13 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
+                @@ -105,9 +686,13 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
                     struct vkr_device *dev = vkr_device_from_handle(args->device);
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
@@ -83146,7 +83200,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                  }
 
                  static void
-                @@ -117,8 +653,20 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
+                @@ -117,8 +702,20 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
                     struct vkr_device *dev = vkr_device_from_handle(args->device);
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
@@ -83167,7 +83221,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                  }
 
                  static void
-                @@ -129,6 +677,18 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+                @@ -129,6 +726,18 @@ vkr_dispatch_vkGetImageSubresourceLayout(
                     struct vkr_device *dev = vkr_device_from_handle(args->device);
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
@@ -83186,7 +83240,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vn_replace_vkGetImageSubresourceLayout_args_handle(args);
                     vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
                                                   args->pLayout);
-                @@ -156,6 +716,7 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+                @@ -156,6 +765,7 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
@@ -83194,7 +83248,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
                  }
 
-                @@ -168,6 +729,13 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+                @@ -168,6 +778,13 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
@@ -83208,7 +83262,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
                                                                            args->pProperties);
                  }
-                @@ -225,6 +793,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+                @@ -225,6 +842,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
@@ -83216,7 +83270,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
                                                          args->pMemoryRequirements);
                     vkr_physical_device_mem_type_spoof(
-                @@ -241,6 +810,7 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+                @@ -241,6 +859,7 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
                     struct vn_device_proc_table *vk = &dev->proc_table;
 
                     vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
