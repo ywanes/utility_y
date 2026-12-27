@@ -59819,10 +59819,22 @@ class Vm{
             System.out.println("[yvm] use -h para ver exemplos; -v para ver os parametros internos");
             return;
         }
-        if (a[0].equals("-h") || a[0].equals("--help") || a[0].equals("help")) { help(); return; }
+        if (hasArg(a, "-h") || hasArg(a, "--help") || a[0].equals("help")) { help(); return; }   // -h em qualquer posicao
         if (a[0].equals("-accel") && (a.length == 1 || a[1].equals("install_aehd") || a[1].equals("uninstall_aehd"))) { accelCmd(a); return; }
         accel = strArg(a, "-accel", System.getenv("YVM_ACCEL") != null ? System.getenv("YVM_ACCEL") : "aehd");
         if (!accel.equals("aehd") && !accel.equals("tcg")) throw new RuntimeException("-accel invalido: " + accel + " (aehd)");
+        // perfil fora do comeco (y vm -disco x.vhdx -windows): vale como se viesse primeiro
+        if (a[0].startsWith("-") && !isProfile(a[0]) && !a[0].equals("-generics")) {
+            for (int i = 1; i < a.length; i++) {
+                if (!isProfile(a[i]) && !a[i].equals("-generics")) continue;
+                String[] n = new String[a.length];
+                n[0] = a[i];
+                System.arraycopy(a, 0, n, 1, i);
+                System.arraycopy(a, i + 1, n, i + 1, a.length - i - 1);
+                a = n;
+                break;
+            }
+        }
         if (hasArg(a, "-nome")) a = nameArg(a);
         // sem perfil (comeca direto por -disco ou -iso): perfil unico "generics", a maquina que serve aos 4 sistemas
         if (a[0].equals("-disco") || a[0].equals("-iso")) {
@@ -70344,7 +70356,20 @@ class Vm{
 
             final boolean gLog = "1".equals(System.getenv("YVM_VGPULOG"));   // diagnostico: acessos do driver aos registradores virtio do video
             int gLogN;
-            void gl(String s) { if (gLogN++ < 3000) System.err.println("[vgpulog] " + s); }
+            // os 3000 primeiros saem na hora; depois ficam so os ultimos 400 na memoria, despejados quando o driver escreve o status
+            // (gLogDump) e seguidos dos 600 acessos seguintes: mostra o que o driver pediu antes e depois de desistir
+            final String[] gLogR = new String[400];
+            int gLogW, gLogAfter;
+            synchronized void gl(String s) {
+                if (gLogN++ < 3000 || gLogAfter > 0) { if (gLogN > 3000) gLogAfter--; System.err.println("[vgpulog] " + s); return; }
+                gLogR[gLogW++ % gLogR.length] = s;
+            }
+            synchronized void gLogDump() {
+                if (gLogN <= 3000) return;
+                for (int k = 0; k < gLogR.length; k++) { String s = gLogR[(gLogW + k) % gLogR.length]; if (s != null) System.err.println("[vgpulog] ..." + s); }
+                java.util.Arrays.fill(gLogR, null);
+                gLogAfter = 600;
+            }
             int gRd(int off, int len) {
                 int v = gRd0(off, len);
                 if (gLog) gl("r " + Integer.toHexString(off) + "/" + len + " = " + Integer.toHexString(v));
@@ -70392,7 +70417,7 @@ class Vm{
             }
 
             void gWr(int off, int len, int v) {
-                if (gLog) gl("w " + Integer.toHexString(off) + "/" + len + " = " + Integer.toHexString(v));
+                if (gLog) { if (off == 0x1014) gLogDump(); gl("w " + Integer.toHexString(off) + "/" + len + " = " + Integer.toHexString(v)); }
                 if (dev.msixCap != 0 && off >= 0x5000) {
                     int k = (off - 0x5000) >> 2;
                     if (k < 12 && (off & 3) == 0) { synchronized (gMl) { gMt[k] = (k & 3) == 0 ? v & ~3 : (k & 3) == 3 ? v & 1 : v; } if ((k & 3) == 3) gMsiFlush(); }
@@ -70467,6 +70492,7 @@ class Vm{
                             byte[] c = out.toByteArray();
                             if (c.length < 64) c = java.util.Arrays.copyOf(c, 64);
                             gNCmd++;
+                            if (gLog) { java.nio.ByteBuffer lb = le(c); gl("pedido fila " + q + " tipo " + Integer.toHexString(lb.getInt(0)) + " tam " + out.size() + " : " + Integer.toHexString(lb.getInt(24)) + " " + Integer.toHexString(lb.getInt(28)) + " " + Integer.toHexString(lb.getInt(32)) + " " + Integer.toHexString(lb.getInt(36)) + " " + Integer.toHexString(lb.getInt(40))); }
                             gDeferKey = -1;
                             final long tt = System.nanoTime();
                             try { if (q == 0) resp = gCtl(c, out.size()); else gCursor(c); }
