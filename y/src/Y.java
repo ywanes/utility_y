@@ -3121,7 +3121,7 @@ cat buffer.log
                                                 results+=nome + " - nome invalido para uma proc windows\n";
                                                 continue;
                                             }    
-                                            if ( nome.toLowerCase().endsWith(".manual.bat") && ( restart || s.trim().equals("start all") ) ){
+                                            if ( nome.toLowerCase().endsWith(".manual.bat") && ( s.trim().equals("restart all") || s.trim().equals("start all") ) ){
                                                 results+=nome + " - manual, ignorado (use start " + nome + ")\n";
                                                 continue;
                                             }                                            
