@@ -69985,8 +69985,15 @@ class Vm{
                         else if (withVk || "1".equals(System.getenv("YVM_VENUS"))) throw new RuntimeException("video Vulkan nao iniciou (" + ve + ")");
                         else System.err.println("[vgpu] sem Vulkan no convidado (" + ve + "): segue so com OpenGL");
                     }
+                    // diagnostico: YVM_VENUS=0 com YVM_VKTESTE=1 carrega e inicia a yvmvk.dll no host mas NAO oferece o Vulkan ao convidado
+                    // (separa "o host mudou" de "o convidado mudou" quando algo so fica lento com o Vulkan ligado)
+                    if (g3d && !tcg && !venusWanted() && "1".equals(System.getenv("YVM_VKTESTE"))) {
+                        String te;
+                        try { vkLoad(); int rv = vkInit(); te = rv == 0 ? "iniciada" : "falhou (etapa " + rv + ": " + vkError() + ")"; } catch (Throwable e) { te = "falhou (" + e.getMessage() + ")"; }
+                        System.err.println("[vgpu] teste: yvmvk.dll " + te + " no host, Vulkan NAO oferecido ao convidado");
+                    }
                     if (vkOn) {
-                        dev.setBar64(4, HVSIZE);       // regiao "host visible": memoria do host que o convidado mapeia
+                        dev.setBar64(4, HVSIZE);      // regiao "host visible": memoria do host que o convidado mapeia
                         int sc = 0xA0;                 // capacidade virtio tipo 8 (memoria compartilhada) de 64 bits, id 1 = host visible, BAR4 inteiro
                         c[dev.msixCap != 0 ? 0x85 : 0x75] = (byte) sc;
                         c[sc] = 9; c[sc + 1] = 0; c[sc + 2] = 24; c[sc + 3] = 8; c[sc + 4] = 4; c[sc + 5] = 1;
@@ -79574,7 +79581,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "21f50b404f9ac96605b3bc596137e8843e4d09f0b15854761e2e8b9952e10d71";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "4ab4bbefaf7bd38658830edaaed763dfe0b20e7773bd63274ef5015099d358e9";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79587,7 +79594,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "87cae47fee45a784703976e879bb8357dc0b7be4e187a6f94427de7be6b33fd9";
+            case "yvmgl.dll": return "c330f056511ada15a00edde9b40da7d68d6bd2f458a47fb44be01751ecf404cd";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
@@ -80580,6 +80587,15 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     QueryPerformanceCounter(&c);
                     return (double) c.QuadPart * 1000.0 / (double) f.QuadPart;
                 }
+                // tempo de processador gasto pela thread atual, em ms (modo usuario e modo nucleo)
+                static void rs_cpu(double *user, double *kernel)
+                {
+                    FILETIME c, e, k, u;
+                    *user = *kernel = 0;
+                    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return;
+                    *kernel = (double) (((uint64_t) k.dwHighDateTime << 32) | k.dwLowDateTime) / 10000.0;
+                    *user = (double) (((uint64_t) u.dwHighDateTime << 32) | u.dwLowDateTime) / 10000.0;
+                }
                 JNIEXPORT jint JNICALL Java_Yvm_glReadScan(JNIEnv *env, jobject self, jint res, jintArray px, jint w, jint h)
                 {
                     struct virgl_renderer_resource_info info;
@@ -80607,6 +80623,16 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     }
                     glFinish();
                     double t2 = rs_ms();
+                    // diagnostico (so depois de uma leitura lenta): le 1 ponto. Se ele sozinho ja demora, a demora e uma espera fixa do driver e nao
+                    // o tamanho da imagem. O tempo de processador da thread (usuario/nucleo) diz se a copia trabalha ou fica parada esperando
+                    double tp = -1, cu0 = 0, ck0 = 0, cu1 = 0, ck1 = 0, tr = -1, tm = -1;
+                    if (g_rslow > 0 && g_rlog < 30) {
+                        uint32_t one = 0;
+                        glReadPixels(0, 0, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &one);
+                        tp = rs_ms() - t2;
+                        t2 = rs_ms();
+                    }
+                    rs_cpu(&cu0, &ck0);
                     int mode = g_rmode;
                     if (mode == 1) {
                         GLint odraw = 0, otex = 0;
@@ -80637,14 +80663,21 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pbo);
                         if (g_psz != sz) { glBufferData(GL_PIXEL_PACK_BUFFER, sz, NULL, GL_STREAM_READ); g_psz = sz; }
                         glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+                        tr = rs_ms() - t2;
                         void *m = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, sz, GL_MAP_READ_BIT);
+                        tm = rs_ms() - t2 - tr;
                         if (m) { memcpy(p, m, sz); glUnmapBuffer(GL_PIXEL_PACK_BUFFER); }
                         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
                     } else glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, p);
                     double t3 = rs_ms();
+                    rs_cpu(&cu1, &ck1);
                     if (t3 - t0 >= 50 && g_rlog < 30) {
                         g_rlog++;
-                        fprintf(stderr, "[vgpu] leitura da tela lenta (modo %d): troca de contexto %.0f ms, espera da placa %.0f ms, copia %.0f ms\\n", mode, t1 - t0, t2 - t1, t3 - t2);
+                        fprintf(stderr, "[vgpu] leitura da tela lenta (modo %d): troca de contexto %.0f ms, espera da placa %.0f ms, copia %.0f ms (processador: usuario %.0f ms, nucleo %.0f ms",
+                                mode, t1 - t0, t2 - t1, t3 - t2, cu1 - cu0, ck1 - ck0);
+                        if (tp >= 0) fprintf(stderr, "; 1 ponto antes: %.0f ms", tp);
+                        if (tr >= 0) fprintf(stderr, "; pedido %.0f ms, mapa %.0f ms", tr, tm);
+                        fprintf(stderr, ")\\n");
                         fflush(stderr);
                     }
                     if (t3 - t2 >= 50) {
