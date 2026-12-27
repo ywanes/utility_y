@@ -70198,7 +70198,7 @@ class Vm{
             <T> T g3(java.util.concurrent.Callable<T> k) {
                 final long t0 = System.nanoTime();
                 try { return glEx.submit(k).get(); } catch (Exception e) { throw new RuntimeException("3D: " + e, e); }
-                finally { if (gVk && !gCtxK.isEmpty()) { gStat(3, t0); gVkSlow("chamada GL", t0); } }
+                finally { gStat(3, t0); if (gStT != 0) gVkSlow("chamada GL", t0); }
             }
 
             // medidor (so com -v e Vulkan em uso): onde o tempo da placa de video vai. Os pedidos sao atendidos na thread da vCPU que avisou,
@@ -70206,13 +70206,20 @@ class Vm{
             final String[] gStN = {"espera pela placa", "atendimento", "comandos Vulkan", "chamadas GL", "copia da tela", "cerca ate concluir"};
             final long[] gStC = new long[6], gStS = new long[6], gStM = new long[6];
             long gStT, gStUp;
+            final java.util.TreeMap<Integer, long[]> gStTy = new java.util.TreeMap<>();   // tipo do pedido -> {vezes, soma ns, maior ns}
+            void gStatType(int type, long t0) {      // chamado sob gl
+                if (!verbose) return;
+                long d = System.nanoTime() - t0;
+                long[] a = gStTy.computeIfAbsent(type, k -> new long[3]);
+                a[0]++; a[1] += d; if (d > a[2]) a[2] = d;
+            }
             void gStat(int k, long t0) {
                 if (!verbose) return;
                 long d = System.nanoTime() - t0;
                 synchronized (gStC) { gStC[k]++; gStS[k] += d; if (d > gStM[k]) gStM[k] = d; }
             }
             void gStatPrint() {      // chamado sob gl
-                if (!verbose || !gVk) return;
+                if (!verbose) return;
                 long now = System.nanoTime();
                 if (now - gStT < 5_000_000_000L) return;
                 boolean first = gStT == 0;
@@ -70229,8 +70236,14 @@ class Vm{
                 for (java.util.ArrayDeque<GPend> d : gPend.values()) pend += d.size();
                 long up = gVkNUp - gStUp;
                 gStUp = gVkNUp;
-                if (first || gCtxK.isEmpty()) return;
-                System.err.println("[vgpu] medidor " + dt / 1000000 + " ms: quadros " + up + ", cercas presas " + pend + ", contextos " + gCtxK.size() + sb);
+                StringBuilder ty = new StringBuilder();
+                for (java.util.Map.Entry<Integer, long[]> e : gStTy.entrySet()) {
+                    long[] a = e.getValue();
+                    if (a[1] >= 20_000_000L || a[2] >= 20_000_000L) ty.append(' ').append(Integer.toHexString(e.getKey())).append('=').append(a[0]).append("x/").append(a[1] / 1000000).append("ms/maior ").append(a[2] / 1000000);
+                }
+                gStTy.clear();
+                if (first || sb.length() == 0) return;
+                System.err.println("[vgpu] medidor " + dt / 1000000 + " ms: quadros Vulkan " + up + ", cercas presas " + pend + ", contextos Vulkan " + gCtxK.size() + sb + (ty.length() != 0 ? "; por tipo de pedido:" + ty : ""));
             }
             long gNCmd, gNXfer;
 
@@ -70368,7 +70381,7 @@ class Vm{
                 synchronized (gl) {
                     final long th = System.nanoTime();
                     if (q < 0 || q > 1 || gQen[q] == 0 || (gStatus & 4) == 0 || gBroken) return;
-                    if (gVk && !gCtxK.isEmpty()) { gStat(0, tq); gStatPrint(); }
+                    gStat(0, tq); gStatPrint();
                     int n = gQsz[q];
                     long desc = gQd[q], avail = gQa[q], used = gQu[q];
                     for (int guard = 0; guard < 65536 && !gBroken; guard++) {
@@ -70402,7 +70415,9 @@ class Vm{
                             if (c.length < 64) c = java.util.Arrays.copyOf(c, 64);
                             gNCmd++;
                             gDeferKey = -1;
-                            if (q == 0) resp = gCtl(c, out.size()); else gCursor(c);
+                            final long tt = System.nanoTime();
+                            try { if (q == 0) resp = gCtl(c, out.size()); else gCursor(c); }
+                            finally { gStatType(le(c).getInt(0), tt); }
                         } catch (Throwable t) {
                             System.err.println("[vgpu] erro no pedido: " + t);
                             resp = new byte[24];
@@ -70418,7 +70433,7 @@ class Vm{
                         gDone(q, head, ins, resp);
                         any = true;
                     }
-                    if (gVk && !gCtxK.isEmpty()) gStat(1, th);
+                    gStat(1, th);
                 }
                 if (any) gRaise(1, q);
             }
@@ -70541,7 +70556,7 @@ class Vm{
                 long ms = (System.nanoTime() - t0) / 1000000;
                 if (ms < 100) return;
                 gVkNSlow++;
-                if (gVkNSlow <= 10 || gVkNSlow % 200 == 0) System.err.println("[vgpu] Vulkan lento: " + what + " levou " + ms + " ms (" + gVkNSlow + " vezes)");
+                if (gVkNSlow <= 10 || gVkNSlow % 200 == 0) System.err.println("[vgpu] lento: " + what + " levou " + ms + " ms (" + gVkNSlow + " vezes)");
             }
 
             void gVkUpload() {
