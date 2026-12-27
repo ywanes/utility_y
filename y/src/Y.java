@@ -60159,8 +60159,8 @@ class Vm{
                     y vm vhdxCreate D:\\vm\\win11.vhdx 64G
                     y vm -windows -iso D:\\iso\\win11.iso -disco D:\\vm\\win11.vhdx
                     Com o Windows instalado: botao da caixa de ferramentas, rodar INSTALAR do CD, e botao da rede.
-                Windows instalado em disco paravirtual, ja com a rede ligada:
-                    y vm -windows -ctl pv -disco D:\\vm\\win11.vhdx -comRede
+                Windows instalado em disco paravirtual, com o cabo de rede desligado:
+                    y vm -windows -ctl pv -disco D:\\vm\\win11.vhdx -semRede
                 Ver as VMs ligadas e desligar uma delas de forma limpa (outro terminal):
                     y vm list
                     y vm poweroff 1234
@@ -60177,7 +60177,7 @@ class Vm{
                 -alpine          Linux Alpine    (acelerador aehd, 4 CPUs, 5G, disco e rede paravirtuais)
                 -ubuntu          Linux Ubuntu    (acelerador aehd, 4 CPUs, 5G, disco e rede paravirtuais, video 3D e Vulkan)
                 -android         Android x86     (acelerador aehd, 4 CPUs, 5G, disco AHCI, rede e1000, video 3D e Vulkan)
-                -windows         Windows         (acelerador aehd, 4 CPUs, 5G, disco AHCI, rede e1000, video 3D e Vulkan). Por padrao sobe SEM rede; para subir com rede use -comRede
+                -windows         Windows         (acelerador aehd, 4 CPUs, 5G, disco AHCI, rede e1000, video 3D e Vulkan)
             OPCOES
                 -disco arq.vhdx  disco (pode repetir)            -iso arq.iso    CD de instalacao (boota primeiro)
                 -cpu N           numero de CPUs                  -ram X          memoria (ex.: 2G, 4G, 8G)
@@ -60201,8 +60201,9 @@ class Vm{
                                  Convidado e o PROPRIO host: se falam no Wi-Fi e no cabo (testado); se em outra rede nao se falarem, use -fwd (Linux) ou -tap.
                                  No Wi-Fi o convidado sai com o MAC do host; alguns roteadores podem recusar.
                 -mac XX:XX:XX:XX:XX:XX   MAC da placa do -bridge (ou do -tap, sem -bridge). Sem -mac, no -bridge, cada VM tem o seu e ele nao muda.
-                -comRede         no -windows: ja nasce com o cabo de rede ligado (placa e1000 + NAT; com -tap usa o adaptador TAP; com -bridge, a rede local).
-                                 Sem -comRede a placa existe com o cabo desligado: o botao de rede da janela liga a qualquer momento.
+                -semRede         sobe com o cabo de rede desligado (a placa existe: o botao de rede da janela liga a qualquer momento).
+                                 Sem -semRede todos os perfis sobem COM rede (NAT; com -tap usa o adaptador TAP; com -bridge, a rede local).
+                                 -comRede ainda e aceito (ja e o padrao).
                                  -net none = sem placa. O Windows 11 ja tem o driver da e1000 (rede sem instalar nada).
                                  -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
                 -comSom          ja nasce com o som ligado (vale em todos os perfis).
@@ -76277,7 +76278,7 @@ class Vm{
         boolean ext = tn != null || bn != null;
         if (hasArg(a, "-mac") && !ext) throw new RuntimeException("-mac so vale com -bridge ou -tap");
         if (netModel.equals("none")) {
-            if (ext) throw new RuntimeException((tn != null ? "-tap" : "-bridge") + " exige uma placa de rede (-net pv ou -net e1000; no -windows use -comRede)");
+            if (ext) throw new RuntimeException((tn != null ? "-tap" : "-bridge") + " exige uma placa de rede (-net pv ou -net e1000)");
             return;
         }
         if (ext) {
@@ -76375,7 +76376,7 @@ class Vm{
         // recusa o que nao conhece: uma opcao digitada errado ou um pedaco solto (ex.: lixo depois do ^ no cmd) era ignorado calado e a VM subia diferente do pedido
         {
             java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
-            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-comSom", "-comMic", "-3D", "-vulkan", "-sem3D", "-semVulkan", "-nogui", "-v", "-nat-v");
+            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-semRede", "-comSom", "-comMic", "-3D", "-vulkan", "-sem3D", "-semVulkan", "-nogui", "-v", "-nat-v");
             for (int i = 1; i < a.length; i++) {
                 String x = a[i];
                 if (com.contains(x)) { if (i + 1 >= a.length) throw new RuntimeException("falta o valor de " + x); i++; }
@@ -76394,13 +76395,15 @@ class Vm{
         def.accept("-ram", "5G");
         boolean mul = p.equals("generics");      // maquina unica: disco AHCI e rede e1000 (os 4 sistemas conhecem), cabo de rede ligado
         def.accept("-ctl", win || andr || mul ? "ahci" : "virtio");
-        // -windows: a placa de rede existe sempre (o botao de rede da janela liga o cabo a qualquer momento); sem -comRede o cabo nasce desligado.
-        // `-net none` tira a placa. YVM_WINNET=0 = como antes (sem -comRede nao ha placa).
-        boolean winNet = !"0".equals(System.getenv("YVM_WINNET"));
+        // `-net none` tira a placa.
         // placa padrao do -windows = e1000 (o Windows ja traz o driver: rede sem instalar nada); `-net pv` = a paravirtual (mais rapida, pede driver)
-        def.accept("-net", andr || mul ? "e1000" : win ? (hasArg(a, "-comRede") || winNet ? "e1000" : "none") : "virtio");
-        if (win && winNet && !hasArg(a, "-comRede") && !hasArg(a, "-tap") && !hasArg(a, "-bridge") && !hasArg(a, "-net")) netLink = false;
-        if (win && !netLink) System.out.println("[yvm] subiu SEM rede (cabo desligado). Para subir com rede use -comRede, ou ligue pelo botao de rede da janela");
+        // Padrao (todos os perfis): sobe COM rede. -semRede = placa presente com o cabo desligado (o botao de rede da janela liga). -comRede ainda e aceito (ja e o padrao).
+        def.accept("-net", andr || mul || win ? "e1000" : "virtio");
+        if (hasArg(a, "-semRede")) {
+            if (hasArg(a, "-comRede")) throw new RuntimeException("-semRede e -comRede juntos: escolha um");
+            netLink = false;
+            System.out.println("[yvm] subiu SEM rede (cabo desligado). Para ligar use o botao de rede da janela");
+        }
         if (!hasArg(a, "-v")) System.out.println("[yvm] use -v para ver os parametros internos");
         else System.out.println("[yvm] perfil=" + p + " accel=" + accel + " cpu=" + strArg(b.toArray(new String[0]), "-cpu", "2") + " ram=" + strArg(b.toArray(new String[0]), "-ram", "?")
             + " disco=" + strArg(b.toArray(new String[0]), "-ctl", "?").replace("virtio", "pv") + " rede=" + strArg(b.toArray(new String[0]), "-net", "?").replace("virtio", "pv") + " maquina=pc,vmport=off,hpet=off,smm=off uefi=ovmf" + (hasArg(a, "-iso") ? " (instalando: ISO boota primeiro)" : ""));
