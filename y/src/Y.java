@@ -60182,7 +60182,7 @@ class Vm{
                                  Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
                 -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android ja vem ligado.
                                  So acelera se o convidado tiver driver 3D virtio-gpu: o Linux costuma ter; o Windows nao.
-                -vulkan          liga o Vulkan do convidado (usa o Vulkan da placa do host; liga tambem o -3D; precisa do aehd). No -android ja vem ligado.
+                -vulkan          liga o Vulkan do convidado (usa o Vulkan da placa do host; liga tambem o -3D; precisa do aehd). Desligado por padrao em todos os perfis.
                                  So vale se o convidado tiver o driver Vulkan virtio (venus, do Mesa). Testado so no Android.
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
@@ -60449,11 +60449,12 @@ class Vm{
     native void glReset();
 
     // ---- video Vulkan do convidado (yvmvk.dll: lado do host do Venus; o convidado usa o vulkan.virtio.so do Mesa).
-    // Padrao no perfil -android; -vulkan (ou YVM_VENUS=1) liga em outro perfil; YVM_VENUS=0 desliga no -android. A yvmvk.dll (tools\build-vk.ps1) sai do VmCache.java;
+    // DESLIGADO por padrao em todos os perfis (27/12: numa RTX 3060 a VM Android inteira ficava lenta com ele ligado, e o Chromium/YouTube
+    // funcionam so com o OpenGL); -vulkan ou YVM_VENUS=1 liga. A yvmvk.dll (tools\build-vk.ps1) sai do VmCache.java;
     // YVM_VKDIR = pasta propria das DLLs (desenvolvimento: yvmvk.dll + libwinpthread-1.dll) ----
     boolean venusWanted() {
         String e = System.getenv("YVM_VENUS");
-        return withVk || "1".equals(e) || (!"0".equals(e) && "android".equals(profile));
+        return withVk || "1".equals(e);
     }
     native int vkInit();        // 0 = ok; senao a etapa que falhou (texto em vkError)
     native String vkError();
@@ -69969,8 +69970,8 @@ class Vm{
                         g3d = true;
                         System.err.println("[vgpu] 3D ligado: " + g3(() -> glInfo()));
                     }
-                    // Vulkan do convidado (Venus): padrao no perfil -android (venusWanted); precisa do 3D e do AEHD (memoria do host dentro do convidado).
-                    // Se o host nao tiver Vulkan, o padrao segue sem ele (so OpenGL); pedido com YVM_VENUS=1 vira erro
+                    // Vulkan do convidado (Venus): so quando pedido (venusWanted: -vulkan ou YVM_VENUS=1); precisa do 3D e do AEHD (memoria do host dentro do convidado).
+                    // Se o host nao tiver Vulkan, o pedido vira erro
                     boolean vkOn = false;
                     if (withVk && tcg) System.out.println("[yvm] -vulkan sem efeito: precisa do acelerador aehd");
                     if (g3d && !tcg && venusWanted()) {
@@ -79581,7 +79582,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "4ab4bbefaf7bd38658830edaaed763dfe0b20e7773bd63274ef5015099d358e9";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "6d10cc75fbaa3ff12dbfc840e532000e909a442786687e3983f8be4613dded9b";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79594,7 +79595,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "c330f056511ada15a00edde9b40da7d68d6bd2f458a47fb44be01751ecf404cd";
+            case "yvmgl.dll": return "fabdfee7045064df8ba0afb08e1635369ace635d171cc951b2b87fed48341a48";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
@@ -80376,6 +80377,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 static volatile LONG g_fence;        // ultima cerca (fence) concluida
                 static char g_err[256];
                 static int g_inited;
+                static HGLRC g_rctx;                 // contexto proprio da leitura da tela (modo 3 do glReadScan)
+                static GLuint g_fbo3;
 
                 static void gl_write_fence(void *cookie, uint32_t fence) { InterlockedExchange(&g_fence, (LONG) fence); }
 
@@ -80476,6 +80479,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     if (!g_inited) return;
                     virgl_renderer_cleanup(&g_cb);
                     wglMakeCurrent(NULL, NULL);
+                    if (g_rctx) { wglDeleteContext(g_rctx); g_rctx = NULL; g_fbo3 = 0; }
                     wglDeleteContext(g_base);
                     ReleaseDC(g_wnd, g_dc);
                     DestroyWindow(g_wnd);
@@ -80577,7 +80581,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                 // le a imagem do recurso (textura) para px (ARGB do Java, linha 0 = topo). 0 = ok
                 static GLuint g_fbo, g_fbo2, g_tex2, g_pbo;
-                static int g_tw, g_th, g_rmode = -1, g_rfix, g_rslow, g_rlog;
+                static int g_tw, g_th, g_rmode = -1, g_rfix, g_rslow, g_rlog, g_rst;
                 static size_t g_psz;
                 static double rs_ms(void)
                 {
@@ -80615,10 +80619,11 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
                     // a leitura espera a placa terminar o que o convidado mandou desenhar (glFinish, medido a parte) e depois copia a imagem.
                     // Ha placas/drivers em que a copia direta da textura do convidado e lenta: se ela passar de 50 ms 3 vezes seguidas, troca o
-                    // modo (1 = copia antes para uma textura propria RGBA8; 2 = le para um buffer da placa); YVM_GLREAD=0/1/2 fixa o modo
+                    // modo (1 = copia antes para uma textura propria RGBA8; 2 = le para um buffer da placa; 3 = le num contexto OpenGL proprio);
+                    // YVM_GLREAD=0/1/2/3 fixa o modo
                     if (g_rmode < 0) {
                         const char *e = getenv("YVM_GLREAD");
-                        g_rmode = e && *e >= '0' && *e <= '2' ? *e - '0' : 0;
+                        g_rmode = e && *e >= '0' && *e <= '3' ? *e - '0' : 0;
                         g_rfix = e && *e ? 1 : 0;
                     }
                     glFinish();
@@ -80656,8 +80661,52 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                         glBindTexture(GL_TEXTURE_2D, (GLuint) otex);
                         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo2);
                     }
+                    // estado do contexto do virgl que pode empurrar a leitura para um caminho lento do driver (1 vez por modo, so depois de leitura lenta)
+                    if (g_rslow > 0 && !(g_rst & (1 << mode))) {
+                        g_rst |= 1 << mode;
+                        GLint v[12] = {0}, enc = 0, rsz = 0, asz = 0, prof = 0;
+                        glGetIntegerv(GL_PACK_SWAP_BYTES, &v[0]); glGetIntegerv(GL_PACK_LSB_FIRST, &v[1]); glGetIntegerv(GL_PACK_SKIP_ROWS, &v[2]);
+                        glGetIntegerv(GL_PACK_SKIP_PIXELS, &v[3]); glGetIntegerv(GL_PACK_IMAGE_HEIGHT, &v[4]); glGetIntegerv(GL_PACK_SKIP_IMAGES, &v[5]);
+                        glGetIntegerv(GL_READ_BUFFER, &v[6]); glGetIntegerv(GL_CLAMP_READ_COLOR, &v[7]);
+                        glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &v[8]); glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &v[9]);
+                        glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &prof);
+                        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING, &enc);
+                        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &rsz);
+                        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &asz);
+                        while (glGetError() != GL_NO_ERROR) ;
+                        fprintf(stderr, "[vgpu] leitura da tela, estado (modo %d): contexto %p (base %p) perfil %x; pack troca %d lsb %d pula %d/%d/%d altura %d; "
+                                "leitura de %x, limite %x, formato do driver %x/%x; imagem: codificacao %x, vermelho %d bits, alfa %d bits, srgb %d\\n",
+                                mode, (void *) wglGetCurrentContext(), (void *) g_base, prof, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9],
+                                enc, rsz, asz, (int) glIsEnabled(GL_FRAMEBUFFER_SRGB));
+                        fflush(stderr);
+                    }
                     jint *p = (*env)->GetPrimitiveArrayCritical(env, px, NULL);
-                    if (mode == 2) {
+                    // modo 3: le num contexto OpenGL so nosso (estado de fabrica), que divide as texturas com os do virgl; depois devolve o contexto
+                    if (mode == 3) {
+                        HGLRC prev = wglGetCurrentContext();
+                        if (!g_rctx) {
+                            int at[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 3, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0 };
+                            g_rctx = wglCreateContextAttribsARB(g_dc, g_base, at);
+                        }
+                        int ok = g_rctx && wglMakeCurrent(g_dc, g_rctx);
+                        if (ok) {
+                            if (!g_fbo3) glGenFramebuffers(1, &g_fbo3);
+                            glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo3);
+                            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
+                            ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                            if (ok) glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, p);
+                            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+                            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                        }
+                        wglMakeCurrent(g_dc, prev);
+                        if (!ok) {                                 // nao deu: volta de vez ao modo direto
+                            g_rmode = 0; g_rfix = 1; mode = 0;
+                            fprintf(stderr, "[vgpu] leitura da tela: modo 3 (contexto proprio) falhou, voltando ao modo 0\\n");
+                            fflush(stderr);
+                        }
+                    }
+                    if (mode == 3) ;
+                    else if (mode == 2) {
                         size_t sz = (size_t) w * h * 4;
                         if (!g_pbo) glGenBuffers(1, &g_pbo);
                         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pbo);
@@ -80681,7 +80730,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                         fflush(stderr);
                     }
                     if (t3 - t2 >= 50) {
-                        if (++g_rslow >= 3 && !g_rfix && g_rmode < 2) {
+                        if (++g_rslow >= 3 && !g_rfix && g_rmode < 3) {
                             g_rmode++; g_rslow = 0;
                             fprintf(stderr, "[vgpu] leitura da tela: copia lenta 3 vezes seguidas, trocando para o modo %d\\n", g_rmode);
                             fflush(stderr);
