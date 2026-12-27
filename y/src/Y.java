@@ -60023,6 +60023,8 @@ class Vm{
     String vmName;          // nome desta VM no y vm list (-nome NOME ou y vm NOME)
 
     boolean isProfile(String s) { return s.equals("-windows") || s.equals("-ubuntu") || s.equals("-android") || s.equals("-alpine"); }
+    // comeco de linha que liga uma VM: um perfil, ou direto -disco / -iso (perfil unico -generics)
+    boolean isStart(String s) { return isProfile(s) || s.equals("-generics") || s.equals("-disco") || s.equals("-iso"); }
 
     // letras, numeros, _ e ponto no meio (sem espaco nem -); nem comando do Vm nem dispositivo do Windows (con, nul...)
     boolean nameOk(String n) {
@@ -60032,7 +60034,11 @@ class Vm{
 
     // tira o -nome NOME da linha e guarda o resto para gravar
     String[] nameArg(String[] a) {
-        if (!isProfile(a[0])) throw new RuntimeException("-nome so vale ao ligar uma VM: y vm -PERFIL [opcoes] -nome NOME");
+        // o -nome pode vir em qualquer lugar, ate no comeco (y vm -nome win -disco ...): o que conta e a linha sem ele
+        java.util.ArrayList<String> l0 = new java.util.ArrayList<>(java.util.Arrays.asList(a));
+        int in = l0.indexOf("-nome");
+        if (in >= 0) { l0.remove(in); if (in < l0.size()) l0.remove(in); }
+        if (l0.isEmpty() || !isStart(l0.get(0))) throw new RuntimeException("-nome so vale ao ligar uma VM: y vm [-PERFIL] -disco ARQ [opcoes] -nome NOME");
         java.util.ArrayList<String> l = new java.util.ArrayList<>();
         for (int i = 0; i < a.length; i++) {
             if (!a[i].equals("-nome")) { l.add(a[i]); continue; }
@@ -60082,7 +60088,7 @@ class Vm{
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"([^\"]*)\"|(\\S+)").matcher(s);
         while (m.find()) l.add(m.group(1) != null ? m.group(1) : m.group(2));
         if (l.size() > 2 && l.get(0).equals("y") && l.get(1).equals("vm")) l.subList(0, 2).clear();
-        if (l.isEmpty() || !isProfile(l.get(0)) || l.contains("-nome")) throw new RuntimeException("linha invalida em " + f.getPath() + " (esperado: y vm -PERFIL [opcoes])");
+        if (l.isEmpty() || !isStart(l.get(0)) || l.contains("-nome")) throw new RuntimeException("linha invalida em " + f.getPath() + " (esperado: y vm [-PERFIL] -disco ARQ [opcoes])");
         if (diskBusy(l.toArray(new String[0]))) return;
         System.out.println(f.getPath());
         System.out.println(s);
