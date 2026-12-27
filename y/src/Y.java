@@ -70248,7 +70248,7 @@ class Vm{
             long gNCmd, gNXfer;
 
             class GRes {
-                int id, fmt, w, h, nb;
+                int id, fmt, w, h, nb, bind, flags;
                 int[] px;
                 long[] ba, bo;      // backing: endereco no host de cada pedaco e deslocamento acumulado (bo[nb] = total)
                 long[] at;          // 3D: pares {endereco, tamanho} entregues ao glAttach (para repor depois da copia do Vulkan)
@@ -70856,7 +70856,7 @@ class Vm{
                         int r = g3(() -> glResCreate(a));
                         if (r != 0) { rt = 0x1200; if (verbose) System.err.println("[vgpu] 3D: recurso " + id + " recusado (" + r + ")"); break; }
                         GRes g = new GRes();
-                        g.id = id; g.fmt = a[2]; g.w = a[4]; g.h = a[5];
+                        g.id = id; g.fmt = a[2]; g.w = a[4]; g.h = a[5]; g.bind = a[3]; g.flags = a[10];
                         gRes.put(id, g);
                         break;
                     }
@@ -70877,7 +70877,7 @@ class Vm{
                         if (x < 0 || y < 0 || w < 1 || h < 1 || (long) x + w > g.w || (long) y + h > g.h || (long) g.w * g.h > 64L * 1024 * 1024) { rt = 0x1204; break; }
                         if (g.px == null) g.px = new int[g.w * g.h];
                         gScan = g; gSx = x; gSy = y; gSw = w; gSh = h;
-                        if (verbose) System.err.println("[vgpu] 3D: scanout = recurso " + id + " " + w + "x" + h);
+                        if (verbose) System.err.println("[vgpu] 3D: scanout = recurso " + id + " " + w + "x" + h + (g3d ? " formato " + g.fmt + " bind " + Integer.toHexString(g.bind) + " flags " + g.flags : ""));
                         break;
                     }
                     case 0x104: {    // RESOURCE_FLUSH: traz a imagem do host para a janela
@@ -79574,7 +79574,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "c2a5c05a7d6e711e429f2a8cb8ae7e82f9a87215100d7c7a06cab674aecef4f1";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "21f50b404f9ac96605b3bc596137e8843e4d09f0b15854761e2e8b9952e10d71";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79587,7 +79587,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "ece9b07785ebf6f21e4bf43a41510ba1ec6f709769bdcf6f5dabce345b47e80d";
+            case "yvmgl.dll": return "87cae47fee45a784703976e879bb8357dc0b7be4e187a6f94427de7be6b33fd9";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
@@ -80569,7 +80569,17 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 }
 
                 // le a imagem do recurso (textura) para px (ARGB do Java, linha 0 = topo). 0 = ok
-                static GLuint g_fbo;
+                static GLuint g_fbo, g_fbo2, g_tex2, g_pbo;
+                static int g_tw, g_th, g_rmode = -1, g_rfix, g_rslow, g_rlog;
+                static size_t g_psz;
+                static double rs_ms(void)
+                {
+                    static LARGE_INTEGER f;
+                    LARGE_INTEGER c;
+                    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+                    QueryPerformanceCounter(&c);
+                    return (double) c.QuadPart * 1000.0 / (double) f.QuadPart;
+                }
                 JNIEXPORT jint JNICALL Java_Yvm_glReadScan(JNIEnv *env, jobject self, jint res, jintArray px, jint w, jint h)
                 {
                     struct virgl_renderer_resource_info info;
@@ -80577,7 +80587,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     int r = virgl_renderer_resource_get_info(res, &info);
                     if (r) return r;
                     if ((int) info.width < w || (int) info.height < h || !info.tex_id) return -22;
+                    double t0 = rs_ms();
                     virgl_renderer_force_ctx_0();
+                    double t1 = rs_ms();
                     if (!g_fbo) glGenFramebuffers(1, &g_fbo);
                     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
                     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
@@ -80585,8 +80597,63 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     glPixelStorei(GL_PACK_ALIGNMENT, 4);
                     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
                     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                    // a leitura espera a placa terminar o que o convidado mandou desenhar (glFinish, medido a parte) e depois copia a imagem.
+                    // Ha placas/drivers em que a copia direta da textura do convidado e lenta: se ela passar de 50 ms 3 vezes seguidas, troca o
+                    // modo (1 = copia antes para uma textura propria RGBA8; 2 = le para um buffer da placa); YVM_GLREAD=0/1/2 fixa o modo
+                    if (g_rmode < 0) {
+                        const char *e = getenv("YVM_GLREAD");
+                        g_rmode = e && *e >= '0' && *e <= '2' ? *e - '0' : 0;
+                        g_rfix = e && *e ? 1 : 0;
+                    }
+                    glFinish();
+                    double t2 = rs_ms();
+                    int mode = g_rmode;
+                    if (mode == 1) {
+                        GLint odraw = 0, otex = 0;
+                        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &odraw);
+                        glGetIntegerv(GL_TEXTURE_BINDING_2D, &otex);
+                        GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+                        if (!g_fbo2) { glGenFramebuffers(1, &g_fbo2); glGenTextures(1, &g_tex2); }
+                        glBindTexture(GL_TEXTURE_2D, g_tex2);
+                        if (g_tw != w || g_th != h) {
+                            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                            g_tw = w; g_th = h;
+                        }
+                        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo2);
+                        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_tex2, 0);
+                        if (sc) glDisable(GL_SCISSOR_TEST);
+                        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                        if (sc) glEnable(GL_SCISSOR_TEST);
+                        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint) odraw);
+                        glBindTexture(GL_TEXTURE_2D, (GLuint) otex);
+                        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo2);
+                    }
                     jint *p = (*env)->GetPrimitiveArrayCritical(env, px, NULL);
-                    glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, p);
+                    if (mode == 2) {
+                        size_t sz = (size_t) w * h * 4;
+                        if (!g_pbo) glGenBuffers(1, &g_pbo);
+                        glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pbo);
+                        if (g_psz != sz) { glBufferData(GL_PIXEL_PACK_BUFFER, sz, NULL, GL_STREAM_READ); g_psz = sz; }
+                        glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+                        void *m = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, sz, GL_MAP_READ_BIT);
+                        if (m) { memcpy(p, m, sz); glUnmapBuffer(GL_PIXEL_PACK_BUFFER); }
+                        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                    } else glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, p);
+                    double t3 = rs_ms();
+                    if (t3 - t0 >= 50 && g_rlog < 30) {
+                        g_rlog++;
+                        fprintf(stderr, "[vgpu] leitura da tela lenta (modo %d): troca de contexto %.0f ms, espera da placa %.0f ms, copia %.0f ms\\n", mode, t1 - t0, t2 - t1, t3 - t2);
+                        fflush(stderr);
+                    }
+                    if (t3 - t2 >= 50) {
+                        if (++g_rslow >= 3 && !g_rfix && g_rmode < 2) {
+                            g_rmode++; g_rslow = 0;
+                            fprintf(stderr, "[vgpu] leitura da tela: copia lenta 3 vezes seguidas, trocando para o modo %d\\n", g_rmode);
+                            fflush(stderr);
+                        }
+                    } else g_rslow = 0;
                     if (info.flags & 1) {                          // medido com o Android (recurso 3D, sem Y_0_TOP): a leitura ja sai com a linha 0 no topo; com Y_0_TOP vira (NAO conferido)
                         for (int y = 0; y < h / 2; y++) {
                             jint *a = p + (size_t) y * w, *b = p + (size_t) (h - 1 - y) * w;
