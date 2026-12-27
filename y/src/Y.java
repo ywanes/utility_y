@@ -68597,7 +68597,7 @@ class Vm{
                 long alvo = 0;
                 for (int i = 0; i < ncpu; i++) {
                     long pm = pinVcpu(i, false);        // cada vCPU so e tocada no nucleo dela
-                    if (i == 0) { back = pm; alvo = cpus.get(0).tscDiff(200); continue; }
+                    if (i == 0) { back = pm; alvo = cpus.get(0).tscDiff(200); if (verbose) System.err.println("[tsc] partida: vCPU 0 = host " + alvo + " ciclos"); continue; }
                     long antes = cpus.get(i).tscDiff(50) - alvo;
                     cpus.get(i).tscSet(alvo);
                     long fim = cpus.get(i).tscDiff(200) - alvo;
@@ -69992,7 +69992,7 @@ class Vm{
                     if (!no3D && (with3D || "1".equals(g3e) || (!"0".equals(g3e) && ("android".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || multi())))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
                         boolean again = glEx != null;      // reset: o renderizador ja existe
                         if (!again) glEx = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-gl"); th.setDaemon(true); return th; });
-                        int r3 = g3(() -> { glLoad(); int e = glInit(); if (e == 0 && again) glReset(); return e; });   // solta o que sobrou da partida anterior
+                        int r3 = g3(() -> { glLoad(); int e = glInit(); if (e == 0 && again) { gRdDrain(); glReset(); } return e; });   // solta o que sobrou da partida anterior
                         if (r3 != 0) throw new RuntimeException("video 3D nao iniciou (etapa " + r3 + "): " + glError());
                         g3d = true;
                         g3(() -> glReadScan(-1, null, verbose ? 1 : 0, 0));   // recado a yvmgl.dll: avisos de diagnostico so com -v
@@ -70227,11 +70227,19 @@ class Vm{
             final long[] gQd = new long[2], gQa = new long[2], gQu = new long[2];
             int gW = 1024, gH = 768;                 // tamanho que o host quer para o scanout 0
             final java.util.HashMap<Integer, GRes> gRes = new java.util.HashMap<>();
-            GRes gScan;                              // recurso ligado ao scanout 0 (null = mostra a VRAM Bochs)
+            volatile GRes gScan;                     // recurso ligado ao scanout 0 (null = mostra a VRAM Bochs)
             int gSx, gSy, gSw, gSh;
+            volatile GRes gScanP;                    // 3D: recurso do proximo quadro (SET_SCANOUT ja veio, falta o flush ler a imagem)
+            int gPx, gPy, gPw, gPh;
             int[] gCur; int gCurW, gCurH, gCurX, gCurY;
             boolean gBroken;
             boolean g3d;                             // 3D: os recursos moram no virglrenderer (GRes vira so a sombra: tamanho + imagem lida no flush)
+            final boolean FLUSHASYNC = !"0".equals(System.getenv("YVM_FLUSHASYNC"));
+            final java.util.concurrent.atomic.AtomicInteger gFlushPend = new java.util.concurrent.atomic.AtomicInteger();
+            volatile boolean gRd2 = !"0".equals(System.getenv("YVM_GLREAD2"));
+            final java.util.concurrent.ExecutorService glRd = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-glread"); th.setDaemon(true); return th; });
+            // espera as leituras de tela pendentes (antes de destruir recurso ou reiniciar o renderizador). Chamar da thread GL
+            void gRdDrain() { try { glRd.submit(() -> { }).get(); } catch (Exception e) { /* ignorado */ } }
             <T> T g3(java.util.concurrent.Callable<T> k) {
                 final long t0 = System.nanoTime();
                 try { return glEx.submit(k).get(); } catch (Exception e) { throw new RuntimeException("3D: " + e, e); }
@@ -70319,8 +70327,8 @@ class Vm{
 
             void gReset() {      // chamado sob gl
                 gVkReset();
-                gRes.clear(); gScan = null; gCur = null; gBroken = false; gEvents = 0;
-                if (g3d) g3(() -> { glReset(); return 0; });
+                gRes.clear(); gScan = null; gScanP = null; gCur = null; gBroken = false; gEvents = 0;
+                if (g3d) g3(() -> { gRdDrain(); glReset(); return 0; });
                 gVecC = 0xFFFF; gVecQ[0] = gVecQ[1] = 0xFFFF;
                 gDfSel = 0; gGfSel = 0; gQSel = 0; gGf[0] = 0; gGf[1] = 0;
                 for (int q = 0; q < 2; q++) { gQsz[q] = 256; gQen[q] = 0; gLast[q] = 0; gQd[q] = 0; gQa[q] = 0; gQu[q] = 0; }
@@ -70671,6 +70679,7 @@ class Vm{
                         if (bl == null) { GRes gi = gVkImp.get(b.getInt(24)); if (gi != null) gVkUnimport(gi, true); return null; }
                         GRes g = gRes.remove(bl.id);
                         if (gScan == g) gScan = null;
+                        if (gScanP == g) gScanP = null;
                         gBlobFree(bl, true);
                         break;
                     }
@@ -70903,27 +70912,62 @@ class Vm{
                         GRes g = gRes.remove(id);
                         if (g == null) { rt = 0x1203; break; }
                         if (gScan == g) gScan = null;
-                        g3(() -> { glResUnref(id); return 0; });
+                        if (gScanP == g) gScanP = null;
+                        g3(() -> { gRdDrain(); glResUnref(id); return 0; });
                         break;
                     }
                     case 0x103: {    // SET_SCANOUT: a sombra ganha a imagem (lida no flush)
                         int x = b.getInt(24), y = b.getInt(28), w = b.getInt(32), h = b.getInt(36), sc = b.getInt(40), id = b.getInt(44);
                         if (sc != 0) { rt = 0x1202; break; }
-                        if (id == 0) { gScan = null; if (verbose) System.err.println("[vgpu] scanout desligado"); break; }
+                        if (id == 0) { gScan = null; gScanP = null; if (verbose) System.err.println("[vgpu] scanout desligado"); break; }
                         GRes g = gRes.get(id);
                         if (g == null) { rt = 0x1203; break; }
                         if (x < 0 || y < 0 || w < 1 || h < 1 || (long) x + w > g.w || (long) y + h > g.h || (long) g.w * g.h > 64L * 1024 * 1024) { rt = 0x1204; break; }
                         if (g.px == null) g.px = new int[g.w * g.h];
-                        gScan = g; gSx = x; gSy = y; gSw = w; gSh = h;
+                        // troca de buffer (page flip): a janela so passa a mostrar este recurso DEPOIS de o flush ler a imagem nova. Trocando ja,
+                        // um repinte entre o SET_SCANOUT e o flush mostrava o que este buffer tinha 2 quadros atras (a imagem "voltava" e piscava)
+                        if (gScan == null || gScan == g || "0".equals(System.getenv("YVM_FLIPSAFE"))) { gScan = g; gSx = x; gSy = y; gSw = w; gSh = h; gScanP = null; }
+                        else { gScanP = g; gPx = x; gPy = y; gPw = w; gPh = h; }
                         if (verbose) System.err.println("[vgpu] 3D: scanout = recurso " + id + " " + w + "x" + h + (g3d ? " formato " + g.fmt + " bind " + Integer.toHexString(g.bind) + " flags " + g.flags : ""));
                         break;
                     }
                     case 0x104: {    // RESOURCE_FLUSH: traz a imagem do host para a janela
                         final GRes g = gRes.get(b.getInt(40));
                         if (g == null) { rt = 0x1203; break; }
-                        if (g == gScan && g.px != null) {
-                            int r = g3(() -> glReadScan(g.id, g.px, g.w, g.h));
-                            if (r != 0 && verbose && gNXfer++ < 5) System.err.println("[vgpu] 3D: leitura da tela falhou (" + r + ")");
+                        if ((g == gScan || g == gScanP) && g.px != null) {
+                            // a leitura (5 ms ou mais) NAO segura a vCPU: vai para a fila da thread GL (a ordem com os desenhos seguintes fica a mesma)
+                            // e a resposta sai ja. Com a vCPU parada ate 20 ms a cada quadro, o som do convidado (folga de 21 ms) recomecava
+                            // e o tempo do player voltava. So espera se ja houver 2 leituras na fila. YVM_FLUSHASYNC=0 volta ao modo antigo.
+                            final boolean troca = g == gScanP;
+                            final int fx = gPx, fy = gPy, fw = gPw, fh = gPh;
+                            final Runnable lido = () -> {
+                                gFlushPend.decrementAndGet();
+                                if (troca && gScanP == g) { gSx = fx; gSy = fy; gSw = fw; gSh = fh; gScan = g; gScanP = null; }   // imagem nova lida: agora a janela troca
+                            };
+                            // 2 passos: a thread GL so marca o ponto do desenho (rapido); a espera da placa e a copia ficam na thread "yvm-glread",
+                            // que tem contexto OpenGL proprio. Se a placa nao aceitar, le tudo na thread GL como antes
+                            final java.util.concurrent.Callable<Integer> ler = () -> {
+                                int r = -1;
+                                boolean passou = false;
+                                try {
+                                    final int k = gRd2 ? glReadScan(-2, null, g.id, 0) : -1;
+                                    if (k >= 0) {
+                                        passou = true;
+                                        glRd.submit(() -> {
+                                            int q = -1;
+                                            try { q = glReadScan(-100 - k, g.px, g.w, g.h); } catch (Throwable t) { /* ignorado */ }
+                                            finally { lido.run(); }
+                                            if (q != 0) { gRd2 = false; if (verbose) System.err.println("[vgpu] 3D: leitura em thread propria falhou (" + q + "), voltando a leitura comum"); }
+                                        });
+                                        return 0;
+                                    }
+                                    r = glReadScan(g.id, g.px, g.w, g.h);
+                                } finally { if (!passou) lido.run(); }
+                                if (r != 0 && verbose && gNXfer++ < 5) System.err.println("[vgpu] 3D: leitura da tela falhou (" + r + ")");
+                                return r;
+                            };
+                            if (FLUSHASYNC && gFlushPend.get() < 2) { gFlushPend.incrementAndGet(); glEx.submit(ler); }
+                            else { gFlushPend.incrementAndGet(); g3(ler); }
                         }
                         break;
                     }
@@ -73782,6 +73826,8 @@ class Vm{
                 micBytes += (long) nf * f[1] * f[2];
             }
 
+            final boolean SNDSLIP = !"0".equals(System.getenv("YVM_SNDSLIP"));
+            long sSlipN, sSlipF, sSlipT;
             void work() {
                 byte[] buf = new byte[1 << 17], pcm = new byte[1 << 17];
                 while (!quit) {
@@ -73809,6 +73855,16 @@ class Vm{
                                 else if (queued < target / 2) sT0[i] -= 30000L;
                                 long want = (now - sT0[i]) * rate / 1000000000L - sDone[i];
                                 if (want > rate / 5 || want < -rate / 5) { sT0[i] = now; sDone[i] = 0; want = 0; }
+                                // esta thread atrasou (host ocupado): o tempo perdido NAO e cobrado em rajada. O Android usa buffer de ~21 ms; o ponteiro
+                                // andando 3 a 5x mais rapido para recuperar passava do que o convidado ja tinha escrito (xrun): o fluxo parava e
+                                // recomecava e o relogio do som (de onde o player tira o tempo do video e do contador) dava um pulo. YVM_SNDSLIP=0 = como antes
+                                if (SNDSLIP && want > chunk / 2) {
+                                    long ex = want - chunk / 2;
+                                    sT0[i] += ex * 1000000000L / rate;
+                                    want = chunk / 2;
+                                    sSlipN++; sSlipF += ex;
+                                    if (verbose && now - sSlipT > 5_000_000_000L) { sSlipT = now; System.err.println("[som] atraso descartado: " + sSlipN + " vezes, " + sSlipF * 1000 / rate + " ms ao todo"); }
+                                }
                                 frames = (int) Math.max(0, Math.min(want, chunk / 2));
                                 sDone[i] += frames;
                                 paced = true;
@@ -74667,7 +74723,12 @@ class Vm{
             cpuOut = new java.util.concurrent.CountDownLatch(cpus.size());
             for (Vcpu v : cpus) {
                 Thread t = new Thread(() -> {
-                    try { vcpuLoop(v); } finally { cpuOut.countDown(); }
+                    try {
+                        vcpuLoop(v);
+                        // diagnostico (-v): TSC desta vCPU menos o do host no fim, medido na propria thread dela. Comparar entre as vCPUs:
+                        // se as diferencas se afastaram desde a partida ([tsc] ... ficou N), o relogio do convidado pode andar para tras
+                        if (verbose && !tcg && TSCSYNC) try { System.err.println("[tsc] fim: vCPU " + v.id + " = host " + (v.tscDiff(50) >= 0 ? "+" : "") + v.tscDiff(50) + " ciclos"); } catch (Throwable e) { }
+                    } finally { cpuOut.countDown(); }
                     try {
                         cpuGo.await();
                         if (doRestore) v.restoreClean(mbSet[v.id], tscAlvo);
@@ -79650,7 +79711,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "88e5dc152982eaae54ecbfc6692933c3ea529f4b73ef4a5aba4e8dd4cbb10162";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "3685935acdb0b362809e02336635f97ee5ca32e38f229135ad263ca475ea0689";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79663,12 +79724,12 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "15f41e0a8d4d86481ed914ce7744d82e3d8e38742b21d6810d92c88931fd893f";
+            case "yvmgl.dll": return "ebaf7844ba3501d1e65e5731e61d9f796b2a16756e6d9d22bf2f4a25f2058a94";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
             case "libwinpthread-1.dll": return "8aea76a1541fa76faf73b2c44eeb718dacd988d05c5c6970761a5c4ef94b776c";
-            case "yvmvk.dll": return "6f29d9e7d2f990e05995d73427b0e95802d3bcb0e0ba980362b7afb210bac685";
+            case "yvmvk.dll": return "953492a07cf7eb92966cd4ae954ff616111c424e8c7db7bf51fd3c49a1d80309";
             case "vm_agent_tools.exe": return "d469bf4bdc4ea47188f70a6ec7aba988cb61ac7aef093a2bb685020fec035119";
             case "acpi-smp1-tables.bin": return "461a4c36e301c0f954b52b4fa62b07ba50103d42f2825834ac20c834c7c4c1a4";
             case "acpi-smp1-rsdp.bin": return "06164884aca3ac5dafab1086f322cd0be1a404bca2e7b26cd7c0e12aef8f91ef";
@@ -80446,6 +80507,10 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 static char g_err[256];
                 static int g_inited;
                 static int g_verbose;                // 1 = -v
+                static HGLRC g_rctx2;               // contexto da thread de leitura (leitura em 2 passos)
+                static GLuint g_fbo4;
+                static int g_rbad;
+                static struct { GLuint tex; GLsync sync; int flags, w, h; } g_rs[8];
                 static HGLRC g_rctx;                // contexto proprio da leitura da tela (modo 3 do glReadScan)
                 static GLuint g_fbo3;
 
@@ -80549,6 +80614,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     virgl_renderer_cleanup(&g_cb);
                     wglMakeCurrent(NULL, NULL);
                     if (g_rctx) { wglDeleteContext(g_rctx); g_rctx = NULL; g_fbo3 = 0; }
+                    if (g_rctx2) { wglDeleteContext(g_rctx2); g_rctx2 = NULL; g_fbo4 = 0; g_rbad = 0; memset(g_rs, 0, sizeof g_rs); }
                     wglDeleteContext(g_base);
                     ReleaseDC(g_wnd, g_dc);
                     DestroyWindow(g_wnd);
@@ -80674,10 +80740,62 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     struct virgl_renderer_resource_info info;
                     memset(&info, 0, sizeof info);
                     if (res == -1) { g_verbose = w; return 0; }    // recado do Vm: w = 1 com -v (so entao os avisos de diagnostico saem no console)
+                    // leitura em 2 passos, para a thread GL (a que atende o convidado) NAO ficar parada esperando a placa nem copiando a imagem:
+                    //   res = -2 (na thread GL, w = recurso): marca o ponto do desenho com uma cerca (glFenceSync) e devolve uma senha 0..7 (ou < 0)
+                    //   res = -100 - senha (na thread de leitura, contexto proprio g_rctx2): espera a cerca e copia a imagem para px
+                    if (res == -2) {
+                        static int no = -1, nx;
+                        if (no < 0) { const char *e = getenv("YVM_GLREAD"); no = e && *e && *e != '3'; }
+                        if (no || g_rbad) return -1;
+                        if (virgl_renderer_resource_get_info(w, &info) || !info.tex_id) return -22;
+                        if (!wglGetCurrentContext()) virgl_renderer_force_ctx_0();
+                        if (!g_rctx2) {
+                            int at[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 3, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0 };
+                            g_rctx2 = wglCreateContextAttribsARB(g_dc, g_base, at);
+                            if (!g_rctx2) { g_rbad = 1; return -1; }
+                        }
+                        int k = nx++ & 7;
+                        if (g_rs[k].sync) glDeleteSync(g_rs[k].sync);
+                        g_rs[k].sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        glFlush();
+                        g_rs[k].tex = info.tex_id; g_rs[k].flags = info.flags; g_rs[k].w = (int) info.width; g_rs[k].h = (int) info.height;
+                        return k;
+                    }
+                    if (res <= -100 && res > -108) {
+                        int k = -100 - res, ok;
+                        if (g_rs[k].w < w || g_rs[k].h < h || !g_rs[k].tex) return -22;
+                        if (wglGetCurrentContext() != g_rctx2 && !wglMakeCurrent(g_dc, g_rctx2)) { g_rbad = 1; return -5; }
+                        GLsync s = g_rs[k].sync;
+                        g_rs[k].sync = NULL;
+                        if (s) { glClientWaitSync(s, 0, 1000000000ull); glDeleteSync(s); }
+                        if (!g_fbo4) glGenFramebuffers(1, &g_fbo4);
+                        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo4);
+                        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_rs[k].tex, 0);
+                        ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                        if (ok) {
+                            jint *p = (*env)->GetPrimitiveArrayCritical(env, px, NULL);
+                            glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, p);
+                            if (g_rs[k].flags & 1) {
+                                for (int y = 0; y < h / 2; y++) {
+                                    jint *a = p + (size_t) y * w, *b = p + (size_t) (h - 1 - y) * w;
+                                    for (int x = 0; x < w; x++) { jint t = a[x]; a[x] = b[x]; b[x] = t; }
+                                }
+                            }
+                            (*env)->ReleasePrimitiveArrayCritical(env, px, p, 0);
+                        }
+                        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+                        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                        return ok ? 0 : -5;
+                    }
                     int r = virgl_renderer_resource_get_info(res, &info);
                     if (r) return r;
                     if ((int) info.width < w || (int) info.height < h || !info.tex_id) return -22;
                     double t0 = rs_ms();
+                    // o desenho da tela foi feito no contexto OpenGL do convidado que mandou os ultimos comandos (o atual), nao no ctx0: sem esperar
+                    // AQUI a leitura do modo 3 (outro contexto) pega a tela desenhada pela metade (blocos e triangulos faltando). YVM_GLFIN=0 desliga
+                    static int fin = -1;
+                    if (fin < 0) { const char *e = getenv("YVM_GLFIN"); fin = !(e && *e == '0'); }
+                    if (fin && wglGetCurrentContext()) glFinish();
                     virgl_renderer_force_ctx_0();
                     double t1 = rs_ms();
                     if (!g_fbo) glGenFramebuffers(1, &g_fbo);
@@ -83505,7 +83623,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     int udmabuf_dev_fd;
 
                 diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
-                index e6b815e..4dd09a6 100644
+                index e6b815e..1027f3f 100644
                 --- a/src/venus/vkr_queue.c
                 +++ b/src/venus/vkr_queue.c
                 @@ -10,6 +10,8 @@
@@ -83517,7 +83635,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                  static struct vkr_queue_sync *
                  vkr_device_alloc_queue_sync(struct vkr_device *dev,
-                @@ -367,12 +369,32 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+                @@ -367,12 +369,35 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
                     struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
                     struct vn_device_proc_table *vk = &queue->device->proc_table;
 
@@ -83528,7 +83646,6 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +      for (uint32_t yj = 0; yj < args->pSubmits[yi].commandBufferCount; yj++) {
                 +         struct vkr_command_buffer *ycb = vkr_command_buffer_from_handle(args->pSubmits[yi].pCommandBuffers[yj]);
                 +         for (uint32_t yk = 0; ycb && yk < ycb->yvm_nrel; yk++) {
-                +            yvm_present_mark(ycb->yvm_rel[yk]);
                 +            if (yvm_nk < 8)
                 +               yvm_k[yvm_nk++] = ycb->yvm_rel[yk];
                 +         }
@@ -83544,13 +83661,17 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                        vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
                     mtx_unlock(&queue->vk_mutex);
                 +#ifdef _WIN32
-                +   for (uint32_t yi = 0; yi < yvm_nk; yi++)
+                +   /* so marca "quadro novo" DEPOIS de o desenho ir para a fila: marcando antes, outra thread (a de copia, ou a placa de video
+                +    * do Vm) podia mandar a copia na frente do desenho, pegar a imagem pela metade e ainda apagar a marca (o quadro certo nao vinha) */
+                +   for (uint32_t yi = 0; yi < yvm_nk; yi++) {
+                +      yvm_present_mark(yvm_k[yi]);
                 +      yvm_present_kick(yvm_k[yi]);
+                +   }
                 +#endif
                  }
 
                  static void
-                @@ -408,18 +430,44 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+                @@ -408,18 +433,47 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
                     struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
                     struct vn_device_proc_table *vk = &queue->device->proc_table;
 
@@ -83561,7 +83682,6 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 +      for (uint32_t yj = 0; yj < args->pSubmits[yi].commandBufferInfoCount; yj++) {
                 +         struct vkr_command_buffer *ycb = vkr_command_buffer_from_handle(args->pSubmits[yi].pCommandBufferInfos[yj].commandBuffer);
                 +         for (uint32_t yk = 0; ycb && yk < ycb->yvm_nrel; yk++) {
-                +            yvm_present_mark(ycb->yvm_rel[yk]);
                 +            if (yvm_nk < 8)
                 +               yvm_k[yvm_nk++] = ycb->yvm_rel[yk];
                 +         }
@@ -83577,8 +83697,12 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                        vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
                     mtx_unlock(&queue->vk_mutex);
                 +#ifdef _WIN32
-                +   for (uint32_t yi = 0; yi < yvm_nk; yi++)
+                +   /* so marca "quadro novo" DEPOIS de o desenho ir para a fila: marcando antes, outra thread (a de copia, ou a placa de video
+                +    * do Vm) podia mandar a copia na frente do desenho, pegar a imagem pela metade e ainda apagar a marca (o quadro certo nao vinha) */
+                +   for (uint32_t yi = 0; yi < yvm_nk; yi++) {
+                +      yvm_present_mark(yvm_k[yi]);
                 +      yvm_present_kick(yvm_k[yi]);
+                +   }
                 +#endif
                  }
 
@@ -83595,7 +83719,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vkr_fence_create_and_add(dispatch->data, args);
                  }
 
-                @@ -477,6 +525,18 @@ vkr_dispatch_vkResetFenceResourceMESA(struct vn_dispatch_context *dispatch,
+                @@ -477,6 +531,18 @@ vkr_dispatch_vkResetFenceResourceMESA(struct vn_dispatch_context *dispatch,
                     int fd = -1;
 
                     vn_replace_vkResetFenceResourceMESA_args_handle(args);
@@ -83614,7 +83738,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                     const VkFenceGetFdInfoKHR info = {
                        .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
-                @@ -497,6 +557,12 @@ static void
+                @@ -497,6 +563,12 @@ static void
                  vkr_dispatch_vkCreateSemaphore(struct vn_dispatch_context *dispatch,
                                                 struct vn_command_vkCreateSemaphore *args)
                  {
@@ -83627,7 +83751,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     vkr_semaphore_create_and_add(dispatch->data, args);
                  }
 
-                @@ -554,6 +620,20 @@ vkr_dispatch_vkWaitSemaphoreResourceMESA(
+                @@ -554,6 +626,20 @@ vkr_dispatch_vkWaitSemaphoreResourceMESA(
                     int fd = -1;
 
                     vn_replace_vkWaitSemaphoreResourceMESA_args_handle(args);
@@ -83648,7 +83772,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
 
                     const VkSemaphoreGetFdInfoKHR info = {
                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-                @@ -586,6 +666,18 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
+                @@ -586,6 +672,18 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
 
                     /* resourceId 0 is for importing a signaled payload to sync_fd fence */
                     assert(!res_info->resourceId);
