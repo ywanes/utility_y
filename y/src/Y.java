@@ -59821,6 +59821,18 @@ class Vm{
         }
         if (hasArg(a, "-h") || hasArg(a, "--help") || a[0].equals("help")) { help(); return; }   // -h em qualquer posicao
         if (a[0].equals("-accel") && (a.length == 1 || a[1].equals("install_aehd") || a[1].equals("uninstall_aehd"))) { accelCmd(a); return; }
+        // nome salvo em qualquer posicao (y vm -v win -ram 8G): vai para o comeco e o resto vira complemento
+        {
+            int ni = nameFind(a);
+            if (ni >= 0) {
+                String[] n = new String[a.length];
+                n[0] = a[ni];
+                System.arraycopy(a, 0, n, 1, ni);
+                System.arraycopy(a, ni + 1, n, ni + 1, a.length - ni - 1);
+                nameRun(n);
+                return;
+            }
+        }
         accel = strArg(a, "-accel", System.getenv("YVM_ACCEL") != null ? System.getenv("YVM_ACCEL") : "aehd");
         if (!accel.equals("aehd") && !accel.equals("tcg")) throw new RuntimeException("-accel invalido: " + accel + " (aehd)");
         // perfil fora do comeco (y vm -disco x.vhdx -windows): vale como se viesse primeiro
@@ -60090,17 +60102,70 @@ class Vm{
         return "";
     }
 
-    // y vm NOME: mostra o arquivo e a linha salva, e liga a VM com ela
+    // posicao do nome salvo na linha (-1 = nao ha): 1a palavra solta (nao comeca por - nem e valor de opcao) que e um nome gravado
+    int nameFind(String[] a) {
+        java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
+        for (int i = 0; i < a.length; i++) {
+            String x = a[i];
+            if (com.contains(x)) { i++; continue; }
+            if (x.startsWith("-")) continue;
+            if (i > 0 && (a[i - 1].equals("-tap") || a[i - 1].equals("-bridge"))) continue;   // valor opcional do -tap / -bridge
+            return nameOk(x) && new java.io.File(NAMEDIR, x).isFile() ? i : -1;
+        }
+        return -1;
+    }
+
+    // y vm NOME [complementos] [-nome OUTRO]: mostra o arquivo e a linha salva, e liga a VM com ela
     void nameRun(String[] a) throws Exception {
         java.io.File f = new java.io.File(NAMEDIR, a[0]);
         if (!nameOk(a[0]) || !f.isFile()) throw new RuntimeException("comando desconhecido: " + a[0]);
-        if (a.length > 1) throw new RuntimeException("o nome salvo nao aceita parametros extras: y vm " + a[0]);
+        if (a.length > 1 && !a[1].startsWith("-")) throw new RuntimeException("depois do nome so valem opcoes (ex.: y vm " + a[0] + " -v): \"" + a[1] + "\"");
         String s = nameRead(f);
         java.util.ArrayList<String> l = new java.util.ArrayList<>();
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"([^\"]*)\"|(\\S+)").matcher(s);
         while (m.find()) l.add(m.group(1) != null ? m.group(1) : m.group(2));
         if (l.size() > 2 && l.get(0).equals("y") && l.get(1).equals("vm")) l.subList(0, 2).clear();
         if (l.isEmpty() || !isStart(l.get(0)) || l.contains("-nome")) throw new RuntimeException("linha invalida em " + f.getPath() + " (esperado: y vm [-PERFIL] -disco ARQ [opcoes])");
+        // complementos (y vm NOME -v -ram 8G ...): valem so nesta partida, nao mudam o arquivo. Opcao de valor unico troca a salva;
+        // -disco, -iso e -fwd se somam; uma opcao tira a contraria salva (-semRede tira -comRede); um perfil troca o perfil salvo
+        if (a.length > 1) {
+            java.util.List<String> um = java.util.Arrays.asList("-cpu", "-ram", "-net", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-accel", "-shot", "-selftest");
+            java.util.List<String> soma = java.util.Arrays.asList("-disco", "-iso", "-fwd");
+            String[][] par = {{"-comRede", "-semRede"}, {"-3D", "-sem3D"}, {"-vulkan", "-semVulkan"}, {"-trim", "-semTrim"}};
+            StringBuilder ex = new StringBuilder();
+            String nm = null;
+            for (int i = 1; i < a.length; i++) {
+                String x = a[i];
+                ex.append(' ').append(x.isEmpty() || x.matches(".*\\s.*") ? "\"" + x + "\"" : x);
+                if (x.equals("-nome")) {   // grava a linha salva + complementos com este nome (pode ser o mesmo)
+                    if (nm != null) throw new RuntimeException("-nome repetido");
+                    if (i + 1 >= a.length || a[i + 1].startsWith("-")) throw new RuntimeException("falta o nome: -nome NOME");
+                    nm = a[++i];
+                    ex.append(' ').append(nm);
+                    continue;
+                }
+                if (isProfile(x) || x.equals("-generics")) {
+                    if (isProfile(l.get(0)) || l.get(0).equals("-generics")) l.set(0, x); else l.add(0, x);
+                    continue;
+                }
+                boolean val = um.contains(x) || soma.contains(x), opt = x.equals("-tap") || x.equals("-bridge");
+                if (val && i + 1 >= a.length) throw new RuntimeException("falta o valor de " + x);
+                if (!soma.contains(x)) {
+                    // tira a mesma opcao da linha salva (com o valor, se tiver)
+                    for (int k = 1; k < l.size(); k++) {
+                        if (!l.get(k).equals(x)) { if (um.contains(l.get(k)) || soma.contains(l.get(k))) k++; continue; }
+                        l.remove(k);
+                        if ((val || (opt && k < l.size() && !l.get(k).startsWith("-"))) && k < l.size()) l.remove(k);
+                        k--;
+                    }
+                    for (String[] p : par) for (int j = 0; j < 2; j++) if (x.equals(p[j])) while (l.subList(1, l.size()).remove(p[1 - j])) { }
+                }
+                l.add(x);
+                if (val || (opt && i + 1 < a.length && !a[i + 1].startsWith("-"))) { String v = a[++i]; l.add(v); ex.append(' ').append(v.isEmpty() || v.matches(".*\\s.*") ? "\"" + v + "\"" : v); }
+            }
+            s += "   +" + ex;
+            if (nm != null) { l.add("-nome"); l.add(nm); }   // o run() grava (nameArg) quando os discos abrirem sem erro
+        }
         if (diskBusy(l.toArray(new String[0]))) return;
         System.out.println(f.getPath());
         System.out.println(s);
@@ -60167,6 +60232,9 @@ class Vm{
                 Salvar a linha de comando com um nome e depois ligar so pelo nome:
                     y vm -windows -disco D:\\vm\\win11.vhdx -cpu 4 -nome win
                     y vm win
+                    y vm win -v -ram 8G      opcoes a mais so nesta partida (trocam as salvas; -disco, -iso e -fwd se somam)
+                    y vm win -v -nome win    grava o nome ja com as opcoes a mais (outro nome em -nome = copia; o original fica como estava)
+                    O nome pode vir em qualquer posicao: y vm -v win -ram 8G
             USO
                 y vm -disco arq.vhdx [opcoes]    sem perfil: maquina unica (perfil -generics), serve aos 4 sistemas
                 y vm -PERFIL [opcoes]
