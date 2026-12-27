@@ -69535,8 +69535,9 @@ class Vm{
                     if (dlab) { serDll = v; break; }
                     serialLog.append((char) v);
                     if (profile == null || verbose) {
-                        System.out.write(v);
-                        if (v == 10) System.out.flush();
+                        java.io.PrintStream so = profile == null ? System.out : vout();   // -err sem -v: o console serial vai so para o arquivo
+                        so.write(v);
+                        if (v == 10) so.flush();
                     }
                     if ((serIer & 2) != 0) { serThrePending = true; pulse(4); }
                     break;
@@ -74302,7 +74303,7 @@ class Vm{
                     case 0xCF9: if ((v & 4) != 0) { System.err.println("[reset] porta 0xCF9 v=" + Integer.toHexString(v)); stop("reset"); } break;
                     case 0x4D0: elcr = (elcr & 0xFF00) | (v & 255); break;
                     case 0x4D1: elcr = (elcr & 0xFF) | ((v & 255) << 8); break;
-                    case 0xE9: if (verbose) { System.out.write(v); System.out.flush(); } break;
+                    case 0xE9: if (verbose) { vout().write(v); vout().flush(); } break;
                     default:
                         if (port >= 0x3F8 && port <= 0x3FF) serWrite(port - 0x3F8, v);
                         else if (FDC && port >= 0x3F0 && port <= 0x3F7 && port != 0x3F6) fdWrite(port - 0x3F0, v);
