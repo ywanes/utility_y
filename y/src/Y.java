@@ -70236,6 +70236,8 @@ class Vm{
             boolean g3d;                             // 3D: os recursos moram no virglrenderer (GRes vira so a sombra: tamanho + imagem lida no flush)
             final boolean FLUSHASYNC = !"0".equals(System.getenv("YVM_FLUSHASYNC"));
             final java.util.concurrent.atomic.AtomicInteger gFlushPend = new java.util.concurrent.atomic.AtomicInteger();
+            final Object gPxL = new Object();
+            int[] gRdTmp;                            // rascunho da thread yvm-glread
             volatile boolean gRd2 = !"0".equals(System.getenv("YVM_GLREAD2"));
             final java.util.concurrent.ExecutorService glRd = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-glread"); th.setDaemon(true); return th; });
             // espera as leituras de tela pendentes (antes de destruir recurso ou reiniciar o renderizador). Chamar da thread GL
@@ -70955,7 +70957,12 @@ class Vm{
                                         passou = true;
                                         glRd.submit(() -> {
                                             int q = -1;
-                                            try { q = glReadScan(-100 - k, g.px, g.w, g.h); } catch (Throwable t) { /* ignorado */ }
+                                            // le num rascunho e so entao copia para g.px sob gPxL: a janela (gpuGrab) nunca ve a imagem pela metade nem antes de virar
+                                            try {
+                                                if (gRdTmp == null || gRdTmp.length != g.px.length) gRdTmp = new int[g.px.length];
+                                                q = glReadScan(-100 - k, gRdTmp, g.w, g.h);
+                                                if (q == 0) synchronized (gPxL) { System.arraycopy(gRdTmp, 0, g.px, 0, g.px.length); }
+                                            } catch (Throwable t) { /* ignorado */ }
                                             finally { lido.run(); }
                                             if (q != 0) { gRd2 = false; if (verbose) System.err.println("[vgpu] 3D: leitura em thread propria falhou (" + q + "), voltando a leitura comum"); }
                                         });
@@ -71172,7 +71179,7 @@ class Vm{
                     java.awt.image.BufferedImage img = old != null && old.getWidth() == w && old.getHeight() == h
                         ? old : new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB);
                     int[] px = ((java.awt.image.DataBufferInt) img.getRaster().getDataBuffer()).getData();
-                    for (int y = 0; y < h; y++) System.arraycopy(r.px, (gSy + y) * r.w + gSx, px, y * w, w);
+                    synchronized (gPxL) { for (int y = 0; y < h; y++) System.arraycopy(r.px, (gSy + y) * r.w + gSx, px, y * w, w); }
                     int[] cu = gCur;
                     if (cu != null) {      // cursor ARGB com alfa pre-multiplicado
                         for (int cy = 0; cy < gCurH; cy++) {
@@ -74998,7 +75005,7 @@ class Vm{
                     try { m = toolsRun(ph[0]); } catch (Throwable t) { m = "erro: " + t.getMessage(); }
                     toolsBusy = false;
                     System.out.println("[yvm] tools: " + m);
-                    msg.accept("tools: " + m);
+                    if (m != null && m.startsWith("erro")) msg.accept("tools: " + m);     // so o erro vai para o titulo; o resto fica no console (pedido do usuario: sem legenda)
                     Runnable rp = barRepaint;
                     if (rp != null) rp.run();
                 }, "yvm-tools");
@@ -75436,13 +75443,13 @@ class Vm{
             new java.awt.image.BufferedImage(1, 1, java.awt.image.BufferedImage.TYPE_INT_ARGB), new java.awt.Point(0, 0), "vazio");
         final Runnable[] onTitle = {null}, hide = {null};
         final java.awt.Frame fr = new java.awt.Frame("Vm") { public void setTitle(String s) { super.setTitle(s); if (onTitle[0] != null) onTitle[0].run(); } };
-        {   // icone da janela: "Y" branco sobre quadrado azul arredondado (16/32/64 px)
+        {   // icone da janela: "Y" branco sobre quadrado cinza arredondado (16/32/64 px)
             java.util.ArrayList<java.awt.Image> icons = new java.util.ArrayList<>();
             for (int sz : new int[]{16, 32, 64}) {
                 java.awt.image.BufferedImage ic = new java.awt.image.BufferedImage(sz, sz, java.awt.image.BufferedImage.TYPE_INT_ARGB);
                 java.awt.Graphics2D g2 = ic.createGraphics();
                 g2.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
-                g2.setPaint(new java.awt.GradientPaint(0, 0, new java.awt.Color(0x2B6CE0), 0, sz, new java.awt.Color(0x123B8F)));
+                g2.setColor(new java.awt.Color(0x6A6A6A));      // o mesmo cinza do logo da barra (antes: azul)
                 g2.fillRoundRect(0, 0, sz, sz, sz / 4, sz / 4);
                 g2.setColor(java.awt.Color.WHITE);
                 g2.setStroke(new java.awt.BasicStroke(Math.max(2f, sz / 6f), java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
@@ -75515,6 +75522,119 @@ class Vm{
             final int[] hov = {-1}, prs = {-1}, dr = new int[2];
             final boolean[] drag = {false};
             final java.awt.Canvas bar = new java.awt.Canvas() {
+                // --- icones da barra (inicio dos ajudantes): desenhos em grade de 24x24, escritos como caminho de SVG, postos em 18x18 ---
+                final java.util.HashMap<String, java.awt.geom.Path2D.Double> icoC = new java.util.HashMap<>();
+                final String[] I_OLHO = {"M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0", "M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6"};
+                final String[] I_REDE = {"M6 9a6 6 0 1 0 12 0a6 6 0 0 0 -12 0", "M12 3c1.333 .333 2 2.333 2 6s-.667 5.667 -2 6", "M12 3c-1.333 .333 -2 2.333 -2 6s.667 5.667 2 6",
+                    "M6 9h12", "M3 20h7", "M14 20h7", "M10 20a2 2 0 1 0 4 0a2 2 0 0 0 -4 0", "M12 15v3"};
+                final String[] I_SOM = {"M15 8a5 5 0 0 1 0 8", "M17.7 5a9 9 0 0 1 0 14",
+                    "M6 15h-2a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1h2l3.5 -4.5a.8 .8 0 0 1 1.5 .5v14a.8 .8 0 0 1 -1.5 .5l-3.5 -4.5"};
+                final String[] I_MIC = {"M9 5a3 3 0 0 1 6 0v5a3 3 0 0 1 -6 0z", "M5 10a7 7 0 0 0 14 0", "M8 21h8", "M12 17v4"};
+                final String[] I_ISO = {"M14 3v4a1 1 0 0 0 1 1h4", "M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"};
+                final String[] I_HD = {"M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z", "M7.5 10a4.5 4.5 0 1 0 9 0a4.5 4.5 0 1 0 -9 0",
+                    "M10.2 10a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0", "M7 18h4", "M17 18h.01"};
+                final String[] I_TOOLS = {"M3 21h4l13 -13a1.5 1.5 0 0 0 -4 -4l-13 13v4", "M14.5 5.5l4 4", "M12 8l-5 -5l-4 4l5 5", "M7 8l-1.5 1.5", "M16 12l5 5l-4 4l-5 -5", "M16 17l-1.5 1.5"};
+                final String[] I_POWER = {"M7 6a7.75 7.75 0 1 0 10 0", "M12 4v8"};
+                final String[] I_MIN = {"M5 12h14"};
+                final String[] I_X = {"M18 6l-12 12", "M6 6l12 12"};
+                // caminho de SVG (M L H V C S A Z, maiusculas = absoluto, minusculas = relativo) -> Path2D; guardado depois da 1a vez
+                java.awt.geom.Path2D.Double icoP(String d) {
+                    java.awt.geom.Path2D.Double p = icoC.get(d);
+                    if (p != null) return p;
+                    p = new java.awt.geom.Path2D.Double();
+                    java.util.ArrayList<String> tk = new java.util.ArrayList<>();
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("[A-Za-z]|[-+]?(?:\\d*\\.\\d+|\\d+)").matcher(d);
+                    while (m.find()) tk.add(m.group());
+                    double x = 0, y = 0, sx = 0, sy = 0, lx = 0, ly = 0;
+                    char c = 'M';
+                    int k = 0;
+                    while (k < tk.size()) {
+                        String t = tk.get(k);
+                        if (Character.isLetter(t.charAt(0))) {
+                            c = t.charAt(0); k++;
+                            if (c == 'Z' || c == 'z') { p.closePath(); x = sx; y = sy; lx = x; ly = y; }
+                            continue;
+                        }
+                        boolean rel = Character.isLowerCase(c);
+                        double bx = rel ? x : 0, by = rel ? y : 0;
+                        double[] v = new double[7];
+                        int need = "MLmlTt".indexOf(c) >= 0 ? 2 : "HhVv".indexOf(c) >= 0 ? 1 : "Cc".indexOf(c) >= 0 ? 6 : "Ss".indexOf(c) >= 0 ? 4 : "Aa".indexOf(c) >= 0 ? 7 : 0;
+                        if (need == 0 || k + need > tk.size()) break;
+                        for (int j = 0; j < need; j++) v[j] = Double.parseDouble(tk.get(k + j));
+                        k += need;
+                        switch (Character.toUpperCase(c)) {
+                            case 'M': x = bx + v[0]; y = by + v[1]; p.moveTo(x, y); sx = x; sy = y; lx = x; ly = y; c = rel ? 'l' : 'L'; break;
+                            case 'L': x = bx + v[0]; y = by + v[1]; p.lineTo(x, y); lx = x; ly = y; break;
+                            case 'H': x = bx + v[0]; p.lineTo(x, y); lx = x; ly = y; break;
+                            case 'V': y = by + v[0]; p.lineTo(x, y); lx = x; ly = y; break;
+                            case 'C': p.curveTo(bx + v[0], by + v[1], bx + v[2], by + v[3], bx + v[4], by + v[5]); lx = bx + v[2]; ly = by + v[3]; x = bx + v[4]; y = by + v[5]; break;
+                            case 'S': { double x1 = 2 * x - lx, y1 = 2 * y - ly; p.curveTo(x1, y1, bx + v[0], by + v[1], bx + v[2], by + v[3]); lx = bx + v[0]; ly = by + v[1]; x = bx + v[2]; y = by + v[3]; break; }
+                            case 'A': { double ex = bx + v[5], ey = by + v[6]; icoArc(p, x, y, v[0], v[1], v[2], v[3] != 0, v[4] != 0, ex, ey); x = ex; y = ey; lx = x; ly = y; break; }
+                            default: break;
+                        }
+                    }
+                    icoC.put(d, p);
+                    return p;
+                }
+                // arco do SVG (do ponto atual ate x,y) em pedacos de curva de ate 90 graus
+                void icoArc(java.awt.geom.Path2D.Double p, double x0, double y0, double rx, double ry, double rot, boolean big, boolean sweep, double x, double y) {
+                    rx = Math.abs(rx); ry = Math.abs(ry);
+                    if (rx == 0 || ry == 0 || (x0 == x && y0 == y)) { p.lineTo(x, y); return; }
+                    double ph = Math.toRadians(rot), cp = Math.cos(ph), sp = Math.sin(ph);
+                    double dx = (x0 - x) / 2, dy = (y0 - y) / 2;
+                    double x1 = cp * dx + sp * dy, y1 = -sp * dx + cp * dy;
+                    double l = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+                    if (l > 1) { double s = Math.sqrt(l); rx *= s; ry *= s; }
+                    double den = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+                    double co = (big == sweep ? -1 : 1) * Math.sqrt(Math.max(0, (rx * rx * ry * ry - den) / den));
+                    double cxp = co * rx * y1 / ry, cyp = -co * ry * x1 / rx;
+                    double cx = cp * cxp - sp * cyp + (x0 + x) / 2, cy = sp * cxp + cp * cyp + (y0 + y) / 2;
+                    double t1 = Math.atan2((y1 - cyp) / ry, (x1 - cxp) / rx), t2 = Math.atan2((-y1 - cyp) / ry, (-x1 - cxp) / rx);
+                    double dt = t2 - t1;
+                    if (sweep && dt < 0) dt += 2 * Math.PI; else if (!sweep && dt > 0) dt -= 2 * Math.PI;
+                    int n = Math.max(1, (int) Math.ceil(Math.abs(dt) / (Math.PI / 2) - 1e-9));
+                    double st = dt / n, tt = 4.0 / 3.0 * Math.tan(st / 4);
+                    for (int j = 0; j < n; j++) {
+                        double a = t1 + j * st, b = a + st;
+                        double ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+                        double u1 = ca - tt * sa, w1 = sa + tt * ca, u2 = cb + tt * sb, w2 = sb - tt * cb;
+                        p.curveTo(cx + cp * rx * u1 - sp * ry * w1, cy + sp * rx * u1 + cp * ry * w1,
+                                  cx + cp * rx * u2 - sp * ry * w2, cy + sp * rx * u2 + cp * ry * w2,
+                                  cx + cp * rx * cb - sp * ry * sb, cy + sp * rx * cb + cp * ry * sb);
+                    }
+                }
+                // desenha os caminhos com o centro em cx,cy (18x18), na cor atual; sw = grossura na grade de 24
+                void ico(java.awt.Graphics2D g, int cx, int cy, float sw, String[] ds) {
+                    java.awt.geom.AffineTransform at = g.getTransform();
+                    g.translate(cx - 9, cy - 9); g.scale(0.75, 0.75);
+                    g.setStroke(new java.awt.BasicStroke(sw, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                    for (String d : ds) g.draw(icoP(d));
+                    g.setTransform(at);
+                }
+                // risco de "desligado" por cima do icone, na cor atual, com uma folga da cor do fundo dos dois lados
+                void icoRisco(java.awt.Graphics2D g, int cx, int cy, int bg) {
+                    java.awt.Color c = g.getColor();
+                    java.awt.geom.AffineTransform at = g.getTransform();
+                    g.translate(cx - 9, cy - 9); g.scale(0.75, 0.75);
+                    java.awt.geom.Line2D.Double l = new java.awt.geom.Line2D.Double(3, 3, 21, 21);
+                    g.setColor(new java.awt.Color(bg));
+                    g.setStroke(new java.awt.BasicStroke(5.5f, java.awt.BasicStroke.CAP_BUTT, java.awt.BasicStroke.JOIN_ROUND));
+                    g.draw(l);
+                    g.setColor(c);
+                    g.setStroke(new java.awt.BasicStroke(2f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                    g.draw(l);
+                    g.setTransform(at);
+                }
+                // letras pequenas dentro do icone (o "ISO" da folha), centradas em 12 na grade de 24
+                void icoTxt(java.awt.Graphics2D g, int cx, int cy, String s) {
+                    java.awt.geom.AffineTransform at = g.getTransform();
+                    g.translate(cx - 9, cy - 9); g.scale(0.75, 0.75);
+                    java.awt.font.GlyphVector gv = new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 6).createGlyphVector(g.getFontRenderContext(), s);
+                    java.awt.geom.Rectangle2D b = gv.getVisualBounds();
+                    g.drawGlyphVector(gv, (float) (12 - b.getCenterX()), (float) (15.2 - b.getCenterY()));
+                    g.setTransform(at);
+                }
+                // --- icones da barra (fim dos ajudantes) ---
                 public void update(java.awt.Graphics g) { paint(g); }
                 public void paint(java.awt.Graphics g0) {
                     int w = getWidth(), h = getHeight();
@@ -75524,11 +75644,11 @@ class Vm{
                     g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
                     g.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING, java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
                     g.setRenderingHint(java.awt.RenderingHints.KEY_STROKE_CONTROL, java.awt.RenderingHints.VALUE_STROKE_PURE);
-                    g.setColor(new java.awt.Color(0x1B1F2A)); g.fillRect(0, 0, w, h);
+                    g.setColor(new java.awt.Color(0x2B2B2B)); g.fillRect(0, 0, w, h);
                     int tx = 12;
                     if (own) {
                         int s = 16, ix = 9, iy = (h - s) / 2;
-                        g.setPaint(new java.awt.GradientPaint(0, iy, new java.awt.Color(0x2B6CE0), 0, iy + s, new java.awt.Color(0x123B8F)));
+                        g.setColor(new java.awt.Color(0x6A6A6A));
                         g.fillRoundRect(ix, iy, s, s, 5, 5);
                         g.setColor(java.awt.Color.WHITE);
                         g.setStroke(new java.awt.BasicStroke(2f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
@@ -75539,32 +75659,29 @@ class Vm{
                     boolean hasNet = ts.net, hasSnd = ts.snd, hasCd = ts.cd, netLink = ts.link, sndMute = ts.mute, hasMic = ts.mic, micMute = ts.micMute, toolsBusy = ts.busy;
                     String isoP = ts.iso, profile = ts.prof;
                     int nHot = ts.hds.length;
+                    // legenda (no lugar do titulo) so para energia e fechar; os outros botoes ficam sem legenda (pedido do usuario)
                     String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? "Fechar (forca o desligamento)"
-                        : hov[0] == 3 ? "Esconder a janela (volta com: y vm gui " + tl.pid() + ")"
-                        : hov[0] == 4 ? (!hasNet ? "Sem placa de rede" : netLink ? "Rede: cabo ligado (clique desliga)" : "Rede: cabo desligado (clique liga)")
-                        : hov[0] == 6 ? (!hasCd ? "Sem controlador para disco extra" : "Discos extras: " + nHot + " (clique insere ou remove)")
-                        : hov[0] == 8 ? "Enviar Ctrl+Alt+Del ao convidado"
-                        : hov[0] == 9 ? (!hasSnd ? "Sem placa de som" : sndMute ? "Som: calado (clique liga)" : "Som: ligado (clique cala)")
-                        : hov[0] == 10 ? (!hasMic ? "Sem microfone" : micMute ? "Microfone: mudo (clique liga)" : "Microfone: ligado (clique deixa mudo)")
-                        : hov[0] == 7 ? (toolsBusy ? "Tools: preparando..." : "windows".equals(profile) ? "Tools: poe no CD o instalador dos drivers e do agente (clique)"
-                            : "ubuntu".equals(profile) ? "Tools: digita no terminal do convidado o comando que instala o agente (clique)" : "Tools: so nos perfis -windows e -ubuntu")
-                        : hov[0] == 5 ? (!hasCd ? "Sem leitor de CD" : isoP != null ? "ISO: " + new java.io.File(isoP).getName() + " (clique remove)" : "ISO: leitor vazio (clique insere)")
                         : own ? fr.getTitle() : "";
                     g.setFont(new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 12));
                     java.awt.FontMetrics fm = g.getFontMetrics();
-                    g.setColor(new java.awt.Color(hov[0] == 0 || hov[0] >= 2 ? 0xFFFFFF : 0xC9CEDA));
+                    g.setColor(new java.awt.Color(hov[0] == 0 || hov[0] == 2 ? 0xFFFFFF : 0xD0D0D0));
                     java.awt.Shape oc = g.getClip();
                     g.clipRect(0, 0, w - nb * BW - 6, h);
                     g.drawString(t, tx, (h + fm.getAscent() - fm.getDescent()) / 2);
                     g.setClip(oc);
+                    // --- icones da barra (inicio do desenho). Cores: 0xEDEDED comum e ligado,
+                    // desligado, ocupado ou sem o dispositivo = 0x909090 com traco fino (o apagado antigo, 0x4A4A4A, o usuario nao enxergava). Rascunho aprovado: rascunho-botoes.png ---
                     for (int k = 0; k < nb; k++) {
                         int i = role[k];
                         int x = w - (nb - k) * BW, cx = x + BW / 2, cy = h / 2;
                         boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 9 && !hasSnd) && !(i == 10 && !hasMic) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !ts.tools);
-                        if (hv) { g.setColor(new java.awt.Color(i == 2 ? 0xE81123 : 0x2F3647)); g.fillRect(x, 0, BW, h); }
+                        int bgc = hv ? (i == 2 ? 0xE81123 : 0x3F3F3F) : 0x2B2B2B;
+                        if (hv) { g.setColor(new java.awt.Color(bgc)); g.fillRect(x, 0, BW, h); }
+                        int cn = hv ? 0xFFFFFF : 0xEDEDED;
                         if (i == 8) {          // Ctrl+Alt+Del: 3 teclas (1 em cima, 2 embaixo) e seta para baixo
-                            g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
+                            g.setColor(new java.awt.Color(cn));
                             g.setStroke(new java.awt.BasicStroke(1.3f, java.awt.BasicStroke.CAP_BUTT, java.awt.BasicStroke.JOIN_MITER));
+                            g.translate(0, 3);      // 3 pontos mais para baixo (pedido do usuario)
                             g.draw(new java.awt.geom.Rectangle2D.Double(cx - 4.5, cy - 8.5, 9, 5));
                             g.draw(new java.awt.geom.Rectangle2D.Double(cx - 7.5, cy - 3.5, 15, 5));
                             g.draw(new java.awt.geom.Line2D.Double(cx + 1.5, cy - 3.5, cx + 1.5, cy + 1.5));
@@ -75572,92 +75689,36 @@ class Vm{
                             java.awt.geom.Path2D.Double ar = new java.awt.geom.Path2D.Double();
                             ar.moveTo(cx + 1.5, cy + 4.5); ar.lineTo(cx + 7.5, cy + 4.5); ar.lineTo(cx + 4.5, cy + 8.5); ar.closePath();
                             g.fill(ar);
-                        } else if (i == 7) {          // tools: caixa de ferramentas; perfil sem tools = apagado
-                            g.setColor(new java.awt.Color(!ts.tools ? 0x4A5163 : toolsBusy ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.4f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 8, cy - 3.5, 16, 11, 3, 3));
-                            g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 3.5, cy - 7.5, 7, 4, 2, 2));
-                            g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 1, cx - 2, cy + 1));
-                            g.draw(new java.awt.geom.Line2D.Double(cx + 2, cy + 1, cx + 8, cy + 1));
-                            g.draw(new java.awt.geom.Rectangle2D.Double(cx - 2, cy - 0.5, 4, 3));
-                        } else if (i == 6) {          // hd: gaveta de disco com luz; com disco extra = luz cheia + quantidade; sem controlador = apagado
-                            g.setColor(new java.awt.Color(!hasCd ? 0x4A5163 : hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.4f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 8, cy - 5, 16, 10, 3, 3));
-                            g.draw(new java.awt.geom.Line2D.Double(cx - 5, cy + 1.5, cx + 1, cy + 1.5));
-                            if (nHot > 0) g.fill(new java.awt.geom.Ellipse2D.Double(cx + 3, cy, 3.2, 3.2)); else g.draw(new java.awt.geom.Ellipse2D.Double(cx + 3.3, cy + 0.3, 2.6, 2.6));
+                            g.translate(0, -3);
+                        } else if (i == 7) {          // tools: ferramentas cruzadas; preparando = apagado; perfil sem tools = bem apagado
+                            g.setColor(new java.awt.Color(!ts.tools || toolsBusy ? 0x909090 : cn));
+                            ico(g, cx, cy, !ts.tools || toolsBusy ? 1.2f : 2f, I_TOOLS);
+                        } else if (i == 6) {          // hd: disco aberto (prato de dois aneis, traco e luz); com disco extra = quantidade ao lado; sem controlador = bem apagado
+                            g.setColor(new java.awt.Color(!hasCd ? 0x909090 : cn));
+                            ico(g, cx, cy, !hasCd ? 1f : 1.5f, I_HD);
                             if (nHot > 0) { g.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 9)); g.drawString(String.valueOf(nHot), cx + 10, cy - 4); g.setFont(new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 12)); }
-                        } else if (i == 5) {          // iso: disco; leitor vazio = apagado com risco; sem leitor = apagado
-                            g.setColor(new java.awt.Color(!hasCd ? 0x4A5163 : isoP == null ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.4f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            g.draw(new java.awt.geom.Ellipse2D.Double(cx - 7.5, cy - 7.5, 15, 15));
-                            g.draw(new java.awt.geom.Ellipse2D.Double(cx - 2, cy - 2, 4, 4));
-                            if (hasCd && isoP == null) {
-                                g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-                                g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                                g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 8, cx + 8, cy - 8));
-                            }
+                        } else if (i == 5) {          // iso: folha de arquivo com "ISO"; leitor vazio ou sem leitor = bem apagado
+                            g.setColor(new java.awt.Color(!hasCd || isoP == null ? (hv ? 0xB4B4B4 : 0x909090) : cn));
+                            ico(g, cx, cy, !hasCd || isoP == null ? 1f : 1.5f, I_ISO);
+                            icoTxt(g, cx, cy, "ISO");
                         } else if (i == 3) {          // visao: olho
-                            g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.4f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            java.awt.geom.Path2D.Double ey = new java.awt.geom.Path2D.Double();
-                            ey.moveTo(cx - 8, cy); ey.quadTo(cx, cy - 8, cx + 8, cy); ey.quadTo(cx, cy + 8, cx - 8, cy);
-                            g.draw(ey);
-                            g.fill(new java.awt.geom.Ellipse2D.Double(cx - 2.2, cy - 2.2, 4.4, 4.4));
-                        } else if (i == 9) {   // som: alto-falante com 2 ondas; calado = apagado com risco; sem placa = apagado
-                            g.setColor(new java.awt.Color(!hasSnd ? 0x4A5163 : sndMute ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.3f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            java.awt.geom.Path2D.Double sp = new java.awt.geom.Path2D.Double();
-                            sp.moveTo(cx - 8, cy - 2.5); sp.lineTo(cx - 5, cy - 2.5); sp.lineTo(cx - 1, cy - 6.5); sp.lineTo(cx - 1, cy + 6.5); sp.lineTo(cx - 5, cy + 2.5); sp.lineTo(cx - 8, cy + 2.5); sp.closePath();
-                            g.draw(sp);
-                            if (hasSnd && !sndMute) {
-                                g.draw(new java.awt.geom.Arc2D.Double(cx - 2, cy - 3.5, 6, 7, -55, 110, java.awt.geom.Arc2D.OPEN));
-                                g.draw(new java.awt.geom.Arc2D.Double(cx - 2, cy - 7, 11, 14, -55, 110, java.awt.geom.Arc2D.OPEN));
-                            }
-                            if (hasSnd && sndMute) {
-                                g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-                                g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                                g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 8, cx + 8, cy - 8));
-    }
-} else if (i == 10) {  // microfone: capsula, arco e pe; mudo = apagado com risco; sem microfone = apagado
-    g.setColor(new java.awt.Color(!hasMic ? 0x4A5163 : micMute ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
-    g.setStroke(new java.awt.BasicStroke(1.3f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-    g.draw(new java.awt.geom.RoundRectangle2D.Double(cx - 2.5, cy - 8, 5, 9.5, 5, 5));
-    g.draw(new java.awt.geom.Arc2D.Double(cx - 5.5, cy - 6.5, 11, 11, 180, 180, java.awt.geom.Arc2D.OPEN));
-    g.draw(new java.awt.geom.Line2D.Double(cx, cy + 4.5, cx, cy + 7.5));
-    g.draw(new java.awt.geom.Line2D.Double(cx - 3, cy + 7.5, cx + 3, cy + 7.5));
-    if (hasMic && micMute) {
-        g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-        g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-        g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 8, cx + 8, cy - 8));
-    }
-} else if (i == 4) {   // rede: 3 caixas ligadas; cabo desligado = apagado com risco; sem placa = apagado
-                            g.setColor(new java.awt.Color(!hasNet ? 0x4A5163 : !netLink ? 0x7C8496 : hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.3f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            g.draw(new java.awt.geom.Rectangle2D.Double(cx - 2.5, cy - 8, 5, 4.5));
-                            g.draw(new java.awt.geom.Rectangle2D.Double(cx - 8, cy + 3.5, 5, 4.5));
-                            g.draw(new java.awt.geom.Rectangle2D.Double(cx + 3, cy + 3.5, 5, 4.5));
-                            g.draw(new java.awt.geom.Line2D.Double(cx, cy - 3.5, cx, cy));
-                            g.draw(new java.awt.geom.Line2D.Double(cx - 5.5, cy, cx + 5.5, cy));
-                            g.draw(new java.awt.geom.Line2D.Double(cx - 5.5, cy, cx - 5.5, cy + 3.5));
-                            g.draw(new java.awt.geom.Line2D.Double(cx + 5.5, cy, cx + 5.5, cy + 3.5));
-                            if (hasNet && !netLink) {
-                                g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-                                g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                                g.draw(new java.awt.geom.Line2D.Double(cx - 8, cy + 8, cx + 8, cy - 8));
-                            }
-                        } else if (i == 0) {
-                            g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.7f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            g.draw(new java.awt.geom.Arc2D.Double(cx - 6, cy - 5, 12, 12, 125, 290, java.awt.geom.Arc2D.OPEN));
-                            g.draw(new java.awt.geom.Line2D.Double(cx, cy - 7, cx, cy));
-                        } else {
-                            g.setColor(new java.awt.Color(hv ? 0xFFFFFF : 0xC9CEDA));
-                            g.setStroke(new java.awt.BasicStroke(1.1f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                            if (i == 1) g.draw(new java.awt.geom.Line2D.Double(cx - 5, cy + 0.5, cx + 5, cy + 0.5));
-                            else { g.draw(new java.awt.geom.Line2D.Double(cx - 5, cy - 5, cx + 5, cy + 5)); g.draw(new java.awt.geom.Line2D.Double(cx + 5, cy - 5, cx - 5, cy + 5)); }
+                            g.setColor(new java.awt.Color(cn));
+                            ico(g, cx, cy, 2f, I_OLHO);
+                        } else if (i == 9) {   // som: alto-falante com 2 ondas; calado ou sem placa = bem apagado
+                            g.setColor(new java.awt.Color(!hasSnd || sndMute ? (hv ? 0xB4B4B4 : 0x909090) : cn));
+                            ico(g, cx, cy, !hasSnd || sndMute ? 1.2f : 2f, I_SOM);
+                        } else if (i == 10) {  // microfone: capsula, arco e pe; mudo ou sem microfone = bem apagado
+                            g.setColor(new java.awt.Color(!hasMic || micMute ? (hv ? 0xB4B4B4 : 0x909090) : cn));
+                            ico(g, cx, cy, !hasMic || micMute ? 1.2f : 2f, I_MIC);
+                        } else if (i == 4) {   // rede: globo no cabo; cabo cabo fora ou sem placa = bem apagado
+                            g.setColor(new java.awt.Color(!hasNet || !netLink ? (hv ? 0xB4B4B4 : 0x909090) : cn));
+                            ico(g, cx, cy, !hasNet || !netLink ? 1.2f : 2f, I_REDE);
+                        } else {               // energia, minimizar, fechar
+                            g.setColor(new java.awt.Color(cn));
+                            ico(g, cx, cy, 2f, i == 0 ? I_POWER : i == 1 ? I_MIN : I_X);
                         }
                     }
+                    // --- icones da barra (fim do desenho) ---
                     g.dispose();
                     g0.drawImage(bi, 0, 0, null);
                 }
@@ -75695,6 +75756,7 @@ class Vm{
             };
             java.awt.event.MouseAdapter bm = new java.awt.event.MouseAdapter() {
                 int at(java.awt.event.MouseEvent e) { int k = nb - 1 - (bar.getWidth() - 1 - e.getX()) / BW; return e.getX() < bar.getWidth() && k >= 0 && e.getY() >= 0 && e.getY() < bar.getHeight() ? role[k] : -1; }
+                long hdT;      // hora em que a caixa do disco extra fechou (o clique que fecha nao reabre)
                 void hv(int k) { if (hov[0] != k) { hov[0] = k; bar.repaint(); } }
                 public void mouseMoved(java.awt.event.MouseEvent e) { hv(at(e)); }
                 public void mouseExited(java.awt.event.MouseEvent e) { hv(-1); }
@@ -75724,24 +75786,118 @@ class Vm{
                         TelaSt s0 = tl.st();
                         if (!s0.cd) return;
                         hv(-1);
-                        final java.awt.PopupMenu pm = new java.awt.PopupMenu();
-                        java.awt.MenuItem mi = new java.awt.MenuItem("Inserir disco (.vhdx)...");
-                        mi.addActionListener(ev -> {
-                            java.awt.FileDialog fd = new java.awt.FileDialog(fr, "Vm - escolher o disco extra", java.awt.FileDialog.LOAD);
-                            fd.setFile("*.vhdx");
-                            fd.setVisible(true);
-                            if (fd.getFile() != null) tl.cmd("hd", new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
-                            bar.remove(pm); bar.repaint(); cv.requestFocus();
-                        });
-                        pm.add(mi);
-                        if (s0.hds.length > 0) pm.addSeparator();
-                        for (String hp : s0.hds) {
-                            java.awt.MenuItem mr = new java.awt.MenuItem("Remover " + new java.io.File(hp).getName());
-                            mr.addActionListener(ev -> { tl.cmd("hdoff", hp); bar.remove(pm); bar.repaint(); cv.requestFocus(); });
-                            pm.add(mr);
-                        }
-                        bar.add(pm);
-                        pm.show(bar, e.getX() - 20, bar.getHeight());
+                        if (System.currentTimeMillis() - hdT < 300) return;      // o clique que fechou a caixa nao abre de novo
+                        // caixa propria no estilo da barra (antes era o PopupMenu do Windows, branco). Linhas {texto, tipo, caminho}:
+                        // tipo 0 = inserir, 1 = titulo dos inseridos (nao clica), 2 = remover o disco do caminho
+                        final java.util.ArrayList<String[]> it = new java.util.ArrayList<>();
+                        it.add(new String[]{"Inserir disco (.vhdx)...", "0", null});
+                        if (s0.hds.length > 0) it.add(new String[]{"Inseridos (clique para remover)", "1", null});
+                        for (String hp : s0.hds) it.add(new String[]{new java.io.File(hp).getName(), "2", hp});
+                        final java.awt.Font pf = new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 12), ps = new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 11);
+                        final int RH = 26, HH = 22, PD = 4;
+                        java.awt.FontMetrics pfm = bar.getFontMetrics(pf);
+                        int mw = 0, mh = 2 * PD;
+                        for (String[] r : it) { mw = Math.max(mw, pfm.stringWidth(r[0])); mh += "1".equals(r[1]) ? HH + 5 : RH; }
+                        final int PW = Math.max(170, mw + 54), PH = mh;
+                        final int[] ph = {-1};
+                        final java.awt.Window pw = new java.awt.Window(fr) {
+                            public void update(java.awt.Graphics g) { paint(g); }
+                            public void paint(java.awt.Graphics g0) {
+                                java.awt.image.BufferedImage bi = new java.awt.image.BufferedImage(PW, PH, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                                java.awt.Graphics2D g = bi.createGraphics();
+                                g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+                                g.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING, java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                                g.setRenderingHint(java.awt.RenderingHints.KEY_STROKE_CONTROL, java.awt.RenderingHints.VALUE_STROKE_PURE);
+                                // --- caixa do disco extra (inicio do desenho) ---
+                                g.setColor(new java.awt.Color(0x2B2B2B)); g.fillRect(0, 0, PW, PH);
+                                g.setColor(new java.awt.Color(0x5A5A5A));
+                                g.setStroke(new java.awt.BasicStroke(1f));
+                                if (winRound) g.draw(new java.awt.geom.RoundRectangle2D.Double(0.5, 0.5, PW - 1, PH - 1, 16, 16)); else g.draw(new java.awt.geom.Rectangle2D.Double(0.5, 0.5, PW - 1, PH - 1));
+                                int y = PD;
+                                for (int n = 0; n < it.size(); n++) {
+                                    String[] r = it.get(n);
+                                    if ("1".equals(r[1])) {
+                                        g.setColor(new java.awt.Color(0x4A4A4A));
+                                        g.setStroke(new java.awt.BasicStroke(1f));
+                                        g.draw(new java.awt.geom.Line2D.Double(8, y + 2.5, PW - 8, y + 2.5));
+                                        g.setFont(ps);
+                                        java.awt.FontMetrics f1 = g.getFontMetrics();
+                                        g.setColor(new java.awt.Color(0xA0A0A0));
+                                        g.drawString(r[0], 12, y + 5 + (HH + f1.getAscent() - f1.getDescent()) / 2);
+                                        y += HH + 5;
+                                        continue;
+                                    }
+                                    if (ph[0] == n) { g.setColor(new java.awt.Color(0x3F3F3F)); g.fillRoundRect(PD, y, PW - 2 * PD, RH, 6, 6); }
+                                    g.setColor(new java.awt.Color(ph[0] == n ? 0xFFFFFF : 0xEDEDED));
+                                    g.setStroke(new java.awt.BasicStroke(1.5f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                                    double ix = 18, iy = y + RH / 2.0;
+                                    if ("0".equals(r[1])) { g.draw(new java.awt.geom.Line2D.Double(ix - 4.5, iy, ix + 4.5, iy)); g.draw(new java.awt.geom.Line2D.Double(ix, iy - 4.5, ix, iy + 4.5)); }
+                                    else { g.draw(new java.awt.geom.Line2D.Double(ix - 3.5, iy - 3.5, ix + 3.5, iy + 3.5)); g.draw(new java.awt.geom.Line2D.Double(ix + 3.5, iy - 3.5, ix - 3.5, iy + 3.5)); }
+                                    g.setFont(pf);
+                                    java.awt.FontMetrics f2 = g.getFontMetrics();
+                                    g.drawString(r[0], 34, y + (RH + f2.getAscent() - f2.getDescent()) / 2);
+                                    y += RH;
+                                }
+                                // --- caixa do disco extra (fim do desenho) ---
+                                g.dispose();
+                                g0.drawImage(bi, 0, 0, null);
+                            }
+                        };
+                        pw.setBackground(new java.awt.Color(0x2B2B2B));
+                        pw.setSize(PW, PH);
+                        java.awt.Point bp = bar.getLocationOnScreen();
+                        java.awt.Rectangle sb = fr.getGraphicsConfiguration().getBounds();
+                        pw.setLocation(Math.max(sb.x, Math.min(bp.x + e.getX() - 20, sb.x + sb.width - PW - 4)), bp.y + bar.getHeight() + 2);
+                        final boolean[] gone = {false};
+                        final java.awt.event.AWTEventListener[] al = {null};
+                        final java.awt.event.WindowListener[] wl = {null};
+                        final Runnable shut = () -> {       // fecha a caixa (uma vez so) e solta os ouvintes
+                            if (gone[0]) return;
+                            gone[0] = true;
+                            hdT = System.currentTimeMillis();
+                            try { java.awt.Toolkit.getDefaultToolkit().removeAWTEventListener(al[0]); } catch (Throwable t) { }
+                            fr.removeWindowListener(wl[0]);
+                            pw.dispose();
+                        };
+                        al[0] = ev -> { if (ev.getID() == java.awt.event.MouseEvent.MOUSE_PRESSED && ev.getSource() != pw) shut.run(); };     // clique fora (na barra ou na tela)
+                        wl[0] = new java.awt.event.WindowAdapter() { public void windowDeactivated(java.awt.event.WindowEvent we) { shut.run(); } };   // foi para outro programa
+                        java.awt.Toolkit.getDefaultToolkit().addAWTEventListener(al[0], java.awt.AWTEvent.MOUSE_EVENT_MASK);
+                        fr.addWindowListener(wl[0]);
+                        pw.addKeyListener(new java.awt.event.KeyAdapter() { public void keyPressed(java.awt.event.KeyEvent ke) { if (ke.getKeyCode() == java.awt.event.KeyEvent.VK_ESCAPE) { shut.run(); cv.requestFocus(); } } });
+                        java.awt.event.MouseAdapter pm = new java.awt.event.MouseAdapter() {
+                            int row(java.awt.event.MouseEvent me) {      // linha clicavel debaixo do mouse, ou -1
+                                int y = PD;
+                                for (int n = 0; n < it.size(); n++) {
+                                    int hh = "1".equals(it.get(n)[1]) ? HH + 5 : RH;
+                                    if (me.getY() >= y && me.getY() < y + hh) return "1".equals(it.get(n)[1]) || me.getX() < 0 || me.getX() >= PW ? -1 : n;
+                                    y += hh;
+                                }
+                                return -1;
+                            }
+                            void over(int n) { if (ph[0] != n) { ph[0] = n; pw.repaint(); } }
+                            public void mouseMoved(java.awt.event.MouseEvent me) { over(row(me)); }
+                            public void mouseDragged(java.awt.event.MouseEvent me) { over(row(me)); }
+                            public void mouseExited(java.awt.event.MouseEvent me) { over(-1); }
+                            public void mouseReleased(java.awt.event.MouseEvent me) {
+                                int n = row(me);
+                                if (n < 0) return;
+                                String[] r = it.get(n);
+                                shut.run();
+                                if ("0".equals(r[1])) {
+                                    java.awt.FileDialog fd = new java.awt.FileDialog(fr, "Vm - escolher o disco extra", java.awt.FileDialog.LOAD);
+                                    fd.setFile("*.vhdx");
+                                    fd.setVisible(true);
+                                    if (fd.getFile() != null) tl.cmd("hd", new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
+                                } else tl.cmd("hdoff", r[2]);
+                                bar.repaint(); cv.requestFocus();
+                            }
+                        };
+                        pw.addMouseListener(pm);
+                        pw.addMouseMotionListener(pm);
+                        pw.setVisible(true);
+                        if (winRound) try { nRound(2); } catch (Throwable t) { /* DLL ainda nao carregada: fica de quina reta */ }
+                        pw.toFront();
+                        pw.requestFocus();
                     }
                     else if (k == 5) {
                         TelaSt s0 = tl.st();
@@ -75869,7 +76025,7 @@ class Vm{
                 if (!cap[0]) {
                     cap[0] = true;
                     cv.setCursor(blank);
-                    fr.setTitle("Vm - mouse capturado (Ctrl+Alt libera)");
+                    // sem legenda de "mouse capturado" no titulo (pedido do usuario); Ctrl+Alt continua liberando
                     vx = e.getX(); vy = e.getY();
                     soft[0] = 0;
                     if (tl.abs()) {   // tablet: o cursor do convidado vai para o ponto clicado
