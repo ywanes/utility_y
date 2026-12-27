@@ -59814,7 +59814,17 @@ class Vm{
 
     final long tMain = System.nanoTime();
 
+    boolean errOnly;            // -err sem -v: o -v vale so para o arquivo
+    java.io.PrintStream vout() { return errOnly ? System.err : System.out; }
+    java.io.PrintStream err0;   // -err ARQ: a saida de erro original (tela), para o erro final aparecer tambem nela
     void run(String[] a) throws Exception {
+        try { run0(a); }
+        catch (Throwable t) {
+            if (err0 != null) err0.println("[yvm] erro: " + t.getMessage() + "   (log: -err)");
+            throw t;
+        }
+    }
+    void run0(String[] a) throws Exception {
         if (a.length == 0) {
             System.out.println("[yvm] use -h para ver exemplos; -v para ver os parametros internos");
             return;
@@ -59833,6 +59843,51 @@ class Vm{
                 return;
             }
         }
+        // -err ARQ: a saida de erro/diagnostico (a do -v, a mesma do "2> arq") vai para ARQ, sempre arquivo novo (nao acrescenta)
+        if (hasArg(a, "-err") && isStartLine(a)) {
+            String ef = strArg(a, "-err", null);
+            if (ef == null || ef.startsWith("-")) throw new RuntimeException("falta o arquivo: -err ARQ");
+            java.io.File ff = new java.io.File(ef).getAbsoluteFile();
+            if (ff.isDirectory()) throw new RuntimeException("-err: " + ff + " e uma pasta");
+            if (ff.getParentFile() != null) ff.getParentFile().mkdirs();
+            // com -v na linha: o diagnostico sai nos DOIS lugares, no arquivo e na saida de erro de sempre (tela ou "2> outro.log")
+            try {
+                final java.io.OutputStream fo = new java.io.FileOutputStream(ff, false);
+                final java.io.PrintStream old = System.err;
+                // o que sai na tela (canal 1) tambem vai para o arquivo, cada linha marcada com "[1] ", para dar o contexto; a tela nao muda
+                final java.io.PrintStream out1 = System.out;
+                final byte[] tag = "[1] ".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                System.setOut(new java.io.PrintStream(new java.io.OutputStream() {
+                    boolean bol = true;   // comeco de linha
+                    public void write(int b) throws java.io.IOException { write(new byte[]{(byte) b}, 0, 1); }
+                    public void write(byte[] b, int o, int n) throws java.io.IOException {
+                        out1.write(b, o, n);
+                        synchronized (fo) {
+                            int s = o, e = o + n;
+                            for (int i = o; i < e; i++) {
+                                if (bol) { fo.write(b, s, i - s); s = i; fo.write(tag); bol = false; }
+                                if (b[i] == '\n') bol = true;
+                            }
+                            fo.write(b, s, e - s);
+                        }
+                    }
+                    public void flush() throws java.io.IOException { out1.flush(); fo.flush(); }
+                }, true));
+                if (hasArg(a, "-v")) {
+                    System.setErr(new java.io.PrintStream(new java.io.OutputStream() {
+                        public void write(int b) throws java.io.IOException { fo.write(b); old.write(b); }
+                        public void write(byte[] b, int o, int n) throws java.io.IOException { fo.write(b, o, n); old.write(b, o, n); }
+                        public void flush() throws java.io.IOException { fo.flush(); old.flush(); }
+                    }, true));
+                } else {
+                    if (err0 == null) err0 = old;
+                    System.setErr(new java.io.PrintStream(fo, true));
+                }
+            }
+            catch (java.io.IOException e) { throw new RuntimeException("-err: nao foi possivel criar " + ff + " (" + e.getMessage() + ")"); }
+            // -err sem -v: o diagnostico do -v vai inteiro para o arquivo (inclusive o que o -v poria na tela) e a tela fica como sem -v
+            if (!hasArg(a, "-v")) errOnly = true;
+        }
         accel = strArg(a, "-accel", System.getenv("YVM_ACCEL") != null ? System.getenv("YVM_ACCEL") : "aehd");
         if (!accel.equals("aehd") && !accel.equals("tcg")) throw new RuntimeException("-accel invalido: " + accel + " (aehd)");
         // perfil fora do comeco (y vm -disco x.vhdx -windows): vale como se viesse primeiro
@@ -59848,6 +59903,8 @@ class Vm{
             }
         }
         if (hasArg(a, "-nome")) a = nameArg(a);
+        // -err sem -v: liga o -v por dentro, depois do -nome (o nome salvo nao ganha um -v que o usuario nao escreveu)
+        if (errOnly && !hasArg(a, "-v")) { a = java.util.Arrays.copyOf(a, a.length + 1); a[a.length - 1] = "-v"; }
         // sem perfil (comeca direto por -disco ou -iso): perfil unico "generics", a maquina que serve aos 4 sistemas
         if (a[0].equals("-disco") || a[0].equals("-iso")) {
             String[] n = new String[a.length + 1];
@@ -60048,6 +60105,7 @@ class Vm{
 
     boolean isProfile(String s) { return s.equals("-windows") || s.equals("-ubuntu") || s.equals("-android") || s.equals("-alpine"); }
     // comeco de linha que liga uma VM: um perfil, ou direto -disco / -iso (perfil unico -generics)
+    boolean isStartLine(String[] a) { for (String s : a) if (isStart(s)) return true; return false; }
     boolean isStart(String s) { return isProfile(s) || s.equals("-generics") || s.equals("-disco") || s.equals("-iso"); }
 
     // letras, numeros, _ e ponto no meio (sem espaco nem -); nem comando do Vm nem dispositivo do Windows (con, nul...)
@@ -60076,7 +60134,7 @@ class Vm{
         String ant = "";
         for (String x : l) {
             // caminho relativo e gravado completo: o nome liga de qualquer pasta
-            if (" -disco -iso -tmp -script -shot ".contains(" " + ant + " ") && !new java.io.File(x).isAbsolute())
+            if (" -disco -iso -tmp -script -shot -err ".contains(" " + ant + " ") && !new java.io.File(x).isAbsolute())
                 x = new java.io.File(x).getAbsoluteFile().toPath().normalize().toString();
             ant = x;
             if (x.indexOf('"') >= 0) throw new RuntimeException("-nome nao aceita aspas dentro de um parametro: " + x);
@@ -60104,7 +60162,7 @@ class Vm{
 
     // posicao do nome salvo na linha (-1 = nao ha): 1a palavra solta (nao comeca por - nem e valor de opcao) que e um nome gravado
     int nameFind(String[] a) {
-        java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
+        java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest", "-err");
         for (int i = 0; i < a.length; i++) {
             String x = a[i];
             if (com.contains(x)) { i++; continue; }
@@ -60129,7 +60187,7 @@ class Vm{
         // complementos (y vm NOME -v -ram 8G ...): valem so nesta partida, nao mudam o arquivo. Opcao de valor unico troca a salva;
         // -disco, -iso e -fwd se somam; uma opcao tira a contraria salva (-semRede tira -comRede); um perfil troca o perfil salvo
         if (a.length > 1) {
-            java.util.List<String> um = java.util.Arrays.asList("-cpu", "-ram", "-net", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-accel", "-shot", "-selftest");
+            java.util.List<String> um = java.util.Arrays.asList("-cpu", "-ram", "-net", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-accel", "-shot", "-selftest", "-err");
             java.util.List<String> soma = java.util.Arrays.asList("-disco", "-iso", "-fwd");
             String[][] par = {{"-comRede", "-semRede"}, {"-3D", "-sem3D"}, {"-vulkan", "-semVulkan"}, {"-trim", "-semTrim"}};
             StringBuilder ex = new StringBuilder();
@@ -60170,7 +60228,7 @@ class Vm{
         System.out.println(f.getPath());
         System.out.println(s);
         vmName = f.getCanonicalFile().getName();
-        run(l.toArray(new String[0]));
+        run0(l.toArray(new String[0]));
     }
 
     // fim do y vm list
@@ -60250,6 +60308,10 @@ class Vm{
                 -disco arq.vhdx  disco (pode repetir)            -iso arq.iso    CD de instalacao (boota primeiro)
                 -cpu N           numero de CPUs                  -ram X          memoria (ex.: 2G, 4G, 8G)
                 -snapshot        nao grava no disco (mudancas somem ao fechar; temporario em -tmp DIR, padrao c:\\tmp)
+                -err ARQ         grava em ARQ o diagnostico completo do -v (como "-v 2> ARQ"), mesmo sem -v na linha; a tela fica como sem -v.
+                                 Com -v junto, o diagnostico sai nos dois: no ARQ e na saida de sempre (y vm win -err a.log -v 2> b.log).
+                                 O que sai na tela (canal 1) tambem vai para o ARQ, com "[1] " no comeco da linha, para dar o contexto.
+                                 Sempre arquivo novo: nao acrescenta ao que havia. O erro final tambem aparece na tela.
                 -trim            o espaco apagado no convidado (Linux: sudo fstrim -av) volta para o host. So com -ctl pv e .vhdx
                                  dinamico; sem efeito com -snapshot. Ver DISCOS. Ja vem ligado no -ubuntu e no -alpine.
                 -semTrim         desliga o -trim
@@ -60707,7 +60769,7 @@ class Vm{
         String pb = System.getenv("YVM_PINBASE");   // desloca a escolha do nucleo: 2 VMs em paralelo (bancada) nao disputam a mesma CPU logica
         int k = pinMap != null && i < pinMap.length ? pinMap[i] : (i + (pb == null ? 0 : Integer.parseInt(pb.trim()))) % o.length;
         long prev = nPin(1L << o[k]);
-        if (verbose && prev != 0) System.out.println("[yvm] vCPU " + i + " presa na CPU logica " + o[k] + " (nucleo " + pinKind[k] + ")");
+        if (verbose && prev != 0) vout().println("[yvm] vCPU " + i + " presa na CPU logica " + o[k] + " (nucleo " + pinKind[k] + ")");
         return prev;
     }
 
@@ -76443,7 +76505,7 @@ class Vm{
         String p = a[0].substring(1);
         // recusa o que nao conhece: uma opcao digitada errado ou um pedaco solto (ex.: lixo depois do ^ no cmd) era ignorado calado e a VM subia diferente do pedido
         {
-            java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
+            java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest", "-err");
             java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-semRede", "-comSom", "-comMic", "-3D", "-vulkan", "-sem3D", "-semVulkan", "-nogui", "-v", "-nat-v");
             for (int i = 1; i < a.length; i++) {
                 String x = a[i];
@@ -76472,8 +76534,8 @@ class Vm{
             netLink = false;
             System.out.println("[yvm] subiu SEM rede (cabo desligado). Para ligar use o botao de rede da janela");
         }
-        if (!hasArg(a, "-v")) System.out.println("[yvm] use -v para ver os parametros internos");
-        else System.out.println("[yvm] perfil=" + p + " accel=" + accel + " cpu=" + strArg(b.toArray(new String[0]), "-cpu", "2") + " ram=" + strArg(b.toArray(new String[0]), "-ram", "?")
+        if (!hasArg(a, "-v") || errOnly) System.out.println("[yvm] use -v para ver os parametros internos");
+        if (hasArg(a, "-v")) vout().println("[yvm] perfil=" + p + " accel=" + accel + " cpu=" + strArg(b.toArray(new String[0]), "-cpu", "2") + " ram=" + strArg(b.toArray(new String[0]), "-ram", "?")
             + " disco=" + strArg(b.toArray(new String[0]), "-ctl", "?").replace("virtio", "pv") + " rede=" + strArg(b.toArray(new String[0]), "-net", "?").replace("virtio", "pv") + " maquina=pc,vmport=off,hpet=off,smm=off uefi=ovmf" + (hasArg(a, "-iso") ? " (instalando: ISO boota primeiro)" : ""));
         bootCmd(b.toArray(new String[0]));
     }
@@ -76514,7 +76576,7 @@ class Vm{
                 cdPath = a[i + 1];
             }
         }
-        if (hasArg(a, "-v")) System.out.println("[yvm] discos=" + diskList.size() + " ctl=" + diskCtl.replace("virtio", "pv") + " iso=" + (cdrom != null) + " snapshot=" + snap);
+        if (hasArg(a, "-v")) vout().println("[yvm] discos=" + diskList.size() + " ctl=" + diskCtl.replace("virtio", "pv") + " iso=" + (cdrom != null) + " snapshot=" + snap);
     }
 
     // ---- area de transferencia do host (texto). YVM_CLIPFILE=X (teste, sem mexer na area de transferencia real): le X.host e grava X.guest ----
@@ -77156,15 +77218,15 @@ class Vm{
                 pc.keepOn = true;
                 why = pc.runAll(left);
                 endWhy = why;
-                boolean loud = profile == null || hasArg(a, "-v");
-                if ("reset".equals(why) && !winDone) { if (loud) System.out.println("--- reset: reiniciando a VM (VARS mantida)"); }
+                boolean loud = profile == null || hasArg(a, "-v"); java.io.PrintStream vo = profile == null ? System.out : vout();
+                if ("reset".equals(why) && !winDone) { if (loud) vo.println("--- reset: reiniciando a VM (VARS mantida)"); }
                 else if (loud) {
-                    System.out.println("--- motivo da parada: " + why);
+                    vo.println("--- motivo da parada: " + why);
                     String sl = pc.serialLog.toString();
-                    if (sl.length() > 0) System.out.println("--- serial:\n" + sl);
+                    if (sl.length() > 0) vo.println("--- serial:\n" + sl);
                     int[] m = pc.vga.mode();
-                    System.out.println("--- vga: enabled=" + m[0] + " " + m[1] + "x" + m[2] + "x" + m[3]);
-                    if (shot != null) System.out.println("--- shot: " + pc.shot(shot));
+                    vo.println("--- vga: enabled=" + m[0] + " " + m[1] + "x" + m[2] + "x" + m[3]);
+                    if (shot != null) vo.println("--- shot: " + pc.shot(shot));
                 }
                 ph[0] = null;      // o video/teclado param de usar este Pc antes do close()
             }
@@ -77172,7 +77234,7 @@ class Vm{
                 byte[] orig = blobBytes("ovmf-vars.fd");
                 int diff = 0;
                 for (int i = 0; i < orig.length && i < nvram.length; i++) if (orig[i] != nvram[i]) diff++;
-                System.out.println("[yvm] VARS: " + diff + " bytes diferentes do original");
+                vout().println("[yvm] VARS: " + diff + " bytes diferentes do original");
             }
             if (!"reset".equals(why) || winDone || System.nanoTime() > end) break;
         }
@@ -78013,7 +78075,7 @@ class Vm{
                         mc.joinGroup(new java.net.InetSocketAddress(g, 0), i);
                         k++;
                     }
-                    if (verbose) System.out.println("[bridge] grupo IPv6 " + g + " em " + k + " placa(s)");
+                    if (verbose) vout().println("[bridge] grupo IPv6 " + g + " em " + k + " placa(s)");
                 } catch (java.io.IOException e) { System.err.println("[bridge] grupo IPv6 " + g + " recusado: " + e.getMessage()); }
             }
         }
@@ -78040,7 +78102,7 @@ class Vm{
             l.add(ip);
             ips = l.toArray(new byte[0][]);
             fDirty = true;
-            try { if (verbose) System.out.println("[bridge] endereco da VM: " + java.net.InetAddress.getByAddress(ip).getHostAddress()); }
+            try { if (verbose) vout().println("[bridge] endereco da VM: " + java.net.InetAddress.getByAddress(ip).getHostAddress()); }
             catch (java.net.UnknownHostException e) { /* tamanho sempre 4 ou 16 */ }
         }
 
