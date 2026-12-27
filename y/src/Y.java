@@ -79711,7 +79711,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "3685935acdb0b362809e02336635f97ee5ca32e38f229135ad263ca475ea0689";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "c95dd0579ae771da2c203b0528c7115155f18a5c047c1082d66ec6701e334b2d";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79724,7 +79724,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "ebaf7844ba3501d1e65e5731e61d9f796b2a16756e6d9d22bf2f4a25f2058a94";
+            case "yvmgl.dll": return "2c93a3b565cd2b893570ced4739c76e6f235ea4f3bdf03e9760da788335209cb";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
@@ -80764,7 +80764,13 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     if (res <= -100 && res > -108) {
                         int k = -100 - res, ok;
                         if (g_rs[k].w < w || g_rs[k].h < h || !g_rs[k].tex) return -22;
-                        if (wglGetCurrentContext() != g_rctx2 && !wglMakeCurrent(g_dc, g_rctx2)) { g_rbad = 1; return -5; }
+                        // thread nova: a tabela de funcoes do libepoxy desta thread vem zerada (chamar qualquer gl*/wgl* derrubava o java); isto a preenche
+                        static __thread int tini;
+                        if (!tini) { tini = 1; epoxy_handle_external_wglMakeCurrent(); }
+                        if (wglGetCurrentContext() != g_rctx2) {
+                            if (!wglMakeCurrent(g_dc, g_rctx2)) { g_rbad = 1; return -5; }
+                            epoxy_handle_external_wglMakeCurrent();
+                        }
                         GLsync s = g_rs[k].sync;
                         g_rs[k].sync = NULL;
                         if (s) { glClientWaitSync(s, 0, 1000000000ull); glDeleteSync(s); }
