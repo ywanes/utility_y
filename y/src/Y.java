@@ -70388,6 +70388,7 @@ class Vm{
             final java.util.concurrent.atomic.AtomicInteger gFlushPend = new java.util.concurrent.atomic.AtomicInteger();
             final Object gPxL = new Object();
             int[] gRdTmp;                            // rascunho da thread yvm-glread
+            int[] gRdTmp1;                           // rascunho da leitura comum (thread yvm-gl)
             volatile boolean gRd2 = !"0".equals(System.getenv("YVM_GLREAD2"));
             final java.util.concurrent.ExecutorService glRd = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-glread"); th.setDaemon(true); return th; });
             // espera as leituras de tela pendentes (antes de destruir recurso ou reiniciar o renderizador). Chamar da thread GL
@@ -71132,7 +71133,11 @@ class Vm{
                                         });
                                         return 0;
                                     }
-                                    r = glReadScan(g.id, g.px, g.w, g.h);
+                                    // tambem em rascunho: lendo direto em g.px a janela pegava a imagem antes de virar (Windows: tela piscando de ponta cabeca)
+                                    int[] t = gRdTmp1;
+                                    if (t == null || t.length != g.px.length) t = gRdTmp1 = new int[g.px.length];
+                                    r = glReadScan(g.id, t, g.w, g.h);
+                                    if (r == 0) synchronized (gPxL) { System.arraycopy(t, 0, g.px, 0, g.px.length); }
                                 } finally { if (!passou) lido.run(); }
                                 if (r != 0 && verbose && gNXfer++ < 5) System.err.println("[vgpu] 3D: leitura da tela falhou (" + r + ")");
                                 return r;
