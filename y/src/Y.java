@@ -59824,6 +59824,13 @@ class Vm{
         accel = strArg(a, "-accel", System.getenv("YVM_ACCEL") != null ? System.getenv("YVM_ACCEL") : "aehd");
         if (!accel.equals("aehd") && !accel.equals("tcg")) throw new RuntimeException("-accel invalido: " + accel + " (aehd)");
         if (hasArg(a, "-nome")) a = nameArg(a);
+        // sem perfil (comeca direto por -disco ou -iso): perfil unico "generics", a maquina que serve aos 4 sistemas
+        if (a[0].equals("-disco") || a[0].equals("-iso")) {
+            String[] n = new String[a.length + 1];
+            n[0] = "-generics";
+            System.arraycopy(a, 0, n, 1, a.length);
+            a = n;
+        }
         // comandos de desenvolvimento da Fase 1 (VHDX)
         switch (a[0]) {
             case "list": {
@@ -59887,7 +59894,7 @@ class Vm{
                 return;
             }
             case "-windowsLento": case "-windowsRapido": throw new RuntimeException("o perfil " + a[0] + " nao existe mais: use -windows");
-            case "-ubuntu": case "-alpine": case "-android": case "-windows": {
+            case "-ubuntu": case "-alpine": case "-android": case "-windows": case "-generics": {
                 if (diskBusy(a)) return;
                 profileCmd(a);
                 return;
@@ -60143,12 +60150,16 @@ class Vm{
                     y vm -windows -disco D:\\vm\\win11.vhdx -cpu 4 -nome win
                     y vm win
             USO
+                y vm -disco arq.vhdx [opcoes]    sem perfil: maquina unica (perfil -generics), serve aos 4 sistemas
                 y vm -PERFIL [opcoes]
             PERFIS
-                -alpine          Linux Alpine    (acelerador aehd, 2 CPUs, 2G, disco e rede paravirtuais)
-                -ubuntu          Linux Ubuntu    (acelerador aehd, 2 CPUs, 4G, disco e rede paravirtuais)
-                -android         Android x86     (acelerador aehd, 2 CPUs, 4G, disco AHCI, rede e1000, video 3D)
-                -windows         Windows         (acelerador aehd, 2 CPUs, 4G, disco AHCI, rede e1000). Por padrao sobe SEM rede; para subir com rede use -comRede
+                -generics        o padrao quando a linha comeca por -disco ou -iso. Uma maquina so para Windows, Ubuntu, Android e Alpine
+                                 (disco com varios sistemas e menu de boot): disco AHCI, rede e1000, video 3D e Vulkan, 4 CPUs, 5G.
+                                 O Vm descobre o sistema que subiu e acerta sozinho o relogio (Windows = hora local), o mouse e a tela.
+                -alpine          Linux Alpine    (acelerador aehd, 4 CPUs, 5G, disco e rede paravirtuais)
+                -ubuntu          Linux Ubuntu    (acelerador aehd, 4 CPUs, 5G, disco e rede paravirtuais, video 3D e Vulkan)
+                -android         Android x86     (acelerador aehd, 4 CPUs, 5G, disco AHCI, rede e1000, video 3D e Vulkan)
+                -windows         Windows         (acelerador aehd, 4 CPUs, 5G, disco AHCI, rede e1000, video 3D e Vulkan). Por padrao sobe SEM rede; para subir com rede use -comRede
             OPCOES
                 -disco arq.vhdx  disco (pode repetir)            -iso arq.iso    CD de instalacao (boota primeiro)
                 -cpu N           numero de CPUs                  -ram X          memoria (ex.: 2G, 4G, 8G)
@@ -60180,10 +60191,12 @@ class Vm{
                                  Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
                 -comMic          ja nasce com o microfone ligado (o microfone padrao do host; vale em todos os perfis). Ver SOM.
                                  Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
-                -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android ja vem ligado.
+                -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android, no -ubuntu e no -windows ja vem ligado.
                                  So acelera se o convidado tiver driver 3D virtio-gpu: o Linux costuma ter; o Windows nao.
-                -vulkan          liga o Vulkan do convidado (usa o Vulkan da placa do host; liga tambem o -3D; precisa do aehd). Desligado por padrao em todos os perfis.
+                -vulkan          liga o Vulkan do convidado (usa o Vulkan da placa do host; liga tambem o -3D; precisa do aehd). No -android, no -ubuntu e no -windows ja vem ligado.
                                  So vale se o convidado tiver o driver Vulkan virtio (venus, do Mesa). Testado so no Android.
+                -sem3D           desliga o video 3D (e o Vulkan junto) onde ele vem ligado. No Android a tela pode nao desenhar sem ele.
+                -semVulkan       desliga so o Vulkan onde ele vem ligado (o 3D continua).
                 -ctl pv|ahci     controladora de disco
                 -timeout S       encerra apos S segundos         -script arq     teclas automaticas
                 -nome NOME       liga a VM e salva a linha de comando (sem o -nome) em c:\\config\\yvm\\names\\NOME; ligar de novo: y vm NOME
@@ -60201,7 +60214,7 @@ class Vm{
                 Qualquer usuario logado neste computador pode listar, abrir a tela e desligar as VMs. ISO, HD e arquivos arrastados abrem com os direitos dele.
                 Usa a biblioteca JNA (c:\\y_lib\\jna-5.14.0.jar; baixada do repositorio utility_y na 1a vez).
             ARQUIVOS FIXOS (VmCache.java)
-                O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e o ajuste de tela do Windows ficam em VmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
+                O firmware, o driver aehd, as tabelas ACPI, o modelo do SMBIOS, as DLLs do video 3D e do Vulkan (yvmgl.dll, yvmvk.dll) e o ajuste de tela do Windows ficam em VmCache.java, fora do Vm.java. Na 1a vez ele e baixado do
                 repositorio utility_y (y/utils_exe) para c:\\config\\yvm\\VmCache.java e conferido por SHA-256. Sem internet: copie o
                 VmCache.java desta versao para c:\\config\\yvm, para a pasta atual ou aponte a variavel YVM_CACHE para ele.
             ACELERADORES DO HOST
@@ -60449,12 +60462,13 @@ class Vm{
     native void glReset();
 
     // ---- video Vulkan do convidado (yvmvk.dll: lado do host do Venus; o convidado usa o vulkan.virtio.so do Mesa).
-    // DESLIGADO por padrao em todos os perfis (27/12: numa RTX 3060 a VM Android inteira ficava lenta com ele ligado, e o Chromium/YouTube
-    // funcionam so com o OpenGL); -vulkan ou YVM_VENUS=1 liga. A yvmvk.dll (tools\build-vk.ps1) sai do VmCache.java;
+    // Padrao nos perfis -android e -ubuntu (YVM_VENUS=0 desliga); -vulkan ou YVM_VENUS=1 liga em outro perfil. (27/12: numa RTX 3060 a VM
+    // Android ficava lenta com ele ligado; resolvido com a leitura da tela em contexto proprio, modo 3 do glReadScan.) A yvmvk.dll (tools\build-vk.ps1) sai do VmCache.java;
     // YVM_VKDIR = pasta propria das DLLs (desenvolvimento: yvmvk.dll + libwinpthread-1.dll) ----
     boolean venusWanted() {
         String e = System.getenv("YVM_VENUS");
-        return withVk || "1".equals(e);
+        if (noVk) return false;
+        return withVk || "1".equals(e) || (!"0".equals(e) && ("android".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || multi()));
     }
     native int vkInit();        // 0 = ok; senao a etapa que falhou (texto em vkError)
     native String vkError();
@@ -60710,9 +60724,14 @@ class Vm{
         b.putLong(i64, r);
         b.putLong(i64 + 8, r + 0x7FFFFFFFL);
         // video Vulkan (venusWanted): a placa de video ganha um BAR de 64 bits de varios GiB (memoria do host vista pelo convidado). A janela de
-        // 64 bits do DSDT (2 GiB logo acima da RAM) passa a ir ate 1012 GiB, para cobrir onde o firmware puser o BAR
+        // 64 bits do DSDT (2 GiB logo acima da RAM) passa a ir ate 256 GiB, para cobrir onde o firmware puser o BAR
         if (venusWanted() && b.getLong(i64 + 24) == 0x80000000L) {
-            long top = 0xFD00000000L;
+            // O fim era 1012 GiB (40 bits): o Windows dava tela azul 7B (INACCESSIBLE_BOOT_DEVICE) no boot, porque a janela passava do que
+            // o processador endereca (39 bits = 512 GiB nos hosts testados) e ele perdia o barramento PCI inteiro, disco junto. O firmware
+            // poe o BAR no 1o bloco de 32 GiB acima da RAM (visto: 0x800000000); 256 GiB cobre isso com folga. YVM_PCI64TOP = fim em GiB
+            long g32 = 32L << 30, top = Math.max(256L << 30, (r + g32 - 1) / g32 * g32 + g32);
+            String te = System.getenv("YVM_PCI64TOP");
+            if (te != null) top = Long.parseLong(te) << 30;
             b.putLong(i64 + 8, top - 1);
             b.putLong(i64 + 24, top - r);
         }
@@ -68998,7 +69017,7 @@ class Vm{
                     int ebx = b.getInt(o + 16);
                     ebx = (ebx & 0x0000FFFF) | (ncpu << 16) | (v.id << 24);
                     b.putInt(o + 16, ebx);
-                    if (System.getenv("YVM_NOHV") != null ? "1".equals(System.getenv("YVM_NOHV")) : "windows".equals(profile)) b.putInt(o + 20, b.getInt(o + 20) & ~(1 << 31));   // experimento (Windows em AEHD): sem o bit de hipervisor
+                    if (System.getenv("YVM_NOHV") != null ? "1".equals(System.getenv("YVM_NOHV")) : "windows".equals(profile) || multi()) b.putInt(o + 20, b.getInt(o + 20) & ~(1 << 31));   // experimento (Windows em AEHD): sem o bit de hipervisor
                     else
                     b.putInt(o + 20, b.getInt(o + 20) | (1 << 31));
                     if (!"1".equals(System.getenv("YVM_XSAVE"))) b.putInt(o + 20, b.getInt(o + 20) & ~((1 << 26) | (1 << 27) | (1 << 28)));
@@ -69129,10 +69148,17 @@ class Vm{
         int bcd(int x) { return ((x / 10) << 4) | (x % 10); }
 
         // Linux e Android leem o relogio da placa como UTC; o Windows, como hora local. YVM_RTC=utc|local forca
-        final boolean rtcUtc = System.getenv("YVM_RTC") != null ? "utc".equals(System.getenv("YVM_RTC")) : "ubuntu".equals(profile) || "alpine".equals(profile) || "android".equals(profile);
+        // No multi: UTC ate o msrbp achar o kernel do Windows (guestOs = "windows"); dai em diante, hora local
+        final boolean rtcUtc0 = System.getenv("YVM_RTC") != null ? "utc".equals(System.getenv("YVM_RTC")) : "ubuntu".equals(profile) || "alpine".equals(profile) || "android".equals(profile);
+        final boolean rtcDyn = System.getenv("YVM_RTC") == null && multi();
 
         int cmosRead() {
             int i = cmosIdx & 0x7f;
+            final boolean rtcUtc = rtcDyn ? !"windows".equals(guestOs) : rtcUtc0;
+            if (rtcDyn && i == 4) {
+                rtcN++; rtcLast = System.nanoTime();
+                if (!rtcAfter && "windows".equals(guestOs)) { rtcAfter = true; if (verbose) System.err.println("[rtc] 1a leitura da hora depois de reconhecer o Windows: " + (rtcLast - guestT) / 1000000 + " ms depois"); }
+            }
             java.time.LocalDateTime t = java.time.LocalDateTime.now(rtcUtc ? java.time.ZoneOffset.UTC : java.time.ZoneId.systemDefault());
             switch (i) {
                 case 0: return bcd(t.getSecond());
@@ -69934,8 +69960,9 @@ class Vm{
                 if (vram == 0) throw new RuntimeException("sem memoria para a VRAM");
                 // virtio-vga: padrao no perfil -ubuntu (a tela acompanha a janela em X11 e Wayland); YVM_VGPU=0 desliga, =1 liga em qualquer perfil
                 String ge = System.getenv("YVM_VGPU");
-                vgpu = with3D || "1".equals(ge) || (!"0".equals(ge) && ("ubuntu".equals(profile) || "android".equals(profile) || ("windows".equals(profile) && !tcg)));
-                if ("windows".equals(profile)) { gW = 1280; gH = 800; }
+                if (multi()) { guestOs = null; rtcN = 0; rtcLast = 0; }   // nova partida/reset: o sistema pode ser outro
+                vgpu = with3D || "1".equals(ge) || (!"0".equals(ge) && ("ubuntu".equals(profile) || "android".equals(profile) || (("windows".equals(profile) || multi()) && !tcg)));
+                if ("windows".equals(profile) || multi()) { gW = 1280; gH = 800; }
                 if ("android".equals(profile)) { int[] z = androidSize(); gW = z[0]; gH = z[1]; }
                 bar2Size = vgpu ? 0x8000 : 4096;
                 dev = vgpu ? new PciDev(0x1AF4, 0x1050, 0x030000, 1, 0) : new PciDev(0x1234, 0x1111, 0x030000, 2, 0);
@@ -69954,15 +69981,15 @@ class Vm{
                     }
                     le(c).putInt(0x50 + 16, 4);
                     dev.roLo = 0x40; dev.roHi = 0x84;
-                    if (!tcg && "windows".equals(profile)) {   // MSI-X (3 vetores): o driver do Windows exige; tabela em BAR2+0x5000, pendentes em BAR2+0x6000
+                    if (!tcg && ("windows".equals(profile) || multi())) {   // MSI-X (3 vetores): o driver do Windows exige; tabela em BAR2+0x5000, pendentes em BAR2+0x6000
                         c[0x75] = (byte) 0x84;
                         c[0x84] = 0x11; c[0x86] = 2;
                         le(c).putInt(0x88, 0x5000 | 2); le(c).putInt(0x8C, 0x6000 | 2);
                         dev.msixCap = 0x84; dev.roHi = 0x90;
                         for (int k = 0; k < 3; k++) gMt[k * 4 + 3] = 1;
                     }
-                    String g3e = System.getenv("YVM_VIRGL");   // 3D: padrao no perfil -android (sem ele o Android nao desenha); =1 ou -3D liga em outro perfil, =0 desliga (-3D vence)
-                    if (with3D || "1".equals(g3e) || (!"0".equals(g3e) && "android".equals(profile))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
+                    String g3e = System.getenv("YVM_VIRGL");   // 3D: padrao nos perfis -android (sem ele o Android nao desenha) e -ubuntu; =1 ou -3D liga em outro perfil, =0 desliga (-3D vence)
+                    if (!no3D && (with3D || "1".equals(g3e) || (!"0".equals(g3e) && ("android".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || multi())))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
                         boolean again = glEx != null;      // reset: o renderizador ja existe
                         if (!again) glEx = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-gl"); th.setDaemon(true); return th; });
                         int r3 = g3(() -> { glLoad(); int e = glInit(); if (e == 0 && again) glReset(); return e; });   // solta o que sobrou da partida anterior
@@ -69970,8 +69997,8 @@ class Vm{
                         g3d = true;
                         System.err.println("[vgpu] 3D ligado: " + g3(() -> glInfo()));
                     }
-                    // Vulkan do convidado (Venus): so quando pedido (venusWanted: -vulkan ou YVM_VENUS=1); precisa do 3D e do AEHD (memoria do host dentro do convidado).
-                    // Se o host nao tiver Vulkan, o pedido vira erro
+                    // Vulkan do convidado (Venus): padrao no -android e no -ubuntu (venusWanted); precisa do 3D e do AEHD (memoria do host dentro do convidado).
+                    // Se o host nao tiver Vulkan, o padrao segue sem ele (so OpenGL); pedido com -vulkan ou YVM_VENUS=1 vira erro
                     boolean vkOn = false;
                     if (withVk && tcg) System.out.println("[yvm] -vulkan sem efeito: precisa do acelerador aehd");
                     if (g3d && !tcg && venusWanted()) {
@@ -70956,7 +70983,9 @@ class Vm{
                         final byte[] nm = java.util.Arrays.copyOfRange(c, 32, 96);
                         int r = g3(() -> glCtxCreate(ctx, nm, nlen));
                         if (r != 0) rt = 0x1200;
-                        if (verbose) System.err.println("[vgpu] 3D: contexto " + ctx + " (" + new String(nm, 0, Math.max(0, Math.min(64, nlen)), java.nio.charset.StandardCharsets.ISO_8859_1).trim() + ") -> " + r);
+                        String cn = new String(nm, 0, Math.max(0, Math.min(64, nlen)), java.nio.charset.StandardCharsets.ISO_8859_1).trim();
+                        if (cn.equals("surfaceflinger") || cn.equals("RenderEngine") || cn.startsWith("pc-") || cn.startsWith("android.")) guestIs("android");   // perfil multi: contextos que so o Android cria
+                        if (verbose) System.err.println("[vgpu] 3D: contexto " + ctx + " (" + cn + ") -> " + r);
                         break;
                     }
                     case 0x201: g3(() -> { glCtxDestroy(ctx); return 0; }); break;
@@ -71038,7 +71067,7 @@ class Vm{
                 if (!vgpu) return false;
                 w = Math.max(640, Math.min(4096, w & ~1));
                 h = Math.max(480, Math.min(2160, h));
-                if ("android".equals(profile)) return gpuReplug(w & ~7, h);   // o Android arredonda a largura para multiplo de 8
+                if (prof("android")) return gpuReplug(w & ~7, h);   // o Android arredonda a largura para multiplo de 8
                 synchronized (gl) {
                     gW = w; gH = h;
                     if ((gStatus & 4) == 0) return false;
@@ -73862,7 +73891,7 @@ class Vm{
             if (nets.size() == 1) addNic(slot++, nets.get(0));
             // area de transferencia (spice-vdagent): perfis -alpine, -ubuntu e -windows por padrao; YVM_VSERIAL=0 desliga, =1 liga em qualquer perfil. Sempre o ultimo slot (nao muda os outros)
             String vs = System.getenv("YVM_VSERIAL");
-            if ("1".equals(vs) || (!"0".equals(vs) && ("alpine".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || "android".equals(profile)))) vser = new VirtioSerial(slot++);
+            if ("1".equals(vs) || (!"0".equals(vs) && ("alpine".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || "android".equals(profile) || multi()))) vser = new VirtioSerial(slot++);
             // som (Intel HDA): em todos os perfis (YVM_SOM=0 = sem placa). Depois do virtio-serial (nao muda os outros slots)
             if (withSnd) hda = new Hda(slot++);
             // VM sem controlador AHCI (disco pv, sem -iso): leitor de CD vazio num AHCI proprio, no ULTIMO slot (nao muda os outros)
@@ -74248,7 +74277,7 @@ class Vm{
         // Breakpoint de HARDWARE do convidado (SET_GUEST_DEBUG 0x9b) no rdmsr da rotina de leitura de MSR do kernel do Windows
         // (8B CA 0F 32 48 C1 E2 20 48 0B C2 C3 = mov ecx,edx; rdmsr; shl rdx,32; or rax,rdx; ret). Na saida DEBUG (4) o Vm devolve
         // os valores que o TCG devolve e pula a instrucao; os outros MSRs seguem no driver (RF). Nao altera codigo/memoria do convidado nem o driver.
-        final boolean MSRBP = System.getenv("YVM_MSRBP") != null ? "1".equals(System.getenv("YVM_MSRBP")) : "windows".equals(profile);   // padrao no perfil -windows
+        final boolean MSRBP = System.getenv("YVM_MSRBP") != null ? "1".equals(System.getenv("YVM_MSRBP")) : "windows".equals(profile) || multi();   // padrao no perfil -windows (e no multi, ate saber que nao e Windows)
         final boolean mbLog = System.getenv("YVM_MSRBP") != null;      // detalhes so quando pedido pela env
         void mbP(String s) { if (mbLog || s.contains("falhou") || s.contains("BUGCHECK")) System.err.println(s); }
         final long[] mbVa = new long[4];
@@ -74256,6 +74285,7 @@ class Vm{
         volatile boolean mbOff, mbStepMode = "1".equals(System.getenv("YVM_MSRBP_STEP"));
         final boolean[] mbSet = new boolean[64], mbStepping = new boolean[64];
         long mbNext, mbTries, mbSameRsp, mbSameN, mbT0;
+        int mbLinux;                            // perfil multi: vezes seguidas em que o kernel Linux apareceu mapeado
         volatile long mbHit, mbEmu, mbOdd;
         final java.util.TreeMap<Long, long[]> mbSeen = new java.util.TreeMap<>();
 
@@ -74288,7 +74318,17 @@ class Vm{
             long h4 = hva((s.getLong(240) & M) + 0x1F0 * 8, 8);
             if (h4 == 0) return;
             long e4 = u.getLong(h4);
-            if ((e4 & 1) == 0) return;
+            if ((e4 & 1) == 0) {
+                // perfil multi: sem a faixa do kernel do Windows mas com o kernel Linux mapeado (PML4[511] -> PDPT[510] = ffffffff80000000):
+                // nao e Windows; para de procurar (e de acordar a vCPU a cada 1 ms)
+                if (multi()) {
+                    long hL = hva((s.getLong(240) & M) + 511 * 8, 8);
+                    long eL = hL == 0 ? 0 : u.getLong(hL);
+                    long hK = (eL & 1) == 0 ? 0 : hva((eL & M) + 510 * 8, 8);
+                    if (hK != 0 && (u.getLong(hK) & 1) != 0) { if (++mbLinux >= 5) { mbOff = true; guestIs("ubuntu"); } } else mbLinux = 0;
+                }
+                return;
+            }
             mbTries++;
             mbInl.clear(); mbWrC = 0; mbWrF = 0;
             long t0 = System.nanoTime(), pages = 0;
@@ -74339,6 +74379,7 @@ class Vm{
                     if (kb != 0) { mbBug = kb; mbVa[n++] = kb; }
                 } catch (Throwable t) { mbP("[msrbp] exportacao falhou: " + t); }
                 mbN = n;
+                guestIs("windows");
             }
         }
 
@@ -74851,9 +74892,9 @@ class Vm{
         s.cd = p != null && p.cdAhci != null;
         s.tools = toolsHas();
         s.busy = toolsBusy;
-        s.abs = p != null && p.vinp != null && p.vinp.ready();
+        s.abs = p != null && p.vinp != null && p.vinp.ready() && !prof("android");
         s.iso = cdPath;
-        s.prof = profile == null ? "" : profile;
+        s.prof = profile == null ? "" : multi() && guestOs != null ? guestOs : profile;
         synchronized (hotDisks) { s.hds = new String[hotDisks.size()]; for (int i = 0; i < s.hds.length; i++) s.hds[i] = (String) hotDisks.get(i)[0]; }
         return s;
     }
@@ -74918,7 +74959,7 @@ class Vm{
         void key(int vk, int loc, boolean down) { Pc p = ph[0]; if (p != null) p.keyEvent(vk, loc, down); }
         void mouse(int dx, int dy, int dz, int buttons) { Pc p = ph[0]; if (p != null) p.mouseEvent(dx, dy, dz, buttons); }
         void mouseAbs(int x, int y, int dz, int buttons) { Pc p = ph[0]; if (p != null && p.vinp != null) p.vinp.event(x, y, dz, buttons); }
-        boolean abs() { Pc p = ph[0]; return p != null && p.vinp != null && p.vinp.ready(); }
+        boolean abs() { Pc p = ph[0]; return p != null && p.vinp != null && p.vinp.ready() && !prof("android"); }   // Android: o tablet vira tela de toque (sem cursor); la vale o mouse comum
         boolean resize(int w, int h) { return telaResize(ph[0], w, h); }
         void cmd(String c, String arg) { telaCmd(ph, c, arg, msg); }
         void clip() { Pc p = ph[0]; if (p != null && p.vser != null) p.vser.hostClip(); }
@@ -76058,6 +76099,23 @@ class Vm{
     }
 
     String profile;       // perfil ativo (null = comando boot de desenvolvimento)
+    // Perfil "generics" (y vm sem perfil): UMA maquina que serve aos 4 sistemas (disco com varios sistemas e menu de boot). O que precisa ser
+    // diferente por sistema e decidido com o convidado ja rodando: guestOs = "windows" (rotina do kernel achada pelo msrbp), "ubuntu"
+    // (kernel Linux mapeado) ou "android" (contexto 3D do Android). Volta a null a cada partida/reset. prof("x") = perfil x, fixo ou descoberto
+    volatile String guestOs;
+    volatile long rtcN, rtcLast, guestT;     // leituras da hora do relogio da placa (quantas, quando a ultima) e quando o sistema foi reconhecido
+    volatile boolean rtcAfter;
+    boolean multi() { return "generics".equals(profile); }
+    boolean prof(String x) { return x.equals(profile) || (multi() && x.equals(guestOs)); }
+    void guestIs(String os) {
+        if (!multi() || os.equals(guestOs)) return;
+        if ("android".equals(guestOs) && os.equals("ubuntu")) return;   // Android tambem e Linux: nao rebaixa
+        guestOs = os;
+        long n = rtcN, ago = rtcLast == 0 ? -1 : (System.nanoTime() - rtcLast) / 1000000;
+        guestT = System.nanoTime(); rtcAfter = false;
+        // o relogio so muda de UTC para hora local quando o Windows e reconhecido: mostra a folga (leituras da hora feitas antes disso)
+        System.out.println("[yvm] sistema do convidado: " + (os.equals("ubuntu") ? "linux" : os) + (os.equals("windows") ? " (relogio passa a hora local; a hora ja tinha sido lida " + n + " vezes" + (ago >= 0 ? ", a ultima ha " + ago + " ms" : "") + ")" : ""));
+    }
 
     // -ubuntu / -alpine [-iso a.iso] [-disco b.vhdx]... [-cpu N] [-ram X] [-snapshot] [-fwd H:V] [-v]
     void profileCmd(String[] a) throws Exception {
@@ -76065,7 +76123,7 @@ class Vm{
         // recusa o que nao conhece: uma opcao digitada errado ou um pedaco solto (ex.: lixo depois do ^ no cmd) era ignorado calado e a VM subia diferente do pedido
         {
             java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest");
-            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-comSom", "-comMic", "-3D", "-vulkan", "-nogui", "-v", "-nat-v");
+            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-comSom", "-comMic", "-3D", "-vulkan", "-sem3D", "-semVulkan", "-nogui", "-v", "-nat-v");
             for (int i = 1; i < a.length; i++) {
                 String x = a[i];
                 if (com.contains(x)) { if (i + 1 >= a.length) throw new RuntimeException("falta o valor de " + x); i++; }
@@ -76080,14 +76138,15 @@ class Vm{
         b.add("boot");
         for (int i = 1; i < a.length; i++) b.add(a[i]);
         java.util.function.BiConsumer<String, String> def = (k, v) -> { if (!b.contains(k)) { b.add(k); b.add(v); } };
-        def.accept("-cpu", "2");
-        def.accept("-ram", p.equals("alpine") ? "2G" : "4G");
-        def.accept("-ctl", win || andr ? "ahci" : "virtio");
+        def.accept("-cpu", String.valueOf(Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()))));   // padrao 4 (menos se o host tiver menos)
+        def.accept("-ram", "5G");
+        boolean mul = p.equals("generics");      // maquina unica: disco AHCI e rede e1000 (os 4 sistemas conhecem), cabo de rede ligado
+        def.accept("-ctl", win || andr || mul ? "ahci" : "virtio");
         // -windows: a placa de rede existe sempre (o botao de rede da janela liga o cabo a qualquer momento); sem -comRede o cabo nasce desligado.
         // `-net none` tira a placa. YVM_WINNET=0 = como antes (sem -comRede nao ha placa).
         boolean winNet = !"0".equals(System.getenv("YVM_WINNET"));
         // placa padrao do -windows = e1000 (o Windows ja traz o driver: rede sem instalar nada); `-net pv` = a paravirtual (mais rapida, pede driver)
-        def.accept("-net", andr ? "e1000" : win ? (hasArg(a, "-comRede") || winNet ? "e1000" : "none") : "virtio");
+        def.accept("-net", andr || mul ? "e1000" : win ? (hasArg(a, "-comRede") || winNet ? "e1000" : "none") : "virtio");
         if (win && winNet && !hasArg(a, "-comRede") && !hasArg(a, "-tap") && !hasArg(a, "-bridge") && !hasArg(a, "-net")) netLink = false;
         if (win && !netLink) System.out.println("[yvm] subiu SEM rede (cabo desligado). Para subir com rede use -comRede, ou ligue pelo botao de rede da janela");
         if (!hasArg(a, "-v")) System.out.println("[yvm] use -v para ver os parametros internos");
@@ -76414,7 +76473,8 @@ class Vm{
     volatile java.awt.Frame winFr;
     boolean withSnd;            // VM com a placa de som (padrao: sim; YVM_SOM=0 = sem)
     boolean withVk;             // -vulkan: Vulkan do convidado (venus) em qualquer perfil, liga tambem o 3D; no -android ja e o padrao
-    boolean with3D;             // -3D: video 3D (virgl) em qualquer perfil; no -android ja e o padrao
+    boolean with3D;             // -3D: video 3D (virgl) em qualquer perfil; no -android e no -ubuntu ja e o padrao
+    boolean no3D, noVk;         // -sem3D / -semVulkan: desligam mesmo onde e padrao (-sem3D desliga tambem o Vulkan)
     boolean withMic;            // a placa de som tem microfone (padrao: sim; YVM_MIC=0 = sem, codec antigo)
     volatile boolean noGui, ctlWin, winMade;   // noGui = iniciou sem janela; ctlWin = pode ter janela; winMade = janela ja criada pelo "gui PID"
     volatile Pc[] winPh;
@@ -76732,6 +76792,11 @@ class Vm{
         withMic = !"0".equals(System.getenv("YVM_MIC"));
         withVk = hasArg(a, "-vulkan");
         with3D = hasArg(a, "-3D") || withVk;   // o Vulkan precisa do 3D
+        no3D = hasArg(a, "-sem3D");            // desliga o 3D (e o Vulkan, que depende dele) mesmo onde e padrao
+        noVk = hasArg(a, "-semVulkan") || no3D;
+        if (no3D && with3D) throw new RuntimeException("-sem3D nao combina com -3D nem com -vulkan");
+        if (hasArg(a, "-semVulkan") && withVk) throw new RuntimeException("-semVulkan nao combina com -vulkan");
+        if (no3D && "android".equals(profile)) System.out.println("[yvm] aviso: -sem3D no Android: sem o 3D o Android pode nao desenhar a tela");
         micMute = !hasArg(a, "-comMic");       // nasce mudo; o botao do microfone da janela liga
         if (!micMute && !(withSnd && withMic)) System.out.println("[yvm] -comMic sem efeito: YVM_SOM=0 ou YVM_MIC=0 tira o microfone");
         sndMute = !hasArg(a, "-comSom") && !"1".equals(System.getenv("YVM_SOM"));   // nasce calada; o botao de som da janela liga
@@ -79049,7 +79114,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     final String TOOLS_APT = "sudo apt update && sudo apt install -y spice-vdagent";   // sem o update o apt da 404 em imagem com indice velho
     volatile boolean toolsBusy;
 
-    boolean toolsHas() { return "windows".equals(profile) || "ubuntu".equals(profile); }
+    boolean toolsHas() { return prof("windows") || prof("ubuntu"); }
 
     boolean toolsOk(byte[] b) throws Exception { return hex(java.security.MessageDigest.getInstance("SHA-256").digest(b)).equalsIgnoreCase(TOOLS_SHA); }
 
@@ -79161,11 +79226,11 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     // devolve o texto para o usuario; erro = RuntimeException
     String toolsRun(Pc pc) throws Exception {
         if (pc == null) throw new RuntimeException("VM ainda nao esta pronta");
-        if ("ubuntu".equals(profile)) {
+        if (prof("ubuntu")) {
             for (char c : (TOOLS_APT + "\n").toCharArray()) typeChar(pc, c);
             return "comando digitado no convidado: " + TOOLS_APT;
         }
-        if (!"windows".equals(profile)) throw new RuntimeException("so nos perfis -windows e -ubuntu");
+        if (!prof("windows")) throw new RuntimeException("so nos perfis -windows e -ubuntu");
         if (pc.cdAhci == null) throw new RuntimeException("VM sem leitor de CD");
         byte[] exe = toolsExe();
         String[] nm = {"INSTALAR.CMD", "VGPUSRV.EXE", "VIOGPUAP.EXE", "VMAGENT.EXE", "WINTOOLS.EXE"};
@@ -79582,7 +79647,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
     }
 
     // @@BLOBS-BEGIN (gerado por tools\gen-blobs.ps1 - nao editar)
-    final String CACHE_SHA = "6d10cc75fbaa3ff12dbfc840e532000e909a442786687e3983f8be4613dded9b";   // SHA-256 do VmCache.java (sem os CR)
+    final String CACHE_SHA = "dd3be2665e1e4eedbeb00dad20531ab3402e36e64fbcc3a1035f9a778dfeec5a";   // SHA-256 do VmCache.java (sem os CR)
     String blobSha(String n) {
         switch (n) {
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
@@ -79595,7 +79660,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "smbios-anchor.bin": return "d939344cae670232074e310e68396ecbe4407b4a52c20911fe9316508186daf2";
             case "vgpusrv.exe": return "e624e278e04e0252d30fea865acb99262cd94c460e94516f2f92283172b90037";
             case "viogpuap.exe": return "fd26fddc72446795acfe39f00dfb8f7d986a8bc7fe2994e37de083cccf0b128b";
-            case "yvmgl.dll": return "fabdfee7045064df8ba0afb08e1635369ace635d171cc951b2b87fed48341a48";
+            case "yvmgl.dll": return "88f2f42b57fa815e405fa9f8346a6b5010e283088ab3268fcaaf5c33b26ea748";
             case "libvirglrenderer-1.dll": return "92d4266b479b4eaf91b518d01533d49efe1bee8c00bc515d16b7e34e406c7322";
             case "libepoxy-0.dll": return "dc4055b53d0d6507740e9f3be18c9f2b1318faa531b9b2913eef3c5332fffedc";
             case "libgcc_s_seh-1.dll": return "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd";
@@ -80623,7 +80688,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     // YVM_GLREAD=0/1/2/3 fixa o modo
                     if (g_rmode < 0) {
                         const char *e = getenv("YVM_GLREAD");
-                        g_rmode = e && *e >= '0' && *e <= '3' ? *e - '0' : 0;
+                        // padrao = 3: medido numa RTX 3060 (27/12), com o Vulkan oferecido ao convidado a leitura feita no contexto do virgl (modos
+                        // 0, 1 e 2) levava ~330 ms por quadro e a VM inteira ficava lenta; no contexto proprio leva ~4 ms. Na Intel tanto faz
+                        g_rmode = e && *e >= '0' && *e <= '3' ? *e - '0' : 3;
                         g_rfix = e && *e ? 1 : 0;
                     }
                     glFinish();
