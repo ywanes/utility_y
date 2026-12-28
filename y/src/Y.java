@@ -60338,6 +60338,11 @@ class Vm{
                                  -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
                 -comSom          ja nasce com o som ligado (vale em todos os perfis).
                                  Sem -comSom a placa de som existe, mas calada: o botao de som da janela liga a qualquer momento.
+                -adguard         o DNS do convidado passa pelo AdGuard (dns.adguard.com: bloqueia anuncios e rastreadores). So na rede NAT.
+                                 O botao do escudo na janela liga e desliga a qualquer momento. Se o AdGuard nao responder, vale o DNS do host.
+                REC / PLAY       botoes da janela: o REC grava cliques, arrastos, roda e teclado num roteiro de texto em c:\\config\\yvm\\scripts
+                                 (clique de novo para salvar); o PLAY mostra os roteiros e toca o escolhido (tocando, o clique para).
+                                 No arquivo, editavel: "velocidade 2" (2 = duas vezes mais rapido) e "repetir 10" (0 = sem parar).
                 -comMic          ja nasce com o microfone ligado (o microfone padrao do host; vale em todos os perfis). Ver SOM.
                                  Sem -comMic o microfone existe, mas mudo: o botao do microfone da janela liga a qualquer momento.
                 -3D              liga o video 3D (virgl, usa a placa de video do host; vale em todos os perfis). No -android, no -ubuntu e no -windows ja vem ligado.
@@ -60382,7 +60387,7 @@ class Vm{
                 Clique na tela captura o mouse; Ctrl+Alt libera. Com o mouse capturado a tecla Windows vai para o convidado.
                 O ponteiro e um tablet virtio-input (posicao absoluta): o cursor do convidado vai para o ponto clicado e, capturado,
                 nao sai da tela da VM. Linux e Android ja tem o driver; no Windows ele vem no instalador de tools (vioinput). Sem o
-                driver vale o mouse comum (o cursor segue de onde estava). Variavel YVM_TABLET=0 tira o tablet. No -android o tablet vem desligado (YVM_TABLET=1 liga).
+                driver vale o mouse comum (o cursor segue de onde estava). Variavel YVM_TABLET=0 tira o tablet. No Android o tablet e tela de toque: so vale durante o REC.
                 Botao de energia = desligar limpo (ACPI). X = desliga na hora (como puxar a tomada).
                 Botao do olho = esconde a janela (a VM continua; volta com: y vm gui PID).
                 Botao da rede = tira/poe o cabo de rede do convidado (riscado = cabo fora; apagado = VM sem placa de rede).
@@ -74136,10 +74141,10 @@ class Vm{
                 a2.attach(0, null, true);
                 a2.start();
             }
-            // tablet virtio-input (ponteiro absoluto): em todos os perfis menos o android; YVM_TABLET=0 = sem ele, =1 = com ele tambem no android.
+            // tablet virtio-input (ponteiro absoluto): em todos os perfis; YVM_TABLET=0 = sem ele.
             // Android trata o tablet como tela de toque e nao desenha cursor: la vale o mouse comum. Slot depois de todos (nao muda os outros)
             String tbe = System.getenv("YVM_TABLET");
-            if ("1".equals(tbe) || (!"0".equals(tbe) && !"android".equals(profile))) vinp = new VirtioInput(slot++);
+            if (!"0".equals(tbe)) vinp = new VirtioInput(slot++);      // no -android a placa existe (como no generics) mas a janela so a usa durante o REC: ver abs()
             // discos extras postos a quente antes de um reset: voltam nas mesmas portas
             if (cdAhci != null) synchronized (hotDisks) {
                 for (Object[] h : hotDisks) { int hp = (Integer) h[2]; if (!cdAhci.present[hp]) { cdAhci.attach(hp, (Blk) h[1], false); cdAhci.hot[hp] = true; } }
@@ -75085,17 +75090,19 @@ class Vm{
     // ---- a VM vista pela janela: na propria VM (TelaLocal) ou pelo pipe, na sessao de outro usuario (TelaPipe) ----
     // estado mostrado na barra; vai como 1 linha chave=valor pelo pipe
     class TelaSt {
-        boolean net, link, snd, mute, mic, micMute, cd, tools, busy, rz, abs;   // abs = tablet ligado pelo convidado; rz = o convidado aceita trocar de resolucao
+        boolean net, link, snd, mute, mic, micMute, cd, tools, busy, rz, abs, nat, adg, rec, play;   // rec = gravando o roteiro; play = tocando um   // abs = tablet ligado pelo convidado; rz = o convidado aceita trocar de resolucao
         String iso, prof = "";
         String[] hds = {};
+        String[] scr = {};      // roteiros gravados em SCRDIR (nomes de arquivo)
         String text() {
-            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tmic=" + mic + "\tmicmute=" + micMute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz + "\tabs=" + abs
+            return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tmic=" + mic + "\tmicmute=" + micMute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz + "\tabs=" + abs + "\tnat=" + nat + "\tadg=" + adg + "\trec=" + rec + "\tplay=" + play + "\tscr=" + String.join("|", scr)
                 + "\tiso=" + (iso == null ? "" : iso) + "\tprof=" + prof + "\thds=" + String.join("|", hds);
         }
         TelaSt from(String s) {
             java.util.HashMap<String, String> m = ctlMap(s);
             java.util.function.Predicate<String> b = k -> "true".equals(m.get(k));
-            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); mic = b.test("mic"); micMute = b.test("micmute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz"); abs = b.test("abs");
+            net = b.test("net"); link = b.test("link"); snd = b.test("snd"); mute = b.test("mute"); mic = b.test("mic"); micMute = b.test("micmute"); cd = b.test("cd"); tools = b.test("tools"); busy = b.test("busy"); rz = b.test("rz"); abs = b.test("abs"); nat = b.test("nat"); adg = b.test("adg"); rec = b.test("rec"); play = b.test("play");
+            scr = m.getOrDefault("scr", "").isEmpty() ? new String[0] : m.get("scr").split("\\|");
             iso = m.getOrDefault("iso", "").isEmpty() ? null : m.get("iso");
             prof = m.getOrDefault("prof", "");
             hds = m.getOrDefault("hds", "").isEmpty() ? new String[0] : m.get("hds").split("\\|");
@@ -75125,6 +75132,11 @@ class Vm{
         TelaSt s = new TelaSt();
         s.net = !nets().isEmpty();
         s.link = netLink;
+        s.nat = nat != null && !netModel.equals("none");
+        s.adg = adguard;
+        s.rec = recL != null;
+        s.play = playTh != null;
+        s.scr = scrList();
         s.snd = p != null && p.hda != null;
         s.mute = sndMute;
         s.mic = s.snd && p.hda.mic;
@@ -75132,7 +75144,7 @@ class Vm{
         s.cd = p != null && p.cdAhci != null;
         s.tools = toolsHas();
         s.busy = toolsBusy;
-        s.abs = p != null && p.vinp != null && p.vinp.ready() && !prof("android");
+        s.abs = p != null && p.vinp != null && p.vinp.ready() && (!prof("android") || recL != null);
         s.iso = cdPath;
         s.prof = profile == null ? "" : multi() && guestOs != null ? guestOs : profile;
         synchronized (hotDisks) { s.hds = new String[hotDisks.size()]; for (int i = 0; i < s.hds.length; i++) s.hds[i] = (String) hotDisks.get(i)[0]; }
@@ -75159,6 +75171,9 @@ class Vm{
             }
             case "fechar": winDone = true; if (p != null) p.stop("janela fechada"); return;      // X da janela
             case "cabo": netCable(p, !netLink); return;
+            case "adguard": adgSet(!adguard); return;
+            case "rec": recToggle(); return;
+            case "play": playGo(ph, arg); return;
             case "som": if (p != null && p.hda != null) { sndMute = !sndMute; System.out.println("[yvm] som " + (sndMute ? "calado" : "ligado")); } return;
             case "mic": if (p != null && p.hda != null && p.hda.mic) { micMute = !micMute; System.out.println("[yvm] microfone " + (micMute ? "mudo" : "ligado")); } return;
             case "cad": {
@@ -75196,10 +75211,10 @@ class Vm{
         long pid() { return ProcessHandle.current().pid(); }
         TelaSt st() { return telaSt(ph[0]); }
         java.awt.image.BufferedImage grab(java.awt.image.BufferedImage old) { Pc p = ph[0]; return p == null ? null : p.grab(old); }
-        void key(int vk, int loc, boolean down) { Pc p = ph[0]; if (p != null) p.keyEvent(vk, loc, down); }
+        void key(int vk, int loc, boolean down) { Pc p = ph[0]; recKey(vk, loc, down); if (p != null) p.keyEvent(vk, loc, down); }
         void mouse(int dx, int dy, int dz, int buttons) { Pc p = ph[0]; if (p != null) p.mouseEvent(dx, dy, dz, buttons); }
-        void mouseAbs(int x, int y, int dz, int buttons) { Pc p = ph[0]; if (p != null && p.vinp != null) p.vinp.event(x, y, dz, buttons); }
-        boolean abs() { Pc p = ph[0]; return p != null && p.vinp != null && p.vinp.ready() && !prof("android"); }   // Android: o tablet vira tela de toque (sem cursor); la vale o mouse comum
+        void mouseAbs(int x, int y, int dz, int buttons) { Pc p = ph[0]; recAbs(x, y, dz, buttons); if (p != null && p.vinp != null) p.vinp.event(x, y, dz, buttons); }
+        boolean abs() { Pc p = ph[0]; return p != null && p.vinp != null && p.vinp.ready() && (!prof("android") || recL != null); }   // Android: o tablet vira tela de toque (sem cursor); la vale o mouse comum, menos durante o REC (toque no ponto clicado, com a seta desenhada pela janela)
         boolean resize(int w, int h) { return telaResize(ph[0], w, h); }
         void cmd(String c, String arg) { telaCmd(ph, c, arg, msg); }
         void clip() { Pc p = ph[0]; if (p != null && p.vser != null) p.vser.hostClip(); }
@@ -75328,11 +75343,12 @@ class Vm{
                     boolean dn = in.readBoolean();
                     long k = ((long) loc << 32) | (vk & 0xFFFFFFFFL);
                     if (dn) down.add(k); else down.remove(k);
+                    recKey(vk, loc, dn);
                     if (p != null) p.keyEvent(vk, loc, dn);
                     break;
                 }
                 case 2: { int dx = in.readInt(), dy = in.readInt(), dz = in.readInt(), b = in.readInt(); if (p != null) p.mouseEvent(dx, dy, dz, b); break; }
-                case 9: { int x = in.readInt(), y = in.readInt(), dz = in.readInt(), b = in.readInt(); if (p != null && p.vinp != null) p.vinp.event(x, y, dz, b); break; }
+                case 9: { int x = in.readInt(), y = in.readInt(), dz = in.readInt(), b = in.readInt(); recAbs(x, y, dz, b); if (p != null && p.vinp != null) p.vinp.event(x, y, dz, b); break; }
                 case 3: { int w = in.readInt(), hh = in.readInt(); rz = telaResize(p, w, hh); break; }
                 case 4: clipHost = txt(in); if (p != null && p.vser != null) p.vser.hostClip(); break;
                 case 5: {
@@ -75686,7 +75702,7 @@ class Vm{
             // 8 Ctrl+Alt+Del para o convidado (o host nao deixa a janela receber essa combinacao)
             // 9 som (liga/cala o som do convidado no host)
             // 10 microfone (mudo/ligado; nasce mudo sem -comMic)
-            final int[] role = own ? new int[]{3, 4, 9, 10, 5, 6, 7, 8, 0, 1, 2} : new int[]{0};
+            final int[] role = own ? new int[]{3, 4, 11, 9, 10, 5, 6, 7, 12, 13, 8, 0, 1, 2} : new int[]{0};
             final int BH = 30, BW = 46, nb = role.length;
             final int[] hov = {-1}, prs = {-1}, dr = new int[2];
             final boolean[] drag = {false};
@@ -75696,6 +75712,7 @@ class Vm{
                 final String[] I_OLHO = {"M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0", "M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6"};
                 final String[] I_REDE = {"M6 9a6 6 0 1 0 12 0a6 6 0 0 0 -12 0", "M12 3c1.333 .333 2 2.333 2 6s-.667 5.667 -2 6", "M12 3c-1.333 .333 -2 2.333 -2 6s.667 5.667 2 6",
                     "M6 9h12", "M3 20h7", "M14 20h7", "M10 20a2 2 0 1 0 4 0a2 2 0 0 0 -4 0", "M12 15v3"};
+                final String[] I_ADG = {"M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"}, I_ADGV = {"M9 12l2 2l4 -4"};
                 final String[] I_SOM = {"M15 8a5 5 0 0 1 0 8", "M17.7 5a9 9 0 0 1 0 14",
                     "M6 15h-2a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1h2l3.5 -4.5a.8 .8 0 0 1 1.5 .5v14a.8 .8 0 0 1 -1.5 .5l-3.5 -4.5"};
                 final String[] I_MIC = {"M9 5a3 3 0 0 1 6 0v5a3 3 0 0 1 -6 0z", "M5 10a7 7 0 0 0 14 0", "M8 21h8", "M12 17v4"};
@@ -75828,12 +75845,12 @@ class Vm{
                     boolean hasNet = ts.net, hasSnd = ts.snd, hasCd = ts.cd, netLink = ts.link, sndMute = ts.mute, hasMic = ts.mic, micMute = ts.micMute, toolsBusy = ts.busy;
                     String isoP = ts.iso, profile = ts.prof;
                     int nHot = ts.hds.length;
-                    // legenda (no lugar do titulo) so para energia e fechar; os outros botoes ficam sem legenda (pedido do usuario)
-                    String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? "Fechar (forca o desligamento)"
+                    // legenda (no lugar do titulo) so para energia, fechar e AdGuard ("dns.adguard.com", pedido do usuario); os outros botoes ficam sem legenda (pedido do usuario)
+                    String t = hov[0] == 0 ? "Desligar o convidado (Power Off)" : hov[0] == 2 ? "Fechar (forca o desligamento)" : hov[0] == 11 ? "dns.adguard.com"
                         : own ? fr.getTitle() : "";
                     g.setFont(new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 12));
                     java.awt.FontMetrics fm = g.getFontMetrics();
-                    g.setColor(new java.awt.Color(hov[0] == 0 || hov[0] == 2 ? 0xFFFFFF : 0xD0D0D0));
+                    g.setColor(new java.awt.Color(hov[0] == 0 || hov[0] == 2 || hov[0] == 11 ? 0xFFFFFF : 0xD0D0D0));
                     java.awt.Shape oc = g.getClip();
                     g.clipRect(0, 0, w - nb * BW - 6, h);
                     g.drawString(t, tx, (h + fm.getAscent() - fm.getDescent()) / 2);
@@ -75843,7 +75860,7 @@ class Vm{
                     for (int k = 0; k < nb; k++) {
                         int i = role[k];
                         int x = w - (nb - k) * BW, cx = x + BW / 2, cy = h / 2;
-                        boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 9 && !hasSnd) && !(i == 10 && !hasMic) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !ts.tools);
+                        boolean hv = hov[0] == i && !(i == 4 && !hasNet) && !(i == 11 && !ts.nat) && !(i == 9 && !hasSnd) && !(i == 10 && !hasMic) && !((i == 5 || i == 6) && !hasCd) && !(i == 7 && !ts.tools);
                         int bgc = hv ? (i == 2 ? 0xE81123 : 0x3F3F3F) : 0x2B2B2B;
                         if (hv) { g.setColor(new java.awt.Color(bgc)); g.fillRect(x, 0, BW, h); }
                         int cn = hv ? 0xFFFFFF : 0xEDEDED;
@@ -75882,6 +75899,28 @@ class Vm{
                         } else if (i == 4) {   // rede: globo no cabo; cabo cabo fora ou sem placa = bem apagado
                             g.setColor(new java.awt.Color(!hasNet || !netLink ? (hv ? 0xB4B4B4 : 0x909090) : cn));
                             ico(g, cx, cy, !hasNet || !netLink ? 1.2f : 2f, I_REDE);
+                        } else if (i == 12) {  // REC: gravando = bola vermelha cheia; parado = aro com ponto
+                            if (ts.rec) { g.setColor(new java.awt.Color(0xE81123)); g.fill(new java.awt.geom.Ellipse2D.Double(cx - 6.5, cy - 6.5, 13, 13)); }
+                            else {
+                                g.setColor(new java.awt.Color(cn));
+                                g.setStroke(new java.awt.BasicStroke(1.5f));
+                                g.draw(new java.awt.geom.Ellipse2D.Double(cx - 6.5, cy - 6.5, 13, 13));
+                                g.fill(new java.awt.geom.Ellipse2D.Double(cx - 3, cy - 3, 6, 6));
+                            }
+                        } else if (i == 13) {  // PLAY: triangulo; tocando = quadrado cheio (parar)
+                            g.setColor(new java.awt.Color(cn));
+                            if (ts.play) g.fill(new java.awt.geom.RoundRectangle2D.Double(cx - 5.5, cy - 5.5, 11, 11, 3, 3));
+                            else {
+                                java.awt.geom.Path2D.Double tr = new java.awt.geom.Path2D.Double();
+                                tr.moveTo(cx - 4.5, cy - 6.5); tr.lineTo(cx + 6.5, cy); tr.lineTo(cx - 4.5, cy + 6.5); tr.closePath();
+                                g.setStroke(new java.awt.BasicStroke(1.5f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                                g.draw(tr);
+                            }
+                        } else if (i == 11) {  // DNS AdGuard: escudo; ligado = traco cheio com o visto; desligado ou sem NAT = bem apagado
+                            boolean on = ts.nat && ts.adg;
+                            g.setColor(new java.awt.Color(!on ? (hv ? 0xB4B4B4 : 0x909090) : cn));
+                            ico(g, cx, cy, !on ? 1.2f : 2f, I_ADG);
+                            if (on) ico(g, cx, cy, 2f, I_ADGV);
                         } else {               // energia, minimizar, fechar
                             g.setColor(new java.awt.Color(cn));
                             ico(g, cx, cy, 2f, i == 0 ? I_POWER : i == 1 ? I_MIN : I_X);
@@ -75926,6 +75965,11 @@ class Vm{
             java.awt.event.MouseAdapter bm = new java.awt.event.MouseAdapter() {
                 int at(java.awt.event.MouseEvent e) { int k = nb - 1 - (bar.getWidth() - 1 - e.getX()) / BW; return e.getX() < bar.getWidth() && k >= 0 && e.getY() >= 0 && e.getY() < bar.getHeight() ? role[k] : -1; }
                 long hdT;      // hora em que a caixa do disco extra fechou (o clique que fecha nao reabre)
+                // PLAY: velocidade e vezes escolhidas na caixa (clique na linha troca; "do arquivo" = o que estiver escrito no roteiro)
+                final int[] PV = {0, 1, 2, 4, 8}, PR = {-1, 1, 2, 5, 10, 20, 50, 100, 0};
+                int pvI, prI;
+                String pvT() { return "Velocidade: " + (PV[pvI] == 0 ? "do arquivo" : PV[pvI] + "x"); }
+                String prT() { return "Vezes: " + (PR[prI] < 0 ? "do arquivo" : PR[prI] == 0 ? "sem parar" : String.valueOf(PR[prI])); }
                 void hv(int k) { if (hov[0] != k) { hov[0] = k; bar.repaint(); } }
                 public void mouseMoved(java.awt.event.MouseEvent e) { hv(at(e)); }
                 public void mouseExited(java.awt.event.MouseEvent e) { hv(-1); }
@@ -75947,21 +75991,34 @@ class Vm{
                         System.out.println("[yvm] janela escondida; para voltar: y vm gui " + tl.pid());
                         if (hide[0] != null) hide[0].run();
                     } else if (k == 4) { tl.cmd("cabo", ""); bar.repaint(); cv.requestFocus(); }
+                    else if (k == 11) { tl.cmd("adguard", ""); bar.repaint(); cv.requestFocus(); }
+                    else if (k == 12) { tl.cmd("rec", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 9) { tl.cmd("som", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 10) { tl.cmd("mic", ""); bar.repaint(); cv.requestFocus(); }
                     else if (k == 8) { cv.requestFocus(); tl.cmd("cad", ""); }
                     else if (k == 7) { tl.cmd("tools", ""); bar.repaint(); cv.requestFocus(); }
-                    else if (k == 6) {
+                    else if (k == 6 || k == 13) {
                         TelaSt s0 = tl.st();
-                        if (!s0.cd) return;
+                        final boolean pl = k == 13;      // PLAY: a mesma caixa, com os roteiros gravados
+                        if (pl && s0.play) { tl.cmd("play", ""); bar.repaint(); cv.requestFocus(); return; }
+                        if (!pl && !s0.cd) return;
                         hv(-1);
                         if (System.currentTimeMillis() - hdT < 300) return;      // o clique que fechou a caixa nao abre de novo
                         // caixa propria no estilo da barra (antes era o PopupMenu do Windows, branco). Linhas {texto, tipo, caminho}:
                         // tipo 0 = inserir, 1 = titulo dos inseridos (nao clica), 2 = remover o disco do caminho
                         final java.util.ArrayList<String[]> it = new java.util.ArrayList<>();
+                        // PLAY: 3 = tocar o roteiro, 4 = abrir a pasta dos roteiros
+                        if (pl) {
+                            it.add(new String[]{"Abrir a pasta dos roteiros", "4", null});
+                            it.add(new String[]{pvT(), "5", null});      // 5 = velocidade, 6 = vezes: o clique troca o valor e a caixa fica aberta
+                            it.add(new String[]{prT(), "6", null});
+                            it.add(new String[]{s0.scr.length > 0 ? "Tocar (clique no roteiro)" : "Nenhum roteiro gravado (use o REC)", "1", null});
+                            for (String sn : s0.scr) it.add(new String[]{sn, "3", sn});
+                        } else {
                         it.add(new String[]{"Inserir disco (.vhdx)...", "0", null});
                         if (s0.hds.length > 0) it.add(new String[]{"Inseridos (clique para remover)", "1", null});
                         for (String hp : s0.hds) it.add(new String[]{new java.io.File(hp).getName(), "2", hp});
+                        }
                         final java.awt.Font pf = new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 12), ps = new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 11);
                         final int RH = 26, HH = 22, PD = 4;
                         java.awt.FontMetrics pfm = bar.getFontMetrics(pf);
@@ -76001,6 +76058,9 @@ class Vm{
                                     g.setStroke(new java.awt.BasicStroke(1.5f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
                                     double ix = 18, iy = y + RH / 2.0;
                                     if ("0".equals(r[1])) { g.draw(new java.awt.geom.Line2D.Double(ix - 4.5, iy, ix + 4.5, iy)); g.draw(new java.awt.geom.Line2D.Double(ix, iy - 4.5, ix, iy + 4.5)); }
+                                    else if ("3".equals(r[1])) { java.awt.geom.Path2D.Double tr = new java.awt.geom.Path2D.Double(); tr.moveTo(ix - 3, iy - 4.5); tr.lineTo(ix + 4.5, iy); tr.lineTo(ix - 3, iy + 4.5); tr.closePath(); g.draw(tr); }
+                                    else if ("5".equals(r[1]) || "6".equals(r[1])) { g.draw(new java.awt.geom.Line2D.Double(ix - 3, iy - 4.5, ix + 2, iy)); g.draw(new java.awt.geom.Line2D.Double(ix + 2, iy, ix - 3, iy + 4.5)); }
+                                    else if ("4".equals(r[1])) { g.draw(new java.awt.geom.Rectangle2D.Double(ix - 5, iy - 3, 10, 7)); g.draw(new java.awt.geom.Line2D.Double(ix - 5, iy - 3, ix - 3, iy - 5)); g.draw(new java.awt.geom.Line2D.Double(ix - 3, iy - 5, ix, iy - 5)); g.draw(new java.awt.geom.Line2D.Double(ix, iy - 5, ix + 1.5, iy - 3)); }
                                     else { g.draw(new java.awt.geom.Line2D.Double(ix - 3.5, iy - 3.5, ix + 3.5, iy + 3.5)); g.draw(new java.awt.geom.Line2D.Double(ix + 3.5, iy - 3.5, ix - 3.5, iy + 3.5)); }
                                     g.setFont(pf);
                                     java.awt.FontMetrics f2 = g.getFontMetrics();
@@ -76051,13 +76111,17 @@ class Vm{
                                 int n = row(me);
                                 if (n < 0) return;
                                 String[] r = it.get(n);
+                                if ("5".equals(r[1])) { pvI = (pvI + 1) % PV.length; r[0] = pvT(); pw.repaint(); return; }
+                                if ("6".equals(r[1])) { prI = (prI + 1) % PR.length; r[0] = prT(); pw.repaint(); return; }
                                 shut.run();
                                 if ("0".equals(r[1])) {
                                     java.awt.FileDialog fd = new java.awt.FileDialog(fr, "Vm - escolher o disco extra", java.awt.FileDialog.LOAD);
                                     fd.setFile("*.vhdx");
                                     fd.setVisible(true);
                                     if (fd.getFile() != null) tl.cmd("hd", new java.io.File(fd.getDirectory(), fd.getFile()).getPath());
-                                } else tl.cmd("hdoff", r[2]);
+                                } else if ("3".equals(r[1])) tl.cmd("play", r[2] + "|" + (PV[pvI] == 0 ? "" : String.valueOf(PV[pvI])) + "|" + (PR[prI] < 0 ? "" : String.valueOf(PR[prI])));
+                                else if ("4".equals(r[1])) { try { new java.io.File(SCRDIR).mkdirs(); new ProcessBuilder("explorer.exe", SCRDIR).start(); } catch (Throwable t) { /* sem explorer */ } }
+                                else tl.cmd("hdoff", r[2]);
                                 bar.repaint(); cv.requestFocus();
                             }
                         };
@@ -76143,6 +76207,18 @@ class Vm{
             // mouse capturado com tablet: o ponteiro do host fica parado no meio da tela (como no mouse comum) e a posicao que vai ao convidado
             // e esta, somada dos deslocamentos e presa dentro da imagem. Prender o ponteiro do host na borda nao funciona por Area de Trabalho Remota.
             int vx, vy;
+            // Android durante o REC: o mouse do host fica solto e visivel, e o clique na tela e um toque naquele ponto (sem capturar; a seta
+            // desenhada pela janela sumia para o usuario). Fora do REC o Android segue com o mouse comum capturado
+            boolean toque() {
+                if (!tl.abs()) return false;
+                TelaSt s = tl.st();
+                if (s == null || !"android".equals(s.prof)) return false;
+                // o REC foi ligado com o mouse ainda preso (por Area de Trabalho Remota o ponteiro preso chega na barra): solta aqui,
+                // senao o cursor do host seguia escondido e o usuario tocava as cegas ("mouse sumiu")
+                if (cap[0]) { release.run(); btn[0] = 0; }
+                return true;
+            }
+            void toca(java.awt.event.MouseEvent e, int dz) { vx = e.getX(); vy = e.getY(); int[] a = absPos(); tl.mouseAbs(a[0], a[1], dz, btn[0]); }
             void move(java.awt.event.MouseEvent e) {
                 if (!cap[0]) return;
                 int cx = cv.getWidth() / 2, cy = cv.getHeight() / 2;
@@ -76165,6 +76241,7 @@ class Vm{
                 return z == 3 || z == 7 ? 0 : z;
             }
             public void mouseMoved(java.awt.event.MouseEvent e) {
+                toque();
                 if (!cap[0]) {
                     int z = zone(e);
                     int c = z == 1 ? java.awt.Cursor.W_RESIZE_CURSOR : z == 2 ? java.awt.Cursor.E_RESIZE_CURSOR : z == 4 ? java.awt.Cursor.S_RESIZE_CURSOR
@@ -76185,12 +76262,14 @@ class Vm{
                     fr.validate();
                     return;
                 }
+                if (btn[0] != 0 && toque()) { toca(e, 0); return; }
                 move(e);
             }
             public void mousePressed(java.awt.event.MouseEvent e) {
                 cv.requestFocusInWindow();
                 int z0 = e.getButton() == 1 ? zone(e) : 0;
                 if (z0 != 0) { rz = z0; rsx = e.getXOnScreen(); rsy = e.getYOnScreen(); rsb = fr.getBounds(); return; }
+                if (toque()) { int b = e.getButton(); btn[0] |= b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0; toca(e, 0); return; }
                 if (!cap[0]) {
                     cap[0] = true;
                     cv.setCursor(blank);
@@ -76217,13 +76296,15 @@ class Vm{
                     if (!"0".equals(System.getenv("YVM_WINRES"))) tl.resize(cv.getWidth(), cv.getHeight());
                     return;
                 }
-                if (!cap[0]) return;
+                if (!cap[0] && btn[0] != 0 && tl.abs()) { int b = e.getButton(); btn[0] &= ~(b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0); toca(e, 0); return; }   // fim do toque (vale mesmo se o REC acabou no meio)
+                if (!cap[0]) { btn[0] = 0; return; }
                 int b = e.getButton();
                 btn[0] &= ~(b == 1 ? 1 : b == 3 ? 2 : b == 2 ? 4 : 0);
                 if (tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], 0, btn[0]); return; }
                 tl.mouse(0, 0, 0, btn[0]);
             }
             public void mouseWheelMoved(java.awt.event.MouseWheelEvent e) {
+                if (toque()) { toca(e, e.getWheelRotation()); return; }
                 if (cap[0] && tl.abs()) { int[] a = absPos(); tl.mouseAbs(a[0], a[1], e.getWheelRotation(), btn[0]); }
                 else if (cap[0]) tl.mouse(0, 0, e.getWheelRotation(), btn[0]);
             }
@@ -76408,6 +76489,9 @@ class Vm{
         String bn = optArg(a, "-bridge");    // -bridge [NOME]: direto na placa de rede do host, pelo Npcap (sem NOME = a placa em uso)
         netModel = strArg(a, "-net", "virtio"); if (netModel.equals("pv")) netModel = "virtio";
         if (!netModel.equals("virtio") && !netModel.equals("e1000") && !netModel.equals("none")) throw new RuntimeException("-net deve ser pv, e1000 ou none");
+        adguard = hasArg(a, "-adguard");
+        boolean two0 = ("ubuntu".equals(profile) || "alpine".equals(profile)) && !"0".equals(System.getenv("YVM_TAPNAT"));
+        if (adguard && (netModel.equals("none") || ((tn != null || bn != null) && !two0))) throw new RuntimeException("-adguard so vale na rede NAT (sem -tap, sem -bridge e com placa de rede)");
         if (nat != null) { nat.close(); nat = null; }
         if (tap != null) { tap.close(); tap = null; }
         if (bridge != null) { bridge.close(); bridge = null; }
@@ -76512,7 +76596,7 @@ class Vm{
         // recusa o que nao conhece: uma opcao digitada errado ou um pedaco solto (ex.: lixo depois do ^ no cmd) era ignorado calado e a VM subia diferente do pedido
         {
             java.util.List<String> com = java.util.Arrays.asList("-disco", "-iso", "-cpu", "-ram", "-net", "-fwd", "-mac", "-ctl", "-tmp", "-timeout", "-script", "-nome", "-accel", "-shot", "-selftest", "-err");
-            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-semRede", "-comSom", "-comMic", "-3D", "-vulkan", "-sem3D", "-semVulkan", "-nogui", "-v", "-nat-v");
+            java.util.List<String> sem = java.util.Arrays.asList("-snapshot", "-trim", "-semTrim", "-comRede", "-semRede", "-comSom", "-comMic", "-adguard", "-3D", "-vulkan", "-sem3D", "-semVulkan", "-nogui", "-v", "-nat-v");
             for (int i = 1; i < a.length; i++) {
                 String x = a[i];
                 if (com.contains(x)) { if (i + 1 >= a.length) throw new RuntimeException("falta o valor de " + x); i++; }
@@ -76708,8 +76792,20 @@ class Vm{
     // -script arq: linhas "wait S", "line TEXTO" (digita + Enter), "type TEXTO", "shot arq.png"; ao fim desliga a VM
     void runScript(String file, Pc[] ph) {
         try {
-            java.util.ArrayDeque<String> fila = new java.util.ArrayDeque<>(java.nio.file.Files.readAllLines(java.nio.file.Paths.get(file)));
+            if (!runLines(java.nio.file.Files.readAllLines(java.nio.file.Paths.get(file)), ph, false)) return;
+            Pc pc = ph[0];
+            if (pc != null) pc.stop("script fim");
+        } catch (Throwable e) {
+            System.err.println("[script] erro: " + e);
+        }
+    }
+    // executa as linhas do roteiro; play = tocado pelo botao PLAY (calado, para no playStop). false = interrompido (janela fechada, VM saindo ou PLAY parado)
+    boolean runLines(java.util.List<String> src, Pc[] ph, boolean play) throws Exception {
+        {
+            double vel = play && playVel > 0 ? playVel : 1;
+            java.util.ArrayDeque<String> fila = new java.util.ArrayDeque<>(src);
             while (!fila.isEmpty()) {
+                if (play && playStop) return false;
                 String ln = fila.poll();
                 if (ln.trim().isEmpty() || ln.startsWith("#")) continue;
                 if (ln.startsWith("seguir ")) {   // seguir ARQ: executa as linhas que forem sendo acrescentadas em ARQ (comandos ao vivo); a linha "fim" encerra
@@ -76720,7 +76816,7 @@ class Vm{
                     boolean fim = false;
                     for (int i = ja; i < nv.size(); i++) { if (nv.get(i).trim().equals("fim")) { fim = true; break; } fila.add(nv.get(i)); }
                     if (nv.size() <= ja) Thread.sleep(200);
-                    if (winDone || (ph[0] != null && ph[0].stopping)) return;
+                    if (winDone || (ph[0] != null && ph[0].stopping)) return false;
                     if (!fim) fila.add("seguir " + sg[0] + "|" + Math.max(ja, nv.size()));
                     continue;
                 }
@@ -76728,8 +76824,27 @@ class Vm{
                 String cmd = sp < 0 ? ln : ln.substring(0, sp), arg = sp < 0 ? "" : ln.substring(sp + 1);
                 while (ph[0] == null && !winDone) Thread.sleep(100);
                 Pc pc = ph[0];
-                if (winDone || pc == null) return;
+                if (winDone || pc == null) return false;
                 switch (cmd) {
+                    case "velocidade": if (play && playVel > 0) break; vel = Math.max(0.01, Double.parseDouble(arg.trim().replace(",", "."))); break;
+                    case "rec": if (!play) recToggle(); break;      // igual ao botao REC: comeca / salva
+                    case "repetir": break;      // quem conta e o PLAY (playGo); no -script nao repete
+                    case "play": {       // play ARQ: toca um roteiro gravado (igual ao botao PLAY, com a velocidade e o repetir dele) e espera acabar
+                        if (play) break;
+                        playGo(ph, arg.trim());
+                        while (playTh != null) Thread.sleep(50);
+                        break;
+                    }
+                    case "espera": Thread.sleep((long) (Long.parseLong(arg.trim().split("\\s+")[0]) / vel)); break;      // milissegundos
+                    case "tecla": {      // tecla CODIGO LADO d|u: uma tecla desce ou sobe (codigos do Java; 524 = tecla Windows)
+                        String[] m = arg.trim().split("\\s+");
+                        int vk = Integer.parseInt(m[0]), loc = Integer.parseInt(m[1]);
+                        boolean dn = m[2].equals("d");
+                        long kk = ((long) loc << 32) | (vk & 0xFFFFFFFFL);
+                        if (play) { if (dn) playKeys.add(kk); else playKeys.remove(kk); }
+                        pc.keyEvent(vk, loc, dn);
+                        break;
+                    }
                     case "wait": Thread.sleep(Long.parseLong(arg.trim()) * 1000); break;
                     case "line": case "type":
                         for (char c : arg.toCharArray()) typeChar(pc, c);
@@ -76804,7 +76919,10 @@ class Vm{
                     case "mabs": {       // mabs X Y [BOTOES]: tablet, posicao 0..32767 (botoes: 1 esq, 2 dir, 4 meio)
                         String[] m = arg.trim().split("\\s+");
                         boolean ok = pc.vinp != null && pc.vinp.ready();
-                        if (ok) pc.vinp.event(Integer.parseInt(m[0]), Integer.parseInt(m[1]), 0, m.length > 2 ? Integer.parseInt(m[2]) : 0);
+                        int mb = m.length > 2 ? Integer.parseInt(m[2]) : 0;
+                        if (!play) recAbs(Integer.parseInt(m[0]), Integer.parseInt(m[1]), m.length > 3 ? Integer.parseInt(m[3]) : 0, mb);      // um -script tambem pode ser gravado (teste do REC sem janela)
+                        if (ok) pc.vinp.event(Integer.parseInt(m[0]), Integer.parseInt(m[1]), m.length > 3 ? Integer.parseInt(m[3]) : 0, mb);
+                        if (play) { playX = Integer.parseInt(m[0]); playY = Integer.parseInt(m[1]); playB = mb; if (!ok) throw new RuntimeException("o convidado nao ligou o cursor direto (tablet)"); break; }
                         System.out.println("[script] mabs " + arg.trim() + ": " + (ok ? "enviado" : "tablet nao ligado pelo convidado"));
                         break;
                     }
@@ -76828,6 +76946,10 @@ class Vm{
                         if (er != null) System.out.println("[script] hd: " + er);
                         break;
                     }
+                    case "adguard": {    // adguard on|off: DNS do convidado pelo AdGuard (igual ao botao do escudo)
+                        if (!adgSet(!arg.trim().equals("off"))) System.out.println("[script] adguard: so vale na rede NAT");
+                        break;
+                    }
                     case "cabo": {       // cabo on|off: liga/desliga o cabo de rede (igual ao botao de rede da janela)
                         boolean up = !arg.trim().equals("off");
                         if (!netCable(pc, up)) System.out.println("[script] cabo: VM sem placa de rede");
@@ -76844,11 +76966,8 @@ class Vm{
                     default: System.out.println("[script] comando desconhecido: " + cmd); break;
                 }
             }
-            Pc pc = ph[0];
-            if (pc != null) pc.stop("script fim");
-        } catch (Throwable e) {
-            System.err.println("[script] erro: " + e);
         }
+        return true;
     }
 
     // ---- VMs em execucao: cada VM abre o pipe nomeado \\.\pipe\yvm<PID> (so clientes locais); comandos list / gui PID / nogui PID ----
@@ -78598,7 +78717,46 @@ class Vm{
             log("dhcp tipo " + type + " -> " + reply);
         }
 
-        // ---- DNS (via resolvedor do host; so IPv4) ----
+        int adgWarn;
+        // validade de cada registro da resposta do AdGuard cortada em 60 s: desligado o botao, o convidado esquece o bloqueio em ate 1 minuto
+        // (sem isto o "0.0.0.0" de um nome bloqueado ficava guardado no convidado pelo prazo que o AdGuard mandou). Resposta torta = devolve como veio
+        byte[] adgTtl(byte[] r) {
+            try {
+                int i = 12, qd = get16(r, 4), n = get16(r, 6) + get16(r, 8) + get16(r, 10);
+                for (int k = 0; k < qd + n; k++) {
+                    while (true) {      // nome: rotulos ate o 0, ou um ponteiro (2 bytes) que encerra
+                        int l = r[i] & 255;
+                        if (l == 0) { i++; break; }
+                        if ((l & 0xC0) == 0xC0) { i += 2; break; }
+                        i += 1 + l;
+                    }
+                    if (k < qd) { i += 4; continue; }
+                    int type = get16(r, i);
+                    if (type != 41 && (get32(r, i + 4) < 0 || get32(r, i + 4) > 60)) put32(r, i + 4, 60);      // 41 = OPT: ali o campo nao e validade
+                    i += 10 + get16(r, i + 8);
+                }
+            } catch (RuntimeException e) { /* fica como veio */ }
+            return r;
+        }
+        // pergunta DNS crua ao AdGuard: 1,5 s para cada endereco; null = nenhum respondeu
+        byte[] adgAsk(byte[] q) {
+            for (String ip : ADG) {
+                try (java.net.DatagramSocket s = new java.net.DatagramSocket()) {
+                    s.setSoTimeout(1500);
+                    java.net.InetSocketAddress to = new java.net.InetSocketAddress(java.net.InetAddress.getByName(ip), 53);
+                    s.send(new java.net.DatagramPacket(q, q.length, to));
+                    byte[] b = new byte[4096];
+                    java.net.DatagramPacket p = new java.net.DatagramPacket(b, b.length);
+                    for (int k = 0; k < 4; k++) {
+                        s.receive(p);
+                        if (p.getLength() >= 12 && b[0] == q[0] && b[1] == q[1] && p.getAddress().equals(to.getAddress())) return adgTtl(java.util.Arrays.copyOf(b, p.getLength()));
+                    }
+                } catch (Exception e) { /* tenta o proximo */ }
+            }
+            return null;
+        }
+
+        // ---- DNS (via resolvedor do host; so IPv4; com o AdGuard ligado, via AdGuard) ----
         void dns(int gip, int gport, byte[] q) {
             if (q.length < 12 || (q[2] & 0x80) != 0) return;
             Thread t = new Thread(() -> {
@@ -78615,6 +78773,11 @@ class Vm{
                     int qend = i + 5;
                     if (qend > q.length) return;
                     int qtype = get16(q, i + 1);
+                    if (adguard) {      // a pergunta vai inteira para o AdGuard (todos os tipos); sem resposta dos 2 enderecos, segue pelo host
+                        byte[] rp = adgAsk(q);
+                        if (rp != null) { sendUdp(DNS, 53, gip, gport, rp, null); log("dns " + name + " tipo " + qtype + " -> adguard, " + rp.length + " bytes"); return; }
+                        if (adgWarn++ < 5) System.err.println("[nat] AdGuard nao respondeu (" + name + "): usando o DNS do host");
+                    }
                     java.util.ArrayList<byte[]> ans = new java.util.ArrayList<>();
                     int rcode = 0;
                     if (qtype == 1) {
@@ -79074,6 +79237,26 @@ class Vm{
                 if (k == 0) ck("dns localhost A", resp != null && (n.get16(resp, 14 + 28 + 2) & 15) == 0 && n.get16(resp, 14 + 28 + 6) >= 1);
                 else ck("dns NXDOMAIN", resp != null && (n.get16(resp, 14 + 28 + 2) & 15) == 3);
             }
+            // DNS pelo AdGuard (YVM_ADGTEST=1; precisa de internet): nome comum resolve, nome de anuncio volta 0.0.0.0
+            if ("1".equals(System.getenv("YVM_ADGTEST"))) {
+                adguard = true;
+                String[] an = {"example.com", "doubleclick.net"};
+                for (int k = 0; k < 2; k++) {
+                    java.io.ByteArrayOutputStream q = new java.io.ByteArrayOutputStream();
+                    q.write(new byte[]{0x12, (byte) (0x40 + k), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0});
+                    for (String lab : an[k].split("\\.")) { q.write(lab.length()); q.write(lab.getBytes()); }
+                    q.write(0); q.write(new byte[]{0, 1, 0, 1});
+                    final int id = 0x1240 + k;
+                    udpG(n.DNS, 5353, 53, q.toByteArray());
+                    byte[] resp = waitF(f -> isIp(f, 17) && n.get16(f, 34) == 53 && n.get16(f, 14 + 28) == id, 8000);
+                    int na = resp == null ? -1 : n.get16(resp, 14 + 28 + 6);
+                    int ip = na >= 1 ? n.get32(resp, resp.length - 4) : -1;
+                    System.out.println("[adguard] " + an[k] + ": respostas " + na + (na >= 1 ? ", ultimo endereco " + (ip >>> 24) + "." + (ip >> 16 & 255) + "." + (ip >> 8 & 255) + "." + (ip & 255) : ""));
+                    if (k == 0) ck("adguard nome comum", na >= 1 && ip != 0);
+                    else ck("adguard bloqueia anuncio", na >= 1 && ip == 0);
+                }
+                adguard = false;
+            }
 
             // ICMP echo ao gateway
             byte[] ic = new byte[16];
@@ -79441,6 +79624,149 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         netLink = up;
         if (p != null) { p.vnets.forEach(n -> n.linkSet()); p.e1ks.forEach(n -> n.linkSet()); }
         System.out.println("[yvm] rede: cabo " + (up ? "ligado" : "desligado"));
+        Runnable rp = barRepaint;
+        if (rp != null) rp.run();
+        return true;
+    }
+    // ---- REC / PLAY (botoes da barra): grava o que o usuario faz na janela (cliques, arrastos, roda e teclado; movimento solto nao) num
+    // roteiro de texto em SCRDIR e toca de volta. O arquivo e editavel: "velocidade N" (2 = duas vezes mais rapido) e "repetir N" (0 = sem parar)
+    // no topo; passos "espera MS", "mabs X Y [BOTOES] [RODA]" e "tecla VK LOC d|u". Os outros comandos do -script tambem valem nele.
+    final String SCRDIR = "c:\\config\\yvm\\scripts";
+    volatile java.util.ArrayList<String> recL;      // null = nao esta gravando
+    long recT, recMv; int recB, recX, recY;
+    volatile Thread playTh;                         // null = nao esta tocando
+    volatile boolean playStop;
+    volatile double playVel;                        // velocidade escolhida na caixa do PLAY (0 = a do arquivo)
+    final java.util.HashSet<Long> playKeys = new java.util.HashSet<>();   // teclas que o roteiro deixou apertadas
+    int playX, playY, playB;
+    String[] scrC = {}; long scrCT;
+    synchronized String[] scrList() {
+        long n = System.nanoTime();
+        if (scrCT != 0 && n - scrCT < 1000000000L) return scrC;
+        scrCT = n;
+        String[] l = new java.io.File(SCRDIR).list((d, x) -> x.toLowerCase().endsWith(".txt") && x.indexOf((char) 124) < 0);
+        if (l == null) l = new String[0];
+        java.util.Arrays.sort(l, java.util.Collections.reverseOrder());      // ordem decrescente: o mais novo (rec-DATA-HORA) em cima (pedido do usuario)
+        return scrC = l;
+    }
+    void recGap(java.util.ArrayList<String> l) {
+        long n = System.nanoTime(), ms = (n - recT) / 1000000;
+        if (ms >= 5) { l.add("espera " + ms); recT = n; }
+    }
+    void recAbs(int x, int y, int dz, int b) {
+        java.util.ArrayList<String> l = recL;
+        if (l == null) return;
+        synchronized (l) {
+            long n = System.nanoTime();
+            if (b != recB) {
+                recGap(l);
+                if (recB == 0) l.add("mabs " + x + " " + y);       // o cursor chega ao ponto antes de o botao descer
+                l.add("mabs " + x + " " + y + (b != 0 ? " " + b : ""));
+                recB = b; recX = x; recY = y; recMv = n;
+            } else if (b != 0 && (x != recX || y != recY) && n - recMv >= 15000000L) {      // arrastando
+                recGap(l);
+                l.add("mabs " + x + " " + y + " " + b);
+                recX = x; recY = y; recMv = n;
+            }
+            if (dz != 0) { recGap(l); l.add("mabs " + x + " " + y + " " + b + " " + dz); }
+        }
+    }
+    void recKey(int vk, int loc, boolean down) {
+        java.util.ArrayList<String> l = recL;
+        if (l == null) return;
+        synchronized (l) {
+            recGap(l);
+            String nm;
+            try { nm = vk == 0x20C ? "Win" : java.awt.event.KeyEvent.getKeyText(vk); } catch (Throwable t) { nm = "?"; }
+            l.add("tecla " + vk + " " + loc + " " + (down ? "d" : "u") + "    # " + nm);
+        }
+    }
+    void recToggle() {
+        java.util.ArrayList<String> l = recL;
+        if (l == null) {
+            recT = System.nanoTime(); recB = 0; recMv = 0;
+            recL = new java.util.ArrayList<>();
+            System.out.println("[yvm] REC: gravando (cliques, arrastos, roda e teclado). Clique no REC de novo para salvar"
+                + (prof("android") ? ". Android: durante o REC o mouse fica solto e o clique na tela vira toque naquele ponto" : ""));
+        } else {
+            recL = null;
+            synchronized (l) {
+                while (!l.isEmpty() && l.get(0).startsWith("espera ")) l.remove(0);
+                // o fim da gravacao e o Ctrl+Alt que solta o mouse para clicar no REC: nao faz parte do roteiro
+                while (!l.isEmpty() && (l.get(l.size() - 1).startsWith("espera ") || l.get(l.size() - 1).startsWith("tecla 17 ") || l.get(l.size() - 1).startsWith("tecla 18 "))) l.remove(l.size() - 1);
+                if (l.isEmpty()) System.out.println("[yvm] REC: nada gravado");
+                else try {
+                    java.io.File d = new java.io.File(SCRDIR);
+                    d.mkdirs();
+                    java.io.File f = new java.io.File(d, "rec-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss").format(new java.util.Date()) + ".txt");
+                    java.util.ArrayList<String> o = new java.util.ArrayList<>();
+                    o.add("# gravado pelo REC do Vm em " + new java.text.SimpleDateFormat("dd/MM/yyyy HH:mm:ss").format(new java.util.Date()));
+                    o.add("# velocidade: 1 = como foi gravado, 2 = duas vezes mais rapido, 0.5 = metade. repetir: quantas vezes toca (0 = sem parar)");
+                    o.add("# passos: espera MILISSEGUNDOS | mabs X Y [BOTOES 1 esq 2 dir 4 meio] [RODA] (0..32767) | tecla CODIGO LADO d|u (desce|sobe)");
+                    o.add("velocidade 1");
+                    o.add("repetir 1");
+                    o.addAll(l);
+                    java.nio.file.Files.write(f.toPath(), o, java.nio.charset.StandardCharsets.UTF_8);
+                    scrCT = 0;
+                    System.out.println("[yvm] REC: salvo em " + f.getPath() + " (" + l.size() + " linhas)");
+                } catch (Throwable t) { System.out.println("[yvm] REC: erro ao salvar: " + t.getMessage()); }
+            }
+        }
+        Runnable rp = barRepaint;
+        if (rp != null) rp.run();
+    }
+    // toca o roteiro (nome em SCRDIR ou caminho completo); tocando = para
+    void playGo(Pc[] ph, String name) {
+        Thread t0 = playTh;
+        if (t0 != null) { playStop = true; t0.interrupt(); return; }
+        if (name == null || name.trim().isEmpty()) return;
+        // NOME|VELOCIDADE|VEZES: os dois ultimos (escolhidos na caixa do PLAY) passam por cima do que esta no arquivo; vazio = vale o arquivo
+        String[] pa = name.split("\\|", -1);
+        name = pa[0];
+        final double velOv = pa.length > 1 && !pa[1].trim().isEmpty() ? Double.parseDouble(pa[1].trim()) : 0;
+        final int repOv = pa.length > 2 && !pa[2].trim().isEmpty() ? Integer.parseInt(pa[2].trim()) : -1;
+        playVel = velOv;
+        final java.io.File f = new java.io.File(name).isAbsolute() ? new java.io.File(name) : new java.io.File(SCRDIR, name);
+        playStop = false;
+        Thread t = new Thread(() -> {
+            int feitas = 0;
+            try {
+                java.util.List<String> ls = java.nio.file.Files.readAllLines(f.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+                int rep = 1;
+                for (String s : ls) if (s.trim().startsWith("repetir ")) rep = Integer.parseInt(s.trim().substring(8).trim());
+                if (repOv >= 0) rep = repOv;
+                System.out.println("[yvm] PLAY: " + f.getName() + (velOv > 0 ? " velocidade " + velOv : "") + (rep == 0 ? " (sem parar; clique no PLAY para parar)" : rep > 1 ? " (" + rep + " vezes)" : ""));
+                for (; (rep == 0 || feitas < rep) && !playStop; feitas++) if (!runLines(ls, ph, true)) break;
+            } catch (InterruptedException e) { /* parado pelo botao */ }
+            catch (Throwable e) { System.out.println("[yvm] PLAY: erro: " + e); }
+            finally {
+                Pc p = ph[0];     // nada fica apertado no convidado
+                try {
+                    if (p != null) {
+                        for (long k : playKeys) p.keyEvent((int) k, (int) (k >>> 32), false);
+                        if (playB != 0 && p.vinp != null) p.vinp.event(playX, playY, 0, 0);
+                    }
+                } catch (Throwable e) { /* VM saindo */ }
+                playKeys.clear(); playB = 0;
+                System.out.println("[yvm] PLAY: " + (playStop ? "parado" : "fim") + " (" + feitas + " vez(es) completas)");
+                playTh = null;
+                Runnable rp = barRepaint;
+                if (rp != null) rp.run();
+            }
+        }, "yvm-play");
+        t.setDaemon(true);
+        playTh = t;
+        t.start();
+        Runnable rp = barRepaint;
+        if (rp != null) rp.run();
+    }
+    // DNS do convidado pelo AdGuard (dns.adguard.com) em vez do resolvedor do host; so na rede NAT. Botao do escudo / -adguard / "adguard on|off" do script; sobrevive ao reset
+    volatile boolean adguard;
+    final String[] ADG = {"94.140.14.14", "94.140.15.15"};
+    boolean adgSet(boolean on) {
+        if (nat == null || netModel.equals("none")) return false;
+        adguard = on;
+        System.out.println("[yvm] DNS: " + (on ? "AdGuard (dns.adguard.com; se nao responder, vale o do host)" : "do host"));
         Runnable rp = barRepaint;
         if (rp != null) rp.run();
         return true;
