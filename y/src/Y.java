@@ -75966,12 +75966,20 @@ class Vm{
                     java.awt.Shape oc = g.getClip();
                     // tempo do PLAY: encostado nos botoes (tocando = branco; acabou = fica o total ate o proximo PLAY)
                     int ptW = ts.pt.isEmpty() ? 0 : fm.stringWidth(ts.pt) + 12;
-                    g.clipRect(0, 0, w - nb * BW - 6 - ptW, h);
-                    g.drawString(t, tx, (h + fm.getAscent() - fm.getDescent()) / 2);
-                    g.setClip(oc);
-                    if (ptW > 0 && w - nb * BW - ptW > tx) {
+                    // a legenda do PLAY e comprida: se nao couber junto do titulo, fica so ela (cortada na borda dos botoes se preciso)
+                    int lim = w - nb * BW - 6;
+                    boolean hl = hov[0] == 0 || hov[0] == 2 || hov[0] == 11;
+                    boolean soPt = ptW > 0 && !hl && tx + fm.stringWidth(t) + 12 + ptW > lim;
+                    if (!soPt) {
+                        g.clipRect(0, 0, lim - ptW, h);
+                        g.drawString(t, tx, (h + fm.getAscent() - fm.getDescent()) / 2);
+                        g.setClip(oc);
+                    }
+                    if (ptW > 0 && (soPt || lim - ptW > tx)) {
+                        g.clipRect(tx, 0, Math.max(0, lim - tx), h);
                         g.setColor(new java.awt.Color(ts.play || ts.rec ? 0xFFFFFF : 0xD0D0D0));
-                        g.drawString(ts.pt, w - nb * BW - ptW, (h + fm.getAscent() - fm.getDescent()) / 2);
+                        g.drawString(ts.pt, Math.max(tx, w - nb * BW - ptW), (h + fm.getAscent() - fm.getDescent()) / 2);
+                        g.setClip(oc);
                     }
                     // --- icones da barra (inicio do desenho). Cores: 0xEDEDED comum e ligado,
                     // desligado, ocupado ou sem o dispositivo = 0x909090 com traco fino (o apagado antigo, 0x4A4A4A, o usuario nao enxergava). Rascunho aprovado: rascunho-botoes.png ---
@@ -76983,7 +76991,13 @@ class Vm{
                         while (playTh != null) Thread.sleep(50);
                         break;
                     }
-                    case "espera": Thread.sleep((long) (Long.parseLong(arg.trim().split("\\s+")[0]) / vel)); break;      // milissegundos
+                    case "espera": {      // milissegundos
+                        long em = Long.parseLong(arg.trim().split("\\s+")[0]);
+                        if (play) { playCurT0 = System.nanoTime(); playCurMs = em; }      // para o % da legenda do PLAY
+                        Thread.sleep((long) (em / vel));
+                        if (play) { playAcc += em; playCurMs = 0; }
+                        break;
+                    }
                     case "tecla": {      // tecla CODIGO LADO d|u: uma tecla desce ou sobe (codigos do Java; 524 = tecla Windows)
                         String[] m = arg.trim().split("\\s+");
                         int vk = Integer.parseInt(m[0]), loc = Integer.parseInt(m[1]);
@@ -79910,22 +79924,16 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 + (prof("android") ? ". Android: durante o REC o mouse fica solto e o clique na tela vira toque naquele ponto" : ""));
         } else {
             recL = null;
-            playFim = "REC fim " + playFmt(System.nanoTime() - recT0, true);
-            // o total do REC fica 2 s na barra e some (pedido do usuario)
-            final long some = System.nanoTime() + 2000000000L;
-            playFimT = some;
-            Thread ts = new Thread(() -> {
-                try { Thread.sleep(2050); } catch (InterruptedException e) { return; }
-                if (playFimT == some) { playFim = ""; playFimT = 0; Runnable r2 = barRepaint; if (r2 != null) r2.run(); }
-            }, "yvm-rec-some");
-            ts.setDaemon(true);
-            ts.start();
+            final long recMs = (System.nanoTime() - recT0) / 1000000L;
+            fimSome("REC fim " + playFmt(System.nanoTime() - recT0, true));
             synchronized (l) {
                 while (!l.isEmpty() && l.get(0).startsWith("espera ")) l.remove(0);
                 // o fim da gravacao e o Ctrl+Alt que solta o mouse para clicar no REC: nao faz parte do roteiro
                 while (!l.isEmpty() && (l.get(l.size() - 1).startsWith("espera ") || l.get(l.size() - 1).startsWith("tecla 17 ") || l.get(l.size() - 1).startsWith("tecla 18 "))) l.remove(l.size() - 1);
-                if (l.isEmpty()) System.out.println("[yvm] REC: nada gravado");
-                else try {
+                // REC sem nenhuma acao: antes nao gerava arquivo ("nada gravado"); o usuario quer o arquivo mesmo assim (28/12).
+                // Fica um roteiro so com a espera do tempo gravado.
+                if (l.isEmpty()) l.add("espera " + Math.max(1, recMs));
+                try {
                     java.io.File d = new java.io.File(SCRDIR);
                     d.mkdirs();
                     java.io.File f = new java.io.File(d, "rec-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss").format(new java.util.Date()) + ".txt");
@@ -79965,10 +79973,19 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             try {
                 java.util.List<String> ls = java.nio.file.Files.readAllLines(f.toPath(), java.nio.charset.StandardCharsets.UTF_8);
                 int rep = 1;
-                for (String s : ls) if (s.trim().startsWith("repetir ")) rep = Integer.parseInt(s.trim().substring(8).trim());
+                long durF = 0; double velF = 1;
+                for (String s : ls) {
+                    s = s.trim();
+                    if (s.startsWith("repetir ")) rep = Integer.parseInt(s.substring(8).trim());
+                    else if (s.startsWith("espera ")) durF += Long.parseLong(s.substring(7).trim().split("\\s+")[0]);
+                    else if (s.startsWith("velocidade ")) velF = Math.max(0.01, Double.parseDouble(s.substring(11).trim().replace(",", ".")));
+                }
                 if (repOv >= 0) rep = repOv;
+                // dados da legenda do PLAY (playInfo)
+                playDurF = durF; playVelEf = velOv > 0 ? velOv : velF; playVelArq = velOv <= 0; playRep = rep; playRepArq = repOv < 0;
+                playAcc = 0; playCurMs = 0; playVez = 1; playNome = f.getName();
                 System.out.println("[yvm] PLAY: " + f.getName() + (velOv > 0 ? " velocidade " + velOv : "") + (rep == 0 ? " (sem parar; clique no PLAY para parar)" : rep > 1 ? " (" + rep + " vezes)" : ""));
-                for (; (rep == 0 || feitas < rep) && !playStop; feitas++) if (!runLines(ls, ph, true)) break;
+                for (; (rep == 0 || feitas < rep) && !playStop; feitas++) { playVez = feitas + 1; playAcc = 0; playCurMs = 0; if (!runLines(ls, ph, true)) break; }
             } catch (InterruptedException e) { /* parado pelo botao */ }
             catch (Throwable e) { System.out.println("[yvm] PLAY: erro: " + e); }
             finally {
@@ -79982,8 +79999,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 playKeys.clear(); playB = 0;
                 String dur = playFmt(System.nanoTime() - playT0, true);
                 System.out.println("[yvm] PLAY: " + (playStop ? "parado" : "fim") + " (" + feitas + " vez(es) completas, tempo " + dur + ")");
-                playFimT = 0;
-                playFim = "PLAY " + (playStop ? "parado " : "fim ") + dur;
+                fimSome("PLAY " + (playStop ? "parado  " : "fim  ") + playInfo());      // a mesma legenda, parada, por 2 s (pedido do usuario)
+                System.out.println("[yvm] " + playFim);
                 playTh = null;
                 Runnable rp = barRepaint;
                 if (rp != null) rp.run();
@@ -80011,8 +80028,37 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         return ms / 1000 + ":" + String.format("%03d", ms % 1000);
     }
     volatile long recT0;      // hora em que o REC comecou
-    volatile long playFimT;   // hora em que o total do REC some da barra (0 = fica, como o do PLAY)
-    String playTxt() { return recL != null ? "REC " + playFmt(System.nanoTime() - recT0, false) : playTh != null ? "PLAY " + playFmt(System.nanoTime() - playT0, false) : playFim; }
+    volatile long playFimT;   // marca da legenda final em exibicao (0 = nenhuma)
+    // legenda final (REC ou PLAY, parado ou terminado): fica 2 s na barra, parada, e some (pedido do usuario)
+    void fimSome(String txt) {
+        final long some = System.nanoTime();
+        playFimT = some;
+        playFim = txt;
+        Thread ts = new Thread(() -> {
+            try { Thread.sleep(2050); } catch (InterruptedException e) { return; }
+            if (playFimT == some) { playFim = ""; playFimT = 0; Runnable r2 = barRepaint; if (r2 != null) r2.run(); }
+        }, "yvm-legenda-some");
+        ts.setDaemon(true);
+        ts.start();
+    }
+    // legenda do PLAY (pedido do usuario): nome do arquivo, tempo andado / duracao (a:b, na velocidade tocada), % andado desta vez,
+    // velocidade e vezes, cada uma com "(arquivo)" quando vale o que esta escrito no roteiro e nao o escolhido na caixa
+    volatile String playNome = "";
+    volatile long playDurF, playAcc, playCurMs, playCurT0;      // em milissegundos do arquivo: duracao, ja andado, espera em curso (e a hora em que comecou)
+    volatile double playVelEf = 1;
+    volatile boolean playVelArq, playRepArq;
+    volatile int playRep, playVez;
+    String playInfo() {
+        double v = playVelEf;
+        long cur = playCurMs, d = playDurF;
+        long and = playAcc + (cur > 0 ? Math.min(cur, (long) ((System.nanoTime() - playCurT0) / 1e6 * v)) : 0);
+        if (and > d) and = d;
+        String vs = v == Math.rint(v) ? String.valueOf((long) v) : String.valueOf(v);
+        return playNome + "   " + playFmt((long) (and / v * 1e6), false) + " / " + playFmt((long) (d / v * 1e6), false) + "   " + String.format(java.util.Locale.ROOT, "%05.2f", d > 0 ? and * 100.0 / d : 100.0) + "%"      // 03.44% (pedido do usuario)
+            + "   vel " + vs + "x" + (playVelArq ? " (arquivo)" : "")
+            + "   " + (playRep == 0 ? "sem parar, vez " + playVez : "vez " + playVez + "/" + playRep) + (playRepArq ? " (arquivo)" : "");
+    }
+    String playTxt() { return recL != null ? "REC " + playFmt(System.nanoTime() - recT0, false) : playTh != null ? "PLAY  " + playInfo() : playFim; }
     // DNS do convidado pelo AdGuard (dns.adguard.com) em vez do resolvedor do host; so na rede NAT. Botao do escudo / -adguard / "adguard on|off" do script; sobrevive ao reset
     volatile boolean adguard;
     final String[] ADG = {"94.140.14.14", "94.140.15.15"};
