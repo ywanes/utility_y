@@ -75091,12 +75091,13 @@ class Vm{
     // estado mostrado na barra; vai como 1 linha chave=valor pelo pipe
     class TelaSt {
         boolean net, link, snd, mute, mic, micMute, cd, tools, busy, rz, abs, nat, adg, rec, play;   // rec = gravando o roteiro; play = tocando um   // abs = tablet ligado pelo convidado; rz = o convidado aceita trocar de resolucao
-        String iso, prof = "";
+        String iso, prof = "", pt = "";     // pt = tempo do PLAY (texto pronto)
         String[] hds = {};
         String[] scr = {};      // roteiros gravados em SCRDIR (nomes de arquivo)
+        String[] scrT = {};     // tempo de cada um: "MS;VELOCIDADE" (ver scrDur)
         String text() {
             return "net=" + net + "\tlink=" + link + "\tsnd=" + snd + "\tmute=" + mute + "\tmic=" + mic + "\tmicmute=" + micMute + "\tcd=" + cd + "\ttools=" + tools + "\tbusy=" + busy + "\trz=" + rz + "\tabs=" + abs + "\tnat=" + nat + "\tadg=" + adg + "\trec=" + rec + "\tplay=" + play + "\tscr=" + String.join("|", scr)
-                + "\tiso=" + (iso == null ? "" : iso) + "\tprof=" + prof + "\thds=" + String.join("|", hds);
+                + "\tiso=" + (iso == null ? "" : iso) + "\tprof=" + prof + "\tpt=" + pt + "\tscrt=" + String.join("|", scrT) + "\thds=" + String.join("|", hds);
         }
         TelaSt from(String s) {
             java.util.HashMap<String, String> m = ctlMap(s);
@@ -75105,7 +75106,9 @@ class Vm{
             scr = m.getOrDefault("scr", "").isEmpty() ? new String[0] : m.get("scr").split("\\|");
             iso = m.getOrDefault("iso", "").isEmpty() ? null : m.get("iso");
             prof = m.getOrDefault("prof", "");
-            hds = m.getOrDefault("hds", "").isEmpty() ? new String[0] : m.get("hds").split("\\|");
+            pt = m.getOrDefault("pt", "");
+            scrT = m.getOrDefault("scrt", "").split("\\|", -1);
+            hds =m.getOrDefault("hds", "").isEmpty() ? new String[0] : m.get("hds").split("\\|");
             return this;
         }
     }
@@ -75136,7 +75139,9 @@ class Vm{
         s.adg = adguard;
         s.rec = recL != null;
         s.play = playTh != null;
+        s.pt = playTxt();
         s.scr = scrList();
+        s.scrT = scrDur(s.scr);
         s.snd = p != null && p.hda != null;
         s.mute = sndMute;
         s.mic = s.snd && p.hda.mic;
@@ -75174,6 +75179,7 @@ class Vm{
             case "adguard": adgSet(!adguard); return;
             case "rec": recToggle(); return;
             case "play": playGo(ph, arg); return;
+            case "playdel": scrDel(arg); return;
             case "som": if (p != null && p.hda != null) { sndMute = !sndMute; System.out.println("[yvm] som " + (sndMute ? "calado" : "ligado")); } return;
             case "mic": if (p != null && p.hda != null && p.hda.mic) { micMute = !micMute; System.out.println("[yvm] microfone " + (micMute ? "mudo" : "ligado")); } return;
             case "cad": {
@@ -75852,9 +75858,15 @@ class Vm{
                     java.awt.FontMetrics fm = g.getFontMetrics();
                     g.setColor(new java.awt.Color(hov[0] == 0 || hov[0] == 2 || hov[0] == 11 ? 0xFFFFFF : 0xD0D0D0));
                     java.awt.Shape oc = g.getClip();
-                    g.clipRect(0, 0, w - nb * BW - 6, h);
+                    // tempo do PLAY: encostado nos botoes (tocando = branco; acabou = fica o total ate o proximo PLAY)
+                    int ptW = ts.pt.isEmpty() ? 0 : fm.stringWidth(ts.pt) + 12;
+                    g.clipRect(0, 0, w - nb * BW - 6 - ptW, h);
                     g.drawString(t, tx, (h + fm.getAscent() - fm.getDescent()) / 2);
                     g.setClip(oc);
+                    if (ptW > 0 && w - nb * BW - ptW > tx) {
+                        g.setColor(new java.awt.Color(ts.play ? 0xFFFFFF : 0xD0D0D0));
+                        g.drawString(ts.pt, w - nb * BW - ptW, (h + fm.getAscent() - fm.getDescent()) / 2);
+                    }
                     // --- icones da barra (inicio do desenho). Cores: 0xEDEDED comum e ligado,
                     // desligado, ocupado ou sem o dispositivo = 0x909090 com traco fino (o apagado antigo, 0x4A4A4A, o usuario nao enxergava). Rascunho aprovado: rascunho-botoes.png ---
                     for (int k = 0; k < nb; k++) {
@@ -76013,7 +76025,7 @@ class Vm{
                             it.add(new String[]{pvT(), "5", null});      // 5 = velocidade, 6 = vezes: o clique troca o valor e a caixa fica aberta
                             it.add(new String[]{prT(), "6", null});
                             it.add(new String[]{s0.scr.length > 0 ? "Tocar (clique no roteiro)" : "Nenhum roteiro gravado (use o REC)", "1", null});
-                            for (String sn : s0.scr) it.add(new String[]{sn, "3", sn});
+                            for (int si = 0; si < s0.scr.length; si++) it.add(new String[]{s0.scr[si], "3", s0.scr[si], si < s0.scrT.length ? s0.scrT[si] : ""});
                         } else {
                         it.add(new String[]{"Inserir disco (.vhdx)...", "0", null});
                         if (s0.hds.length > 0) it.add(new String[]{"Inseridos (clique para remover)", "1", null});
@@ -76024,8 +76036,17 @@ class Vm{
                         java.awt.FontMetrics pfm = bar.getFontMetrics(pf);
                         int mw = 0, mh = 2 * PD;
                         for (String[] r : it) { mw = Math.max(mw, pfm.stringWidth(r[0])); mh += "1".equals(r[1]) ? HH + 5 : RH; }
-                        final int PW = Math.max(170, mw + 54), PH = mh;
+                        final int PW = Math.max(170, mw + 54 + (pl ? pfm.stringWidth("00000:000") + 16 + 26 : 0)), PH = mh;
                         final int[] ph = {-1};
+                        final boolean[] phx = {false};      // mouse em cima do X (excluir o roteiro da lista): os 30 pontos da direita da linha
+                        // tempo do roteiro (a:b = segundos:milissegundos) na velocidade escolhida na caixa, ou na do arquivo
+                        final java.util.function.Function<String, String> durT = d -> {
+                            try {
+                                String[] dv = d.split(";");
+                                long ms = Math.round(Long.parseLong(dv[0]) / (PV[pvI] != 0 ? PV[pvI] : Double.parseDouble(dv[1])));
+                                return ms / 1000 + ":" + String.format("%03d", ms % 1000);
+                            } catch (Throwable t) { return ""; }
+                        };
                         final java.awt.Window pw = new java.awt.Window(fr) {
                             public void update(java.awt.Graphics g) { paint(g); }
                             public void paint(java.awt.Graphics g0) {
@@ -76053,7 +76074,23 @@ class Vm{
                                         y += HH + 5;
                                         continue;
                                     }
+                                    if ("8".equals(r[1])) {      // roteiro excluido agora: a linha fica, apagada, ate a caixa fechar
+                                        g.setFont(pf);
+                                        java.awt.FontMetrics f8 = g.getFontMetrics();
+                                        g.setColor(new java.awt.Color(0x909090));
+                                        g.drawString(r[0] + "  (excluido)", 34, y + (RH + f8.getAscent() - f8.getDescent()) / 2);
+                                        y += RH;
+                                        continue;
+                                    }
                                     if (ph[0] == n) { g.setColor(new java.awt.Color(0x3F3F3F)); g.fillRoundRect(PD, y, PW - 2 * PD, RH, 6, 6); }
+                                    if ("3".equals(r[1])) {      // X de excluir, na ponta direita; mouse em cima = fundo vermelho
+                                        double xx = PW - 19, xy = y + RH / 2.0;
+                                        boolean xh = ph[0] == n && phx[0];
+                                        if (xh) { g.setColor(new java.awt.Color(0xE81123)); g.fillRoundRect(PW - 30 - PD + 4, y + 2, 26, RH - 4, 6, 6); }
+                                        g.setColor(new java.awt.Color(xh ? 0xFFFFFF : 0xEDEDED));
+                                        g.setStroke(new java.awt.BasicStroke(1.5f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                                        g.draw(new java.awt.geom.Line2D.Double(xx - 3.5, xy - 3.5, xx + 3.5, xy + 3.5)); g.draw(new java.awt.geom.Line2D.Double(xx + 3.5, xy - 3.5, xx - 3.5, xy + 3.5));
+                                    }
                                     g.setColor(new java.awt.Color(ph[0] == n ? 0xFFFFFF : 0xEDEDED));
                                     g.setStroke(new java.awt.BasicStroke(1.5f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
                                     double ix = 18, iy = y + RH / 2.0;
@@ -76065,6 +76102,7 @@ class Vm{
                                     g.setFont(pf);
                                     java.awt.FontMetrics f2 = g.getFontMetrics();
                                     g.drawString(r[0], 34, y + (RH + f2.getAscent() - f2.getDescent()) / 2);
+                                    if (r.length > 3) { String dt = durT.apply(r[3]); g.drawString(dt, PW - 38 - f2.stringWidth(dt), y + (RH + f2.getAscent() - f2.getDescent()) / 2); }
                                     y += RH;
                                 }
                                 // --- caixa do disco extra (fim do desenho) ---
@@ -76103,14 +76141,18 @@ class Vm{
                                 }
                                 return -1;
                             }
-                            void over(int n) { if (ph[0] != n) { ph[0] = n; pw.repaint(); } }
-                            public void mouseMoved(java.awt.event.MouseEvent me) { over(row(me)); }
-                            public void mouseDragged(java.awt.event.MouseEvent me) { over(row(me)); }
-                            public void mouseExited(java.awt.event.MouseEvent me) { over(-1); }
+                            boolean noX(java.awt.event.MouseEvent me, int n) { return n >= 0 && "3".equals(it.get(n)[1]) && me.getX() >= PW - 30; }
+                            void over(int n, boolean x) { if (ph[0] != n || phx[0] != x) { ph[0] = n; phx[0] = x; pw.repaint(); } }
+                            void over(java.awt.event.MouseEvent me) { int n = row(me); if (n >= 0 && "8".equals(it.get(n)[1])) n = -1; over(n, noX(me, n)); }
+                            public void mouseMoved(java.awt.event.MouseEvent me) { over(me); }
+                            public void mouseDragged(java.awt.event.MouseEvent me) { over(me); }
+                            public void mouseExited(java.awt.event.MouseEvent me) { over(-1, false); }
                             public void mouseReleased(java.awt.event.MouseEvent me) {
                                 int n = row(me);
                                 if (n < 0) return;
                                 String[] r = it.get(n);
+                                if ("8".equals(r[1])) return;
+                                if (noX(me, n)) { tl.cmd("playdel", r[2]); r[1] = "8"; over(-1, false); pw.repaint(); return; }      // excluir: a caixa fica aberta
                                 if ("5".equals(r[1])) { pvI = (pvI + 1) % PV.length; r[0] = pvT(); pw.repaint(); return; }
                                 if ("6".equals(r[1])) { prI = (prI + 1) % PR.length; r[0] = prT(); pw.repaint(); return; }
                                 shut.run();
@@ -79649,6 +79691,42 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         java.util.Arrays.sort(l, java.util.Collections.reverseOrder());      // ordem decrescente: o mais novo (rec-DATA-HORA) em cima (pedido do usuario)
         return scrC = l;
     }
+    // X da lista do PLAY: tira o roteiro da lista. Nao apaga de vez: vai para SCRDIR\excluidos (da para trazer de volta pela pasta)
+    void scrDel(String name) {
+        if (name == null || name.isEmpty() || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0 || !name.toLowerCase().endsWith(".txt")) return;
+        try {
+            java.io.File f = new java.io.File(SCRDIR, name), d = new java.io.File(SCRDIR, "excluidos");
+            if (!f.isFile()) return;
+            d.mkdirs();
+            java.nio.file.Files.move(f.toPath(), new java.io.File(d, name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            System.out.println("[yvm] PLAY: roteiro tirado da lista: " + name + " (guardado em " + d + ")");
+        } catch (Throwable e) { System.out.println("[yvm] PLAY: nao deu para excluir " + name + ": " + e); }
+        synchronized (this) { scrCT = 0; }
+    }
+    // tempo de cada roteiro da lista do PLAY: "MS;VELOCIDADE" (soma das esperas do arquivo e a velocidade escrita nele); guardado por arquivo (data + tamanho)
+    final java.util.HashMap<String, String> scrDC = new java.util.HashMap<>();
+    synchronized String[] scrDur(String[] l) {
+        String[] r = new String[l.length];
+        for (int i = 0; i < l.length; i++) {
+            java.io.File f = new java.io.File(SCRDIR, l[i]);
+            String k = l[i] + "/" + f.lastModified() + "/" + f.length(), v = scrDC.get(k);
+            if (v == null) {
+                long ms = 0; double vel = 1;
+                try {
+                    for (String s : java.nio.file.Files.readAllLines(f.toPath(), java.nio.charset.StandardCharsets.UTF_8)) {
+                        s = s.trim();
+                        if (s.startsWith("espera ")) ms += Long.parseLong(s.substring(7).trim());
+                        else if (s.startsWith("velocidade ")) vel = Math.max(0.01, Double.parseDouble(s.substring(11).trim().replace(",", ".")));
+                    }
+                    v = ms + ";" + vel;
+                } catch (Throwable e) { v = ""; }      // arquivo que nao e roteiro gravado: sem tempo
+                if (scrDC.size() > 2000) scrDC.clear();
+                scrDC.put(k, v);
+            }
+            r[i] = v;
+        }
+        return r;
+    }
     void recGap(java.util.ArrayList<String> l) {
         long n = System.nanoTime(), ms = (n - recT) / 1000000;
         if (ms >= 5) { l.add("espera " + ms); recT = n; }
@@ -79728,6 +79806,8 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         playVel = velOv;
         final java.io.File f = new java.io.File(name).isAbsolute() ? new java.io.File(name) : new java.io.File(SCRDIR, name);
         playStop = false;
+        playT0 = System.nanoTime();
+        playFim = "";
         Thread t = new Thread(() -> {
             int feitas = 0;
             try {
@@ -79748,7 +79828,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                     }
                 } catch (Throwable e) { /* VM saindo */ }
                 playKeys.clear(); playB = 0;
-                System.out.println("[yvm] PLAY: " + (playStop ? "parado" : "fim") + " (" + feitas + " vez(es) completas)");
+                String dur = playFmt(System.nanoTime() - playT0, true);
+                System.out.println("[yvm] PLAY: " + (playStop ? "parado" : "fim") + " (" + feitas + " vez(es) completas, tempo " + dur + ")");
+                playFim = "PLAY " + (playStop ? "parado " : "fim ") + dur;
                 playTh = null;
                 Runnable rp = barRepaint;
                 if (rp != null) rp.run();
@@ -79759,7 +79841,23 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         t.start();
         Runnable rp = barRepaint;
         if (rp != null) rp.run();
+        // relogio do PLAY na barra: redesenha enquanto toca
+        Thread tk = new Thread(() -> {
+            try {
+                while (playTh == t) { Thread.sleep(50); Runnable r2 = barRepaint; if (r2 != null) r2.run(); }
+            } catch (InterruptedException e) { /* saindo */ }
+        }, "yvm-play-relogio");
+        tk.setDaemon(true);
+        tk.start();
     }
+    // tempo do roteiro tocado pelo PLAY: mostrado na barra (ao lado dos botoes) enquanto toca e depois de acabar (ate o proximo PLAY)
+    volatile long playT0;
+    volatile String playFim = "";
+    static String playFmt(long ns, boolean dec) {
+        long ms = ns / 1000000L;      // a:b = segundos:milissegundos (pedido do usuario)
+        return ms / 1000 + ":" + String.format("%03d", ms % 1000);
+    }
+    String playTxt() { return playTh != null ? "PLAY " + playFmt(System.nanoTime() - playT0, false) : playFim; }
     // DNS do convidado pelo AdGuard (dns.adguard.com) em vez do resolvedor do host; so na rede NAT. Botao do escudo / -adguard / "adguard on|off" do script; sobrevive ao reset
     volatile boolean adguard;
     final String[] ADG = {"94.140.14.14", "94.140.15.15"};
