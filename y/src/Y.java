@@ -92315,6 +92315,8 @@ Exemplos...
         winget install --id VideoLAN.VLC -e --accept-package-agreements                  # VLC
         winget install --id 9PCFS5B6T72H --accept-package-agreements                     # mspaint
         winget install --id 9WZDNCRFJBH4 --source msstore --accept-package-agreements --accept-source-agreements # ms-photos:
+        winget install --id 9WZDNCRFJBMP -s msstore                                      # ms-windows-store:
+        winget install --id 9PKDZBMV1H3T -s msstore                                      # ms-contact-support:
         winget install --id Python.Python.3.13 -e --accept-package-agreements            # Python 3.13.12 (64-bit)
         winget install --id Python.Launcher -e --accept-package-agreements               # Python Launcher
         winget install Microsoft.DotNet.SDK.10                                           # dotnetcore
