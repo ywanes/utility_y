@@ -72888,7 +72888,7 @@ class Vm{
                         }
                         return;
                     }
-                    case 0xC8: raise(v); return;
+                    case 0xC8: icsSeen(v); raise(v); return;
                     case 0xD0: synchronized (this) { ims |= v; } irqRecheck(); return;
                     case 0xD8: synchronized (this) { ims &= ~v; } irqRecheck(); return;
                     // interrupcao de recepcao logo apos ligar a recepcao pega o driver do Windows despreparado e o trava no logotipo (com -bridge
@@ -72899,6 +72899,37 @@ class Vm{
                     case 0x2810: case 0x3810: synchronized (this) { r[o >> 2] = v & 0xFFFF; } return;
                     default: synchronized (this) { r[(o >> 2) & 0x7FFF] = v; } return;
                 }
+            }
+
+            // diagnostico sempre ligado: o driver do convidado pedindo interrupcao a si mesmo (ICS) milhares de vezes por segundo = ele esta
+            // preso num laco (visto 14 mil/s por 32 s, Windows parado e rede morta depois). Uma linha por segundo de rajada, no maximo 40.
+            long icsT, rxN;
+            int icsN, icsLog;
+            void icsSeen(int v) {
+                String s = null;
+                synchronized (this) {
+                    long now = System.nanoTime();
+                    icsN++;
+                    if (icsT == 0) { icsT = now; icsN = 0; return; }
+                    if (now - icsT < 1000000000L) return;
+                    if (icsN > 2000 && icsLog < 40) {
+                        icsLog++;
+                        int n = r[0x2808 >> 2] / 16, h = r[0x2810 >> 2], t = r[0x2818 >> 2];
+                        long base = (r[0x2800 >> 2] & 0xFFFFFFFFL) | ((long) r[0x2804 >> 2] << 32);
+                        StringBuilder sb = new StringBuilder();
+                        if (n > 0) for (int i = -2; i <= 2; i++) {             // estado (DD/EOP) e tamanho dos descritores em volta do RDH
+                            byte[] d = gread(base + 16L * Math.floorMod(h + i, n), 16);
+                            sb.append(' ').append(Integer.toHexString(d[12] & 255)).append('/').append(le(d).getShort(8) & 0xFFFF);
+                        }
+                        int q; synchronized (wl) { q = rxq.size(); }
+                        s = "[e1000] rajada: " + icsN + " ICS/s valor=" + Integer.toHexString(v) + " icr=" + Integer.toHexString(icr) + " ims=" + Integer.toHexString(ims)
+                            + " rctl=" + Integer.toHexString(r[0x100 >> 2]) + " rdh=" + h + " rdt=" + t + " rdlen=" + n + " tdh=" + r[0x3810 >> 2] + " tdt=" + r[0x3818 >> 2]
+                            + " tdlen=" + r[0x3808 >> 2] / 16 + " tctl=" + Integer.toHexString(r[0x400 >> 2]) + " itr=" + r[0xC4 >> 2] + " rdtr=" + r[0x2820 >> 2] + " radv=" + r[0x282C >> 2]
+                            + " fila=" + q + " entregues=" + rxN + " desc(rdh-2..+2)=" + sb;
+                    }
+                    icsT = now; icsN = 0;
+                }
+                if (s != null) System.err.println(s);
             }
 
             void wake() { synchronized (wl) { kick = true; wl.notifyAll(); } }
@@ -73010,9 +73041,10 @@ class Vm{
                             r[0x2810 >> 2] = (head + 1) % n;
                         }
                         got = true;
+                        rxN++;
                     }
                 }
-                if (got) raise(0x80);                                   // RXT0
+                if (got) raise(0x80);                                  // RXT0
             }
         }
 
