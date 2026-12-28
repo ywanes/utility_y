@@ -69708,6 +69708,20 @@ class Vm{
             }
         }
 
+        // tecla de energia do TECLADO (set 1 E0 5E / set 2 E0 37; no Linux = KEY_POWER). Diferente do botao ACPI, da para segurar:
+        // o Android so mostra o menu de desligar com a tecla segurada (o toque curto so apaga a tela)
+        void powerKey(boolean down) {
+            synchronized (lock) {
+                if ((kCmdByte & 0x10) != 0) return;
+                kEnq(0xE0, false);
+                if ((kCmdByte & 0x40) != 0) kEnq(0x5E | (down ? 0 : 0x80), false);
+                else {
+                    if (!down) kEnq(0xF0, false);
+                    kEnq(0x37, false);
+                }
+            }
+        }
+
         // scancode cru (set 1 / set 2) para teclas sem VK (Alt, SysRq)
         void rawKey(int s1, int s2, boolean down) {
             synchronized (lock) {
@@ -69839,7 +69853,99 @@ class Vm{
         }
 
         // botao de energia ACPI. true = convidado avisado (ele mesmo desliga); false = ninguem escuta (firmware/GRUB)
+        // ANDROID: o botao ACPI chega como toque curto na tecla de energia e o Android so apaga a tela (visto em 28/12: scanout some,
+        // convidado segue ligado). Entao, no Android, o Vm faz o que a pessoa faria: segura a tecla de energia do teclado ate o menu
+        // aparecer e toca no botao de desligar, achado pelo desenho (pwrFind). YVM_ANDPWR=0 volta ao botao ACPI.
+        volatile boolean pwrBusy;
+        // Acha na tela o botao redondo com o simbolo de energia (aro aberto em cima + traco no meio) e devolve o centro {x, y}; null =
+        // nao achou. Nao depende de posicao, ordem, texto nem cor: procura discos de cor lisa (lado entre 1/20 e 1/4 da altura da
+        // tela) e confere o desenho do meio linha a linha. Conferido nas fotos po_1.png (deslogado) e po_10.png (logado): os outros
+        // botoes (Switch user, End session, Restart, Screenshot) e os icones da area de trabalho nao passam.
+        int[] pwrFind(int[] px, int w, int h) {
+            boolean[] seen = new boolean[w * h];
+            int[] st = new int[w * h];
+            int minS = h / 20, maxS = h / 4;
+            for (int s0 = 0; s0 < w * h; s0++) {
+                if (seen[s0]) continue;
+                int seed = px[s0], n = 0, sp = 0, x0 = w, y0 = h, x1 = 0, y1 = 0;
+                st[sp++] = s0; seen[s0] = true;
+                while (sp > 0) {
+                    int p = st[--sp], x = p % w, y = p / w;
+                    n++;
+                    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                    if (x > 0 && !seen[p - 1] && pwrNear(px[p - 1], seed)) { seen[p - 1] = true; st[sp++] = p - 1; }
+                    if (x < w - 1 && !seen[p + 1] && pwrNear(px[p + 1], seed)) { seen[p + 1] = true; st[sp++] = p + 1; }
+                    if (y > 0 && !seen[p - w] && pwrNear(px[p - w], seed)) { seen[p - w] = true; st[sp++] = p - w; }
+                    if (y < h - 1 && !seen[p + w] && pwrNear(px[p + w], seed)) { seen[p + w] = true; st[sp++] = p + w; }
+                }
+                int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+                if (bw < minS || bw > maxS || bh < minS || bh > maxS) continue;
+                double asp = bw / (double) bh, fill = n / (double) (bw * bh);
+                if (asp < 0.88 || asp > 1.14 || fill < 0.60 || fill > 0.82) continue;      // disco: ~0,785 da caixa, menos o desenho
+                int sl = pwrLum(seed), gx0 = w, gy0 = h, gx1 = -1, gy1 = -1;
+                for (int y = y0 + bh / 4; y <= y1 - bh / 4; y++) for (int x = x0 + bw / 4; x <= x1 - bw / 4; x++)
+                    if (Math.abs(pwrLum(px[y * w + x]) - sl) > 50) { if (x < gx0) gx0 = x; if (x > gx1) gx1 = x; if (y < gy0) gy0 = y; if (y > gy1) gy1 = y; }
+                if (gx1 < 0) continue;
+                int gw = gx1 - gx0 + 1, gh = gy1 - gy0 + 1;
+                if (gw < 10 || gh < 10 || gw > gh * 1.25 || gh > gw * 1.25) continue;
+                // faixas escuras de cada linha do desenho: {quantas, inicio da 1a, fim da ultima, inicio e fim da do meio (quando sao 3)}
+                int[][] rw = new int[gh][];
+                for (int y = 0; y < gh; y++) {
+                    int c = 0, a = -1, b = -1, m0 = -1, m1 = -1;
+                    boolean in = false;
+                    for (int x = 0; x <= gw; x++) {
+                        boolean d = x < gw && Math.abs(pwrLum(px[(gy0 + y) * w + gx0 + x]) - sl) > 50;
+                        if (d && !in) { c++; if (a < 0) a = x; if (c == 2) m0 = x; }
+                        if (!d && in) { b = x - 1; if (c == 2) m1 = x - 1; }
+                        in = d;
+                    }
+                    rw[y] = new int[]{c, a, b, m0, m1};
+                }
+                double mid = (gw - 1) / 2.0;
+                int[] top = rw[0], bot = rw[gh - 1], r3 = rw[(int) (gh * 0.32)], r5 = rw[(int) (gh * 0.50)], r7 = rw[(int) (gh * 0.72)];
+                boolean ok = top[0] == 1 && top[2] - top[1] + 1 <= gw * 0.25 && Math.abs((top[1] + top[2]) / 2.0 - mid) <= gw * 0.15      // em cima: so o traco, fino e no meio
+                    && bot[0] == 1 && bot[2] - bot[1] + 1 >= gw * 0.35 && Math.abs((bot[1] + bot[2]) / 2.0 - mid) <= gw * 0.15            // embaixo: o aro fechado
+                    && r7[0] == 2 && r7[1] <= gw * 0.25 && r7[2] >= gw * 0.75;                                                               // mais abaixo: so os dois lados do aro
+                for (int[] r : new int[][]{r3, r5})                                                                                          // meio: aro, traco, aro
+                    ok = ok && r[0] == 3 && r[1] <= gw * 0.25 && r[2] >= gw * 0.75 && Math.abs((r[3] + r[4]) / 2.0 - mid) <= gw * 0.15 && r[4] - r[3] + 1 <= gw * 0.25;
+                if (ok) return new int[]{x0 + bw / 2, y0 + bh / 2};
+            }
+            return null;
+        }
+        int pwrLum(int p) { return (((p >> 16) & 255) * 30 + ((p >> 8) & 255) * 59 + (p & 255) * 11) / 100; }
+        boolean pwrNear(int a, int b) { return Math.abs(((a >> 16) & 255) - ((b >> 16) & 255)) <= 8 && Math.abs(((a >> 8) & 255) - ((b >> 8) & 255)) <= 8 && Math.abs((a & 255) - (b & 255)) <= 8; }
         boolean powerButton() {
+            if (prof("android") && !"0".equals(System.getenv("YVM_ANDPWR"))) {
+                synchronized (lock) { if ((kCmdByte & 0x10) != 0) return false; }
+                if (pwrBusy) return true;
+                pwrBusy = true;
+                Thread t = new Thread(() -> {
+                    try {
+                        // NAO escolher pelo teclado (Tab + Enter): testado em 28/12 e errou nos dois casos (logado saiu da sessao, deslogado
+                        // reiniciou): a ordem e o foco do menu mudam. O Vm olha a tela, acha o DESENHO do botao de desligar e toca nele.
+                        powerKey(true); Thread.sleep(1500); powerKey(false);
+                        int[] at = null;
+                        java.awt.image.BufferedImage im = null;
+                        for (int k = 0; k < 10 && at == null && !stopping; k++) {
+                            Thread.sleep(500);
+                            im = grab(null);
+                            if (im != null) at = pwrFind(im.getRGB(0, 0, im.getWidth(), im.getHeight(), null, 0, im.getWidth()), im.getWidth(), im.getHeight());
+                        }
+                        if (at == null) { System.out.println("[yvm] Power Off (Android): nao achei o botao de desligar na tela; nada foi tocado"); return; }
+                        if (vinp == null || !vinp.ready()) { System.out.println("[yvm] Power Off (Android): achei o botao, mas o convidado nao ligou o toque (tablet); nada foi tocado"); return; }
+                        int tx = (int) (at[0] * 32767L / Math.max(1, im.getWidth() - 1)), ty = (int) (at[1] * 32767L / Math.max(1, im.getHeight() - 1));
+                        vinp.event(tx, ty, 0, 1); Thread.sleep(80); vinp.event(tx, ty, 0, 0);
+                        System.out.println("[yvm] Power Off (Android): botao de desligar tocado em " + at[0] + "," + at[1]);
+                        for (int w = 0; w < 300 && !stopping; w++) Thread.sleep(100);
+                        if (!stopping) System.out.println("[yvm] Power Off (Android): o botao foi tocado, mas o Android nao desligou em 30 s");
+                    } catch (InterruptedException e) { /* saindo */ }
+                    catch (Throwable e) { System.out.println("[yvm] Power Off (Android): erro: " + e); }
+                    finally { pwrBusy = false; }
+                }, "yvm-pwr-android");
+                t.setDaemon(true);
+                t.start();
+                return true;
+            }
             synchronized (pmLock) {
                 if ((pmEn & 0x100) == 0) return false;
                 pmSts |= 0x100;
@@ -75864,7 +75970,7 @@ class Vm{
                     g.drawString(t, tx, (h + fm.getAscent() - fm.getDescent()) / 2);
                     g.setClip(oc);
                     if (ptW > 0 && w - nb * BW - ptW > tx) {
-                        g.setColor(new java.awt.Color(ts.play ? 0xFFFFFF : 0xD0D0D0));
+                        g.setColor(new java.awt.Color(ts.play || ts.rec ? 0xFFFFFF : 0xD0D0D0));
                         g.drawString(ts.pt, w - nb * BW - ptW, (h + fm.getAscent() - fm.getDescent()) / 2);
                     }
                     // --- icones da barra (inicio do desenho). Cores: 0xEDEDED comum e ligado,
@@ -76887,6 +76993,7 @@ class Vm{
                         pc.keyEvent(vk, loc, dn);
                         break;
                     }
+                    case "pkey": pc.powerKey(arg.trim().equals("d")); break;      // pkey d|u: tecla de energia do teclado desce / sobe
                     case "wait": Thread.sleep(Long.parseLong(arg.trim()) * 1000); break;
                     case "line": case "type":
                         for (char c : arg.toCharArray()) typeChar(pc, c);
@@ -78780,6 +78887,8 @@ class Vm{
             } catch (RuntimeException e) { /* fica como veio */ }
             return r;
         }
+        volatile long adgOkT;      // hora da ultima resposta do AdGuard (0 = nunca respondeu)
+        final java.util.concurrent.ConcurrentHashMap<String, Object[]> adgCache = new java.util.concurrent.ConcurrentHashMap<>();   // pergunta (nome+tipo) -> {resposta, hora}
         // pergunta DNS crua ao AdGuard: 1,5 s para cada endereco; null = nenhum respondeu
         byte[] adgAsk(byte[] q) {
             for (String ip : ADG) {
@@ -78791,7 +78900,7 @@ class Vm{
                     java.net.DatagramPacket p = new java.net.DatagramPacket(b, b.length);
                     for (int k = 0; k < 4; k++) {
                         s.receive(p);
-                        if (p.getLength() >= 12 && b[0] == q[0] && b[1] == q[1] && p.getAddress().equals(to.getAddress())) return adgTtl(java.util.Arrays.copyOf(b, p.getLength()));
+                        if (p.getLength() >= 12 && b[0] == q[0] && b[1] == q[1] && p.getAddress().equals(to.getAddress())) { adgOkT = System.nanoTime(); return adgTtl(java.util.Arrays.copyOf(b, p.getLength())); }
                     }
                 } catch (Exception e) { /* tenta o proximo */ }
             }
@@ -78815,10 +78924,33 @@ class Vm{
                     int qend = i + 5;
                     if (qend > q.length) return;
                     int qtype = get16(q, i + 1);
-                    if (adguard) {      // a pergunta vai inteira para o AdGuard (todos os tipos); sem resposta dos 2 enderecos, segue pelo host
-                        byte[] rp = adgAsk(q);
-                        if (rp != null) { sendUdp(DNS, 53, gip, gport, rp, null); log("dns " + name + " tipo " + qtype + " -> adguard, " + rp.length + " bytes"); return; }
-                        if (adgWarn++ < 5) System.err.println("[nat] AdGuard nao respondeu (" + name + "): usando o DNS do host");
+                    if (adguard) {      // a pergunta vai inteira para o AdGuard (todos os tipos)
+                        // Sem resposta: ANTES caia direto no DNS do host, e ai o nome bloqueado (anuncio) resolvia de verdade (log do usuario em
+                        // 28/12: applovin, unity3d; o AdGuard responde esses nomes na hora, entao era pergunta perdida / limite de rajada).
+                        // AGORA: respostas guardadas por ate 60 s (menos perguntas); se o AdGuard respondeu algo nos ultimos 30 s, a falta
+                        // de resposta e perda: tenta de novo e, se nada, devolve "falha" (o convidado repete) em vez de furar o bloqueio.
+                        // So cai no DNS do host quando o AdGuard esta mudo ha mais de 30 s (fora do ar / bloqueado na rede).
+                        String ck = new String(q, 12, qend - 12, java.nio.charset.StandardCharsets.ISO_8859_1).toLowerCase();
+                        Object[] cv = adgCache.get(ck);
+                        byte[] rp = cv != null && System.nanoTime() - (Long) cv[1] < 60000000000L ? ((byte[]) cv[0]).clone() : null;
+                        boolean hit = rp != null;
+                        if (hit) { rp[0] = q[0]; rp[1] = q[1]; }
+                        else {
+                            rp = adgAsk(q);
+                            boolean vivo = adgOkT != 0 && System.nanoTime() - adgOkT < 30000000000L;
+                            if (rp == null && vivo) rp = adgAsk(q);
+                            if (rp == null && vivo) {
+                                byte[] f = java.util.Arrays.copyOf(q, qend);
+                                f[2] = (byte) (0x80 | (q[2] & 1)); f[3] = (byte) 0x82;      // resposta, falha do servidor
+                                for (int z = 6; z < 12; z++) f[z] = 0;
+                                sendUdp(DNS, 53, gip, gport, f, null);
+                                if (adgWarn++ < 5) System.err.println("[nat] AdGuard nao respondeu (" + name + "): devolvida falha (sem usar o DNS do host, para nao furar o bloqueio)");
+                                return;
+                            }
+                            if (rp != null) { if (adgCache.size() > 4000) adgCache.clear(); adgCache.put(ck, new Object[]{rp.clone(), System.nanoTime()}); }
+                        }
+                        if (rp != null) { sendUdp(DNS, 53, gip, gport, rp, null); log("dns " + name + " tipo " + qtype + " -> adguard" + (hit ? " (guardada)" : "") + ", " + rp.length + " bytes"); return; }
+                        if (adgWarn++ < 5) System.err.println("[nat] AdGuard mudo ha mais de 30 s (" + name + "): usando o DNS do host");
                     }
                     java.util.ArrayList<byte[]> ans = new java.util.ArrayList<>();
                     int rcode = 0;
@@ -79763,11 +79895,31 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         java.util.ArrayList<String> l = recL;
         if (l == null) {
             recT = System.nanoTime(); recB = 0; recMv = 0;
-            recL = new java.util.ArrayList<>();
+            recT0 = recT; playFim = ""; playFimT = 0;
+            final java.util.ArrayList<String> nl = new java.util.ArrayList<>();
+            recL = nl;
+            // relogio do REC na barra ("REC a:b", pedido do usuario): redesenha enquanto grava
+            Thread tk = new Thread(() -> {
+                try {
+                    while (recL == nl) { Thread.sleep(50); Runnable r2 = barRepaint; if (r2 != null) r2.run(); }
+                } catch (InterruptedException e) { /* saindo */ }
+            }, "yvm-rec-relogio");
+            tk.setDaemon(true);
+            tk.start();
             System.out.println("[yvm] REC: gravando (cliques, arrastos, roda e teclado). Clique no REC de novo para salvar"
                 + (prof("android") ? ". Android: durante o REC o mouse fica solto e o clique na tela vira toque naquele ponto" : ""));
         } else {
             recL = null;
+            playFim = "REC fim " + playFmt(System.nanoTime() - recT0, true);
+            // o total do REC fica 2 s na barra e some (pedido do usuario)
+            final long some = System.nanoTime() + 2000000000L;
+            playFimT = some;
+            Thread ts = new Thread(() -> {
+                try { Thread.sleep(2050); } catch (InterruptedException e) { return; }
+                if (playFimT == some) { playFim = ""; playFimT = 0; Runnable r2 = barRepaint; if (r2 != null) r2.run(); }
+            }, "yvm-rec-some");
+            ts.setDaemon(true);
+            ts.start();
             synchronized (l) {
                 while (!l.isEmpty() && l.get(0).startsWith("espera ")) l.remove(0);
                 // o fim da gravacao e o Ctrl+Alt que solta o mouse para clicar no REC: nao faz parte do roteiro
@@ -79830,6 +79982,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 playKeys.clear(); playB = 0;
                 String dur = playFmt(System.nanoTime() - playT0, true);
                 System.out.println("[yvm] PLAY: " + (playStop ? "parado" : "fim") + " (" + feitas + " vez(es) completas, tempo " + dur + ")");
+                playFimT = 0;
                 playFim = "PLAY " + (playStop ? "parado " : "fim ") + dur;
                 playTh = null;
                 Runnable rp = barRepaint;
@@ -79857,7 +80010,9 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         long ms = ns / 1000000L;      // a:b = segundos:milissegundos (pedido do usuario)
         return ms / 1000 + ":" + String.format("%03d", ms % 1000);
     }
-    String playTxt() { return playTh != null ? "PLAY " + playFmt(System.nanoTime() - playT0, false) : playFim; }
+    volatile long recT0;      // hora em que o REC comecou
+    volatile long playFimT;   // hora em que o total do REC some da barra (0 = fica, como o do PLAY)
+    String playTxt() { return recL != null ? "REC " + playFmt(System.nanoTime() - recT0, false) : playTh != null ? "PLAY " + playFmt(System.nanoTime() - playT0, false) : playFim; }
     // DNS do convidado pelo AdGuard (dns.adguard.com) em vez do resolvedor do host; so na rede NAT. Botao do escudo / -adguard / "adguard on|off" do script; sobrevive ao reset
     volatile boolean adguard;
     final String[] ADG = {"94.140.14.14", "94.140.15.15"};
