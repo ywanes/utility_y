@@ -72888,7 +72888,18 @@ class Vm{
                         }
                         return;
                     }
-                    case 0xC8: icsSeen(v); raise(v); return;
+                    // ICS = o driver pede interrupcao a si mesmo. O do Windows faz isso em laco quando fica sem buffers de recepcao (espera a
+                    // pilha de rede devolver): atendido na hora eram 14 mil/s, a vCPU 0 so fazia isso, a pilha nunca devolvia nada e o Windows
+                    // parava por 20-30 s (a placa real e o QEMU limitam as interrupcoes por segundo). O primeiro pedido sai na hora; os repetidos
+                    // em menos de 1 ms saem pela thread "e1000", no maximo ~1000/s. Recepcao e transmissao de verdade nao passam por aqui.
+                    case 0xC8: {
+                        icsSeen(v);
+                        long now = System.nanoTime();
+                        if (now - icsRaiseT >= 1000000L) { icsRaiseT = now; raise(v); return; }
+                        synchronized (this) { icsPend |= v; }
+                        wake();
+                        return;
+                    }
                     case 0xD0: synchronized (this) { ims |= v; } irqRecheck(); return;
                     case 0xD8: synchronized (this) { ims &= ~v; } irqRecheck(); return;
                     // interrupcao de recepcao logo apos ligar a recepcao pega o driver do Windows despreparado e o trava no logotipo (com -bridge
@@ -72904,7 +72915,17 @@ class Vm{
             // diagnostico sempre ligado: o driver do convidado pedindo interrupcao a si mesmo (ICS) milhares de vezes por segundo = ele esta
             // preso num laco (visto 14 mil/s por 32 s, Windows parado e rede morta depois). Uma linha por segundo de rajada, no maximo 40.
             long icsT, rxN;
-            int icsN, icsLog;
+            int icsN, icsLog, icsPend;
+            volatile long icsRaiseT;
+            void icsLate() {
+                int p;
+                synchronized (this) { p = icsPend; icsPend = 0; }
+                if (p == 0) return;
+                long d = icsRaiseT + 1000000L - System.nanoTime();
+                if (d > 0) java.util.concurrent.locks.LockSupport.parkNanos(d);
+                icsRaiseT = System.nanoTime();
+                raise(p);
+            }
             void icsSeen(int v) {
                 String s = null;
                 synchronized (this) {
@@ -72996,6 +73017,7 @@ class Vm{
                             kick = false;
                         }
                         if (quit) break;
+                        icsLate();
                         deliver();
                         Thread.sleep(1);
                     }
