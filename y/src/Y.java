@@ -72905,7 +72905,7 @@ class Vm{
                     // interrupcao de recepcao logo apos ligar a recepcao pega o driver do Windows despreparado e o trava no logotipo (com -bridge
                     // sempre ha quadro chegando): espera 1 s, como o QEMU (e1000: Delay flush queue when receive RCTL)
                     case 0x100: synchronized (this) { if ((v & ~r[0x100 >> 2] & 2) != 0) rxT = System.nanoTime() + 1000000000L; r[0x100 >> 2] = v; } wake(); return;
-                    case 0x2818: synchronized (this) { r[0x2818 >> 2] = v; } wake(); return;
+                    case 0x2818: synchronized (this) { r[0x2818 >> 2] = v; rdtHist[rdtHi] = v; rdtHi = (rdtHi + 1) % rdtHist.length; } wake(); return;
                     case 0x3818: synchronized (this) { r[0x3818 >> 2] = v; } txKick(); return;
                     case 0x2810: case 0x3810: synchronized (this) { r[o >> 2] = v & 0xFFFF; } return;
                     default: synchronized (this) { r[(o >> 2) & 0x7FFF] = v; } return;
@@ -72917,6 +72917,44 @@ class Vm{
             long icsT, rxN;
             int icsN, icsLog, icsPend;
             volatile long icsRaiseT;
+            // diagnostico: o anel de recepcao inteiro (D = descritor com quadro entregue e ainda nao recolhido pelo driver, d = entregue sem
+            // fim de quadro, . = livre; [ = RDH, ] = RDT) e os ultimos RDT escritos pelo driver. Chamar com a trava da E1000.
+            final int[] rdtHist = new int[24];
+            int rdtHi, stallLog;
+            long stallT;
+            void ringLog(String why) {
+                int n = r[0x2808 >> 2] / 16, h = r[0x2810 >> 2], t = r[0x2818 >> 2];
+                if (n <= 0 || n > 4096) return;
+                long base = (r[0x2800 >> 2] & 0xFFFFFFFFL) | ((long) r[0x2804 >> 2] << 32);
+                byte[] all = gread(base, 16 * n);
+                StringBuilder sb = new StringBuilder("[e1000] anel (" + why + ") rdh=" + h + " rdt=" + t + " n=" + n + " entregues=" + rxN + ": ");
+                for (int i = 0; i < n; i++) {
+                    if (i == h) sb.append('[');
+                    if (i == t % n) sb.append(']');
+                    int st = all[16 * i + 12] & 255;
+                    sb.append((st & 1) == 0 ? '.' : (st & 2) != 0 ? 'D' : 'd');
+                }
+                sb.append(" | ultimos RDT:");
+                for (int i = 0; i < rdtHist.length; i++) sb.append(' ').append(rdtHist[(rdtHi + i) % rdtHist.length]);
+                System.err.println(sb);
+            }
+            // recepcao parada: ha quadro na fila e o driver nao da descritor (RDH == RDT) ha mais de 3 s
+            void stallCheck() {
+                synchronized (this) {
+                    int n = r[0x2808 >> 2] / 16;
+                    boolean st;
+                    synchronized (wl) { st = !rxq.isEmpty(); }
+                    st = st && n > 0 && (r[0x100 >> 2] & 2) != 0 && r[0x2810 >> 2] == r[0x2818 >> 2] % n;
+                    if (!st) { stallT = 0; return; }
+                    long now = System.nanoTime();
+                    if (stallT == 0) { stallT = now; return; }
+                    if (now - stallT < 3000000000L || stallLog >= 10) return;
+                    stallLog++;
+                    stallT = now + 27000000000L;                       // de novo so daqui a 30 s
+                    ringLog("recepcao parada, fila " + rxq.size());
+                }
+            }
+
             void icsLate() {
                 int p;
                 synchronized (this) { p = icsPend; icsPend = 0; }
@@ -72933,8 +72971,9 @@ class Vm{
                     icsN++;
                     if (icsT == 0) { icsT = now; icsN = 0; return; }
                     if (now - icsT < 1000000000L) return;
-                    if (icsN > 2000 && icsLog < 40) {
+                    if (icsN > 300 && icsLog < 40) {
                         icsLog++;
+                        ringLog("rajada");
                         int n = r[0x2808 >> 2] / 16, h = r[0x2810 >> 2], t = r[0x2818 >> 2];
                         long base = (r[0x2800 >> 2] & 0xFFFFFFFFL) | ((long) r[0x2804 >> 2] << 32);
                         StringBuilder sb = new StringBuilder();
@@ -73019,6 +73058,7 @@ class Vm{
                         if (quit) break;
                         icsLate();
                         deliver();
+                        stallCheck();
                         Thread.sleep(1);
                     }
                 } catch (InterruptedException e) { /* fim */ }
