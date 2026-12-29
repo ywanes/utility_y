@@ -17626,7 +17626,7 @@ while True:
             }        
         }
         if ( !show )
-            System.out.println("Falha ao obter uptime");
+            System.out.println("Falha ao obter uptime - wmic?");
     }
     
     private void cronometro(String parm){
