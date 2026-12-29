@@ -1075,6 +1075,14 @@ cat buffer.log
             }
             return;
         }
+        if ( args[0].equals("controlalt") || args[0].equals("controlaltg") || args[0].equals("controlaltdel") ){
+            try{
+                new Teclas(args[0]);
+            }catch(Exception e){
+                erroFatal(e);
+            }            
+            return;
+        }
         if ( args[0].equals("posicao") ){
             try{
                 if ( ! isWindows() )
@@ -59667,6 +59675,90 @@ exit 0
         2C66:1:-10792 2C67:6:0,-1 2C73:1:-1 2C76:1:-1 2C81:64:-1,0 2D00:26:-7264 A641:20:-1,0 A663:C:-1,0
         A681:18:-1,0 A723:E:-1,0 A733:3E:-1,0 A77A:4:-1,0 A77E:A:0,-1 A78C:1:-1 FF41:1A:-32
         """;
+    }
+}
+//</editor-fold>
+
+//<editor-fold desc="Teclas">
+class Teclas {
+    final int CTRL = java.awt.event.KeyEvent.VK_CONTROL;
+    final int ALT = java.awt.event.KeyEvent.VK_ALT;
+    final int G = java.awt.event.KeyEvent.VK_G;
+    final String JNA_URL = "https://raw.githubusercontent.com/ywanes/utility_y/master/y/utils_lib/jna-5.14.0.jar";
+    final String JNA_SHA = "34ed1e1f27fa896bca50dbc4e99cf3732967cec387a7a0d5e3486c09673fe8c6";
+    final java.io.File JNA_JAR = new java.io.File("c:\\y_lib\\jna-5.14.0.jar");
+
+    Teclas(String op) throws Exception {
+        switch (op) {
+            case "controlalt":
+                pressionar(CTRL, ALT);
+                break;
+            case "controlaltg":
+                pressionar(CTRL, ALT, G);
+                break;
+            case "controlaltdel":
+                enviarSas();
+                break;
+            default:
+                System.err.println("Uso: java Teclas controlalt | controlaltg | controlaltdel");
+        }
+    }
+
+    // aperta na ordem recebida e solta na ordem inversa
+    void pressionar(int... teclas) throws Exception {
+        java.awt.Robot robot = new java.awt.Robot();
+        robot.setAutoDelay(50);
+        int apertadas = 0;
+        try {
+            for (int tecla : teclas) {
+                robot.keyPress(tecla);
+                apertadas++;
+            }
+        } finally {
+            while (apertadas > 0) robot.keyRelease(teclas[--apertadas]);
+        }
+    }
+
+    // sas.dll: void SendSAS(BOOL AsUser). Nao devolve erro: se o Windows recusar, nada acontece.
+    void enviarSas() throws Exception {
+        if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows"))
+            throw new RuntimeException("controlaltdel: apenas Windows");
+        ClassLoader cl = new java.net.URLClassLoader(
+            new java.net.URL[]{ ensureJna().toURI().toURL() }, Teclas.class.getClassLoader());
+        Class<?> cNatLib = cl.loadClass("com.sun.jna.NativeLibrary");
+        Class<?> cFunc   = cl.loadClass("com.sun.jna.Function");
+        java.util.HashMap<String, Object> opts = new java.util.HashMap<>();
+        opts.put("calling-convention", cFunc.getField("ALT_CONVENTION").getInt(null)); // stdcall
+        Object sas = cNatLib.getMethod("getInstance", String.class, java.util.Map.class)
+            .invoke(null, "sas", opts);
+        Object fSendSas = cNatLib.getMethod("getFunction", String.class).invoke(sas, "SendSAS");
+        cFunc.getMethod("invokeVoid", Object[].class)
+            .invoke(fSendSas, (Object) new Object[]{ 0 }); // 0 = chamado como servico/SYSTEM
+        System.out.println("SendSAS chamado");
+    }
+
+    java.io.File ensureJna() throws Exception {
+        if (JNA_JAR.isFile() && sha256(JNA_JAR).equals(JNA_SHA)) return JNA_JAR;
+        JNA_JAR.getParentFile().mkdirs();
+        java.io.File tmp = new java.io.File(JNA_JAR.getPath() + ".part");
+        java.net.URLConnection con = java.net.URI.create(JNA_URL).toURL().openConnection();
+        con.setConnectTimeout(15000);
+        con.setReadTimeout(120000);
+        try (java.io.InputStream in = con.getInputStream()) {
+            java.nio.file.Files.copy(in, tmp.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (!sha256(tmp).equals(JNA_SHA)) {
+            tmp.delete();
+            throw new RuntimeException("jna.jar baixado nao confere (SHA-256)");
+        }
+        java.nio.file.Files.move(tmp.toPath(), JNA_JAR.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        return JNA_JAR;
+    }
+
+    String sha256(java.io.File f) throws Exception {
+        byte[] h = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(java.nio.file.Files.readAllBytes(f.toPath()));
+        return String.format("%064x", new java.math.BigInteger(1, h));
     }
 }
 //</editor-fold>
