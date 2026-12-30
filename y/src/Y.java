@@ -19039,8 +19039,39 @@ while True:
             if ( !isWindows() && !file.setExecutable(true, false) )
                 erroFatal("Erro, não foi possível dar permissão de execução em " + file);
             System.out.println(file);
+            if ( !isWindows() )
+                exeDuploClique();
         }catch(Exception e){
             erroFatal(e);
+        }
+    }
+
+    // o ubuntu nao abre binario com duplo clique, aqui configura uma unica vez para o usuario atual
+    private void exeDuploClique(){
+        try{
+            if ( !new File("/usr/bin/gio").exists() )
+                return;
+            if ( isLinuxRoot() ){
+                System.out.println("obs: duplo clique nao configurado para root, rode y exe com o seu usuario");
+                return;
+            }
+            File desktop=new File(System.getProperty("user.home"), ".local/share/applications/executar.desktop");
+            if ( desktop.exists() )
+                return;
+            Files.createDirectories(desktop.getParentFile().toPath());
+            Files.write(desktop.toPath(), "[Desktop Entry]\nType=Application\nName=Executar\nExec=env %f\nNoDisplay=true\nMimeType=application/x-executable;\n".getBytes());
+            int rc=new ProcessBuilder("/usr/bin/gio", "mime", "application/x-executable", "executar.desktop")
+                .redirectErrorStream(true)
+                .redirectOutput(new File("/dev/null"))
+                .start().waitFor();
+            if ( rc != 0 ){
+                desktop.delete();
+                System.err.println("obs: não foi possível configurar o duplo clique");
+                return;
+            }
+            System.out.println("duplo clique em binarios configurado: " + desktop);
+        }catch(Exception e){
+            System.err.println("obs: não foi possível configurar o duplo clique: " + e);
         }
     }
 
@@ -93991,6 +94022,8 @@ Exemplos...
     obs2: sem parametro o comando é y speed 3
     obs3: para trocar o comando, edite a ultima linha do arquivo no notepad++(Ctrl+End)
     obs4: o a.bat é procurado na pasta atual, na pasta do generic e no PATH
+    obs5: no ubuntu, na primeira vez configura o duplo clique em binarios para o usuario atual(nao root)
+          para desfazer: rm ~/.local/share/applications/executar.desktop
 [y portal]
     uso:
         server : set var="portal" "-server" "-ip" "192.168.0.100" "-porta" "2323" "-pass" "senha" && y var
