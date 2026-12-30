@@ -44587,8 +44587,21 @@ class ArtCraft {
             argv.append(i > 0 ? "," : "").append("'").append(args[i].replace("'", "''")).append("'");
         }
         argv.append(")\n");
-        String codigo = java.util.Base64.getEncoder().encodeToString((argv + script).getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
-        System.exit(new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", codigo).inheritIO().start().waitFor());
+        // script vai por variavel de ambiente: com -EncodedCommand e erros redirecionados o PowerShell emite "#< CLIXML"
+        ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-Command", ". ([scriptblock]::Create($env:ARTCRAFT_SCRIPT))");
+        pb.environment().put("ARTCRAFT_SCRIPT", argv + script);
+        Process p = pb.inheritIO().redirectError(ProcessBuilder.Redirect.PIPE).start();
+        // repassa os erros, menos o aviso de unidade que o PowerShell emite ao iniciar (ISO_8859_1 preserva os bytes)
+        java.nio.charset.Charset bytes = java.nio.charset.StandardCharsets.ISO_8859_1;
+        try (java.io.BufferedReader erros = new java.io.BufferedReader(new java.io.InputStreamReader(p.getErrorStream(), bytes))) {
+            String linha;
+            while ((linha = erros.readLine()) != null) {
+                if (linha.contains("InitializeDefaultDrives")) continue;
+                System.err.write((linha + System.lineSeparator()).getBytes(bytes));
+                System.err.flush();
+            }
+        }
+        System.exit(p.waitFor());
     }
 }
 //</editor-fold>
@@ -59734,7 +59747,7 @@ class Teclas {
         Object fSendSas = cNatLib.getMethod("getFunction", String.class).invoke(sas, "SendSAS");
         cFunc.getMethod("invokeVoid", Object[].class)
             .invoke(fSendSas, (Object) new Object[]{ 0 }); // 0 = chamado como servico/SYSTEM
-        System.out.println("SendSAS chamado");
+        System.out.println("SendSAS chamado\nessa chamada só funciona na conta SYSTEM");
     }
 
     java.io.File ensureJna() throws Exception {
@@ -90724,6 +90737,7 @@ usage:
   [y iso]
   [y cidata]
   [y artcraft]
+  [y controlalt|controlaltg|controlaltdel]
   [y posicao]
   [y vm]
   [y particao|par]
@@ -91099,6 +91113,11 @@ Exemplos...
     y artcraft grid            Planilhas e dados                                 Microsoft Excel             https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-windows-x64-portable.zip
     y artcraft craft-anything  Desenvolvimento com IA                            ?                           https://github.com/storytold/craft-anything/releases/download/v0.7.0/craft-anything-0.7.0-windows-x64-portable.zip
     Total: 17 aplicativos
+[y controlalt|controlaltg|controlaltdel]
+    y controlalt
+    y controlaltg
+    y controlaltdel
+    obs: controlaltdel só funciona na conta SYSTEM
 [y posicao]
     Exemplos:
         y posicao list
