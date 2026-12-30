@@ -246,10 +246,12 @@ function load_history_nick(){
                 if ( tmp[i].indexOf(' ') > 0 ){				
                     let tmp0=tmp[i].substring(tmp[i].indexOf(' ')+1);
 					let tmp2='';
+					if ( tmp0.replace(/^\0+|\0+$/g, "") == '' )
+						continue;
 					try{
 						tmp2=JSON.parse(tmp0);
 					}catch(err){
-						console.log('Erro,  temporarily unavailable => redis_get(" ' + nick_name + this.playlistmovie_v + '*' + '")' + '\n' + tmp0);
+						console.log('Erro,  temporarily unavailable => redis_get(" ' + nick_name + this.playlistmovie_v + '*' + '")' + '\n>' + tmp[i] + '<');
 					}
                     history_nick[tmp2.digest]=tmp2;    					
                     history_nick[tmp2.digest]['pai']=get_pai_digest(tmp2.digest);
