@@ -60125,7 +60125,7 @@ class Vm{
                 return;
             }
             case "gui": case "nogui": case "poweroff": {
-                need(a, 2, a[0] + " <PID>   (PIDs: y vm list)");
+                need(a, 2, a[0] + " <PID | disco.vhdx>   (PIDs: y vm list)");
                 guiCmd(a[0], a[1]);
                 return;
             }
@@ -75357,14 +75357,16 @@ class Vm{
             long traps, emu, pass, nExit, nChk, dIdt, dCr0, dCr3;
             volatile int l2r; volatile long l2rip, l2cr0;      // diagnostico: ultima saida do L2
             VxL2 l2; long tscD, l2n, l2i;      // convidado de dentro: nucleo, TSC do L1 menos o do host, entradas, instrucoes
-            boolean tkPend; long tkRip, tkOld, tkNew;      // YVM_VTXL2TICK: rdx do L2 trocado na escrita do temporizador do APIC, a devolver na volta
+            long l2qual, l2lin; boolean l2core;
+            long l2gpa, l2len; int nInjLog;     // diagnostico: gpa/tamanho da ultima saida do L2 e excecoes que o L1 injetou
+            boolean tkPend; long tkRip, tkOld, tkNew;     // YVM_VTXL2TICK: rdx do L2 trocado na escrita do temporizador do APIC, a devolver na volta
             int dLim;
             long bRip0, bRip1, bLastI, bLastT, bGs; int bLastWhy;       // ultima rajada (diagnostico do BUGCHECK)
             // tempos em ns (diagnostico de 30/12): tEmu = vxEmu inteiro (apanhada ja no Vm ate devolver o L1); tBurst = rajada inteira; dentro dela
             // tLoad, tFin (finish + setRegs), tIrq (vxIrq), tCore (tbStep/step), tVmx (instrucoes de VT-x menos entrada), tL2 (VMLAUNCH/VMRESUME
             // inteiro); dentro do tL2: tNat (vxRunNat) e dentro dele tRun (ioctl RUN da 2a maquina, nRun vezes)
             long tEmu, tBurst, tLoad, tFin, tIrq, tCore, tVmx, tL2, tNat, tRun, nRun;
-            VxL1 l1; long bN, bI, bV, bIfChk, bFx, bTr, bTb, bKgs, bDr; final long[] bWhy = new long[64]; final int[] bOp = new int[512];      // rajadas (vxBurst)
+            VxL1 l1; long bN, bI, bV, bIfChk, bFx, bTr, bTb, bKgs, bDr, bCr2; final long[] bWhy = new long[64]; final int[] bOp = new int[512];      // rajadas (vxBurst)
         }
         final boolean vxNoW = !"1".equals(System.getenv("YVM_VTXWATCH"));      // vigia de escrita na IDT: so pedindo (nao resolveu nada e gasta 2 breakpoints)
         final java.util.ArrayList<Long> vxSiteL = new java.util.ArrayList<>();
@@ -75986,17 +75988,64 @@ class Vm{
                     int r = vmxOp(ln);
                     if (r != 0) { VxExit q = new VxExit(r, 0); q.len = ln[0]; throw q; }
                 }
+                // diagnostico: #UD/#GP que o NUCLEO EM SOFTWARE da ao L2 no caminho puro (passos depois de uma falta): instrucao que a CPU de
+                // verdade faria (VEX/BMI que o nucleo nao tem, MSR fora da lista) vira excecao so quando cai aqui
+                if (natOn && (e.vec == 6 || e.vec == 13 || (cpl == 3 && e.vec != 14)) && nCoreExc++ < 24) {
+                    StringBuilder hb = new StringBuilder();
+                    try { for (int i = 0; i < 12; i++) hb.append(String.format("%02x ", rdl(sbase[1] + ip0 + i, 1, 2) & 255)); } catch (RuntimeException ex) { hb.append("?"); }
+                    vxP("vcpu" + v.id + " puro: o nucleo deu " + (e.vec == 6 ? "#UD" : e.vec == 13 ? "#GP" : "a excecao " + e.vec) + " ao L2: rip=" + Long.toHexString(ip0) + " cpl=" + cpl + " rcx=" + Long.toHexString(g[1]) + " bytes=" + hb + (((excBm >> e.vec) & 1) != 0 ? "(vai ao L1)" : "(direto ao L2)"));
+                }
+                // diagnostico: #PF em modo usuario com endereco na pagina 0 (ponteiro nulo; e assim que o smss.exe do L2 morre): instrucao,
+                // registradores e os ultimos rips que o nucleo rodou em modo usuario
+                if (natOn && cpl == 3 && e.vec == 14 && (cr2 >>> 16) == 0 && nNullPf++ < 8) {
+                    StringBuilder hb = new StringBuilder("vcpu" + v.id + " puro: #PF de ponteiro nulo no L2 (modo usuario, pelo nucleo): rip=" + Long.toHexString(ip0) + " cr2=" + Long.toHexString(cr2) + " erro=" + Long.toHexString(e.err) + " cr3=" + Long.toHexString(cr3) + " rfl=" + Long.toHexString(rfl) + " bytes(-24..+16)=");
+                    try { for (int i = -24; i < 16; i++) hb.append(String.format("%02x", rdl(sbase[1] + ip0 + i, 1, 0) & 255)).append(i == -1 ? " | " : ""); } catch (RuntimeException ex) { hb.append("?"); }
+                    hb.append(" regs=");
+                    for (int i = 0; i < 16; i++) hb.append(Long.toHexString(g[i])).append(i < 15 ? "," : "");
+                    hb.append(" fs=" + Long.toHexString(sbase[4]) + " gs=" + Long.toHexString(sbase[5]) + " ultimos rips do nucleo em modo usuario (antigo -> novo):");
+                    for (int i = Math.max(0, uRipN - 64); i < uRipN; i++) hb.append(" ").append(Long.toHexString(uRip[i & 63]));
+                    vxP(hb.toString());
+                    // os ultimos 40 passos, um por linha: rip, 16 bytes da instrucao e os registradores ANTES dela
+                    for (int i = Math.max(0, uRipN - 40); i < uRipN; i++) {
+                        StringBuilder h2 = new StringBuilder("  passo " + Long.toHexString(uRip[i & 63]) + " bytes=");
+                        try { for (int k = 0; k < 16; k++) h2.append(String.format("%02x", rdl(sbase[1] + uRip[i & 63] + k, 1, 0) & 255)); } catch (RuntimeException ex) { h2.append("?"); }
+                        h2.append(" rax,rcx,rdx,rbx,rsp,rsi,rdi,r8,r9,rfl=");
+                        for (int k = 0; k < 10; k++) h2.append(Long.toHexString(uReg[(i & 63) * 10 + k])).append(k < 9 ? "," : "");
+                        vxP(h2.toString());
+                    }
+                }
                 if (e.vec >= 0 && e.vec < 32 && (excBm >> e.vec & 1) != 0 && (e.vec != 14 || ((e.err & fr(0x4006)) == fr(0x4008)))) {
+                    if (natOn) natUx(2, e.vec, e.err, ip0, cr2, cpl, cr3, g[4]);
                     VxExit q = new VxExit(0, e.vec == 14 ? cr2 : 0);
                     q.info = 0x80000000 | (3 << 8) | (e.hasErr ? 0x800 : 0) | e.vec; q.err = (int) e.err;
                     throw q;
                 }
                 vecInfo = 0x80000000L | (3 << 8) | (e.hasErr ? 0x800 : 0) | e.vec; vecErr = (int) e.err;
-                super.except(e, false);
+                if (natOn) natUx(1, e.vec, e.err, ip0, cr2, cpl, cr3, g[4]);
+                // a entrega troca cpl/SS ANTES de empilhar o quadro (deliver0); se o empilhar sai para o L1 (falta de EPT na pilha do kernel),
+                // a CPU de verdade sai com o estado de ANTES da entrega. Sem desfazer, o L1 reinjetava a excecao com cpl 0 e pilha de usuario
+                // (vw43: smss.exe do L2 morria). YVM_VTXDLV=0 = como antes.
+                int dCpl = cpl, dSel = sel[2], dAt = sattr[2]; long dBa = sbase[2], dLi = slim[2], dSp = g[4], dFl = rfl;
+                try { super.except(e, false); }
+                catch (VxExit q) {
+                    if (dlvFix && cpl != dCpl) {
+                        if (nDlvFix++ < 8) vxP("vcpu" + v.id + " puro: saida " + q.reason + " no meio da entrega da excecao " + Integer.toHexString(e.vec) + " ao L2: estado desfeito (cpl " + cpl + " -> " + dCpl + ") rip=" + Long.toHexString(ip0));
+                        cpl = dCpl; sel[2] = dSel; sattr[2] = dAt; sbase[2] = dBa; slim[2] = dLi; g[4] = dSp; rfl = dFl;
+                    }
+                    throw q;
+                }
                 vecInfo = 0;
             }
+            final boolean dlvFix = !"0".equals(System.getenv("YVM_VTXDLV")); int nDlvFix;
+            final long[] uReg = new long[640];      // rax rcx rdx rbx rsp rsi rdi r8 r9 rfl de cada passo do anel uRip
+            final long[] uRip = new long[64]; int uRipN, nNullPf;    // diagnostico: ultimos rips que o nucleo rodou em modo usuario (L2 puro)
             void step() {
                 f0 = rfl; sp0 = g[4];
+                if (natOn && cpl == 3) {
+                    int ui = (uRipN & 63) * 10;
+                    uReg[ui] = g[0]; uReg[ui + 1] = g[1]; uReg[ui + 2] = g[2]; uReg[ui + 3] = g[3]; uReg[ui + 4] = g[4]; uReg[ui + 5] = g[6]; uReg[ui + 6] = g[7]; uReg[ui + 7] = g[8]; uReg[ui + 8] = g[9]; uReg[ui + 9] = rfl;
+                    uRip[uRipN++ & 63] = rip;
+                }
                 inStep = true;
                 try { step0(); } catch (Exc e) { except(e, true); }
                 inStep = false;
@@ -76209,6 +76258,7 @@ class Vm{
                 tr0S = trSel; tr0B = trB; tr0L = trL; tr0A = trAttr; ld0S = ldtSel; ld0B = ldtB; ld0L = ldtL;
                 mxOk = false; mxSet = false; kgOk = false; kgDirty = false; drOk = false; drDirty = false;
                 cr0 = s.getLong(224); cr2 = s.getLong(232); cr3 = s.getLong(240); cr4 = s.getLong(248); efer = ef;
+                cr20 = cr2;
                 tpr0 = (int) s.getLong(256) & 15; bus.tprSoft = tpr0;
                 cpl = 0; halted = false; shadow = false; triple = false; inStep = false;
                 regs(r);
@@ -76220,7 +76270,10 @@ class Vm{
             void regs(java.nio.ByteBuffer r) { for (int i = 0; i < 16; i++) g[i] = r.getLong(VXR[i]); rip = r.getLong(128); rfl = (r.getLong(136) & ~0x10000L) | 2; }
             void store(java.nio.ByteBuffer r) { for (int i = 0; i < 16; i++) r.putLong(VXR[i], g[i]); r.putLong(128, rip); r.putLong(136, rfl); }
             // o que a rajada mudou fora dos registradores volta para o driver: FPU/SSE e o IRQL (CR8)
+            long cr20;      // CR2 do L1 no comeco da rajada (ver vxCr2)
             void finish(byte[] sb) {
+                boolean set0 = false;
+                if (vxCr2 && cr2 != cr20) { le(sb).putLong(232, cr2); cr20 = cr2; set0 = true; x.bCr2++; }      // "mov cr2" feito pelo nucleo: o driver (e o vxEnter) precisam saber
                 if (kgDirty) { v.setMsr(0xC0000102, kgV); kgDirty = false; kgOk = false; }
                 if (drDirty) {
                     java.nio.ByteBuffer d = le(drB);
@@ -76237,7 +76290,7 @@ class Vm{
                     a.ioc(v.h, 0xa5, xs, null);
                     mxSet = false;
                 }
-                boolean set = false;
+                boolean set = set0;
                 if (trSel != tr0S || trB != tr0B || trL != tr0L || trAttr != tr0A) { natSegPut(sb, 144, trB, trL, trSel, (trAttr & 0xF) | 0x80); tr0S = trSel; tr0B = trB; tr0L = trL; tr0A = trAttr; set = true; x.bTr++; }
                 if (ldtSel != ld0S || ldtB != ld0B || ldtL != ld0L) { natSegPut(sb, 168, ldtB, ldtL, ldtSel, ldtSel == 0 ? 0 : 0x82); ld0S = ldtSel; ld0B = ldtB; ld0L = ldtL; set = true; }
                 if (bus.tprSoft != tpr0) { le(sb).putLong(256, bus.tprSoft); tpr0 = bus.tprSoft; set = true; }
@@ -76464,6 +76517,7 @@ class Vm{
             c.trSel = (int) c.fr(0x80E); c.trB = c.fr(0x6814); c.trL = c.fr(0x480E); c.trAttr = (int) c.fr(0x4822) & 0xF0FF;
             c.gdtB = c.fr(0x6816); c.gdtL = c.fr(0x4810) & 0xFFFF; c.idtB = c.fr(0x6818); c.idtL = c.fr(0x4812) & 0xFFFF;
             c.cr0 = c.fr(0x6800); c.cr3 = c.fr(0x6802); c.cr4 = c.fr(0x6804);
+            if (vxCr2) c.cr2 = s.getLong(232);      // o CR2 nao e trocado pelo VT-x: o L2 entra com o que o L1 deixou (endereco do #PF que ele injeta)
             c.efer = (entry & 0x8000) != 0 ? c.fr(0x2806) : (s.getLong(264) & ~0x500L) | ((entry & 0x200) != 0 ? 0x500 : 0);
             if ((entry & 0x4000) != 0) c.pat = c.fr(0x2804);
             c.rip = c.fr(0x681E); c.g[4] = c.fr(0x681C); c.rfl = c.fr(0x6820) | 2; c.dbg[7] = c.fr(0x681A);
@@ -76495,7 +76549,18 @@ class Vm{
             if ((info & 0x80000000L) != 0) {
                 long nv = ++nInjV[(int) info & 255];
                 natEv(1000 + (info & 0xFFF), c.rip, info, c);
-                if (vxLog && ((int) info & 255) == 0xd1 && (nv == 5000 || nv == 20000)) natEvDump();      // relogio do Windows do L2 ja em regime: mostra a sequencia
+                if (((info >> 8) & 7) == 3) natUx(3, (int) info & 255, c.fr(0x4018), c.rip, s.getLong(232), c.cpl, c.cr3, c.g[4]);
+                // diagnostico: EXCECAO (#UD/#GP/#PF) que o hipervisor de dentro injeta no L2 = ele nao conseguiu atender a ultima saida
+                // (emulador dele falhou?). Vista junto das telas azuis 7e (#GP) e ef (smss.exe morto) do Windows do L2.
+                if (vxLog && ((info >> 8) & 7) == 3 && (((int) info & 255) == 6 || ((int) info & 255) == 13 || ((int) info & 255) == 14) && x.nInjLog++ < 12) {
+                    StringBuilder hb = new StringBuilder();
+                    try { for (int i = 0; i < 16; i++) hb.append(String.format("%02x ", c.rdl(c.sbase[1] + c.rip + i, 1, 2) & 255)); } catch (RuntimeException ex) { hb.append("?"); }
+                    vxP("vcpu" + v.id + " o hipervisor de dentro injetou a excecao " + Integer.toHexString((int) info & 255) + " no L2: erro=" + Long.toHexString(c.fr(0x4018)) + " rip=" + Long.toHexString(c.rip) + " cpl=" + c.cpl + " cr2(L1)=" + Long.toHexString(s.getLong(232)) + " cr3=" + Long.toHexString(c.cr3)
+                        + " rcx=" + Long.toHexString(c.g[1]) + " rsp=" + Long.toHexString(c.g[4]) + " bytes=" + hb + "| saida anterior do L2: motivo=" + x.l2r + " rip=" + Long.toHexString(x.l2rip) + " gpa=" + Long.toHexString(x.l2gpa) + " len=" + x.l2len + " qual=" + Long.toHexString(x.l2qual) + " lin=" + Long.toHexString(x.l2lin) + (x.l2core ? " (saida dada pelo nucleo)" : " (saida da 2a maquina)"));
+                    // tabelas de pagina do L2 para o endereco do #PF (e para o rip): entrada de cada nivel vista pelo L1 (real) e pela 2a maquina (espelho)
+                    if (((int) info & 255) == 14) try { vxP("vcpu" + v.id + " #PF injetado:" + natWalk(c, s.getLong(232)) + (s.getLong(232) != c.rip ? " || rip:" + natWalk(c, c.rip) : "")); } catch (Throwable t) { vxP("andar falhou: " + t); }
+                }
+                if (vxLog && ((int) info & 255) == 0xd1 && (nv == 5000 || nv == 20000 || nv == 60000 || nv == 100000 || nv == 125000)) natEvDump();      // relogio do Windows do L2 ja em regime: mostra a sequencia
             }
             c.pend = (info & 0x80000000L) != 0 ? info : 0; c.pendErr = (int) c.fr(0x4018); c.pendLen = (int) c.fr(0x401A);
             x.l2n++;
@@ -76547,6 +76612,7 @@ class Vm{
         final long[][] vxRing = new long[64][6]; int vxRingI;      // ultimas saidas do L2 (menos 1 e 7), para o diagnostico do reinicio do L2
         void vxLeave(Vcpu v, Vx x, VxL2 c, VxExit e, java.nio.ByteBuffer r, byte[] sb, int exitC) {
             final long vmcs = c.vmcs;
+            x.l2core = c.inStep; x.l2qual = e.qual; x.l2lin = e.lin;
             natEv(e.reason, c.inStep ? c.ip0 : c.rip, e.reason == 48 || e.reason == 49 ? e.gpa : e.qual, c);
             if (e.reason == 49) { if ((e.gpa & ~0xFFFL) == 0xFEE00000L) nApicR[(int) (e.gpa >> 4) & 255]++; else { nDevN++; nDevLast = e.gpa; } }
             if (vxLog && e.reason != 1 && e.reason != 7) synchronized (vxRing) { long[] q = vxRing[vxRingI++ & 63]; q[0] = e.reason; q[1] = c.inStep ? c.ip0 : c.rip; q[2] = e.qual; q[3] = e.gpa; q[4] = c.cr3; q[5] = (System.nanoTime() - aT0) / 1000000; }
@@ -76558,7 +76624,7 @@ class Vm{
                 } else if (e.len < 0) e.len = (int) (c.rip - c.ip0);
                 c.rip = c.ip0;
             }
-            x.l2r = e.reason; x.l2rip = c.rip; x.l2cr0 = c.cr0;
+            x.l2r = e.reason; x.l2rip = c.rip; x.l2cr0 = c.cr0; x.l2gpa = e.gpa; x.l2len = e.len;
             if (vxTickNs > 0 && e.reason == 49 && !x.tkPend) vxTick(v, x, c, e.gpa);
             if (vxLog && e.reason == 0) {       // diagnostico: 1a vez de cada excecao do L2 que vira saida (rip + vetor), com os bytes da instrucao
                 long key = c.rip * 31 + e.info;
@@ -76610,6 +76676,7 @@ class Vm{
             if (vxGsOn) vxGsChk(v, x, vxFieldRd(vmcs, 0x6C02), vxFieldRd(vmcs, 0x6C08), 2, vxFieldRd(vmcs, 0x6C16), e.reason);
             boolean h64 = (exitC & 0x200) != 0;
             long l1efer = s.getLong(264);
+            if (vxCr2) s.putLong(232, c.cr2);      // ...e o L1 volta com o CR2 que o L2 deixou (ele o guarda como o CR2 do convidado)
             seg(sb, 0, 0, -1, (int) vxFieldRd(vmcs, 0xC02), 11, h64 ? 0 : 1, h64 ? 1 : 0);
             final int[] so = {24, 48, 72, 96, 120}, se = {0xC06, 0xC00, 0xC08, 0xC0A, 0xC04};
             for (int i = 0; i < 5; i++) {
@@ -76698,10 +76765,42 @@ class Vm{
             }
             vxP(sb.toString());
         }
+        // ---- relogio ACPI PM do L2 respondido direto pelo Vm (YVM_VTXL2PM=0 desliga) ----
+        // O Linux do nivel 2 le a porta 0x608 (PM timer do Vm de dentro) ~1500 vezes por segundo (45% das saidas do L2 no Alpine, 66% no
+        // Ubuntu) e cada leitura ia ate o hipervisor de dentro e voltava (~0,4 ms). O contador e so um relogio de 3,579545 MHz, 24 bits:
+        // o Vm deixa as primeiras leituras irem ao L1, confere que os valores devolvidos andam nesse ritmo (8 amostras seguidas, 50 ms) e
+        // dai em diante responde sozinho pelo relogio do PC, sempre igual ou a frente do ultimo valor que o L1 deu (nunca anda para tras).
+        // So vale para "in eax, dx" simples na porta 0x608; um valor acima de 24 bits desliga o atalho de vez.
+        final boolean vxL2Pm = !"0".equals(System.getenv("YVM_VTXL2PM"));
+        volatile boolean pmFOn, pmFDead;
+        volatile long pmFV0, pmFT0;
+        long pmFTf; int pmFN, pmFRe;
+        long nPmF, nPmS;
+        int pmFNow() { return (int) ((pmFV0 + (long) ((System.nanoTime() - pmFT0) * 3.579545e-3)) & 0xFFFFFF); }
+        synchronized void pmFSample(long v) {
+            if (pmFOn || pmFDead) return;
+            nPmS++;
+            if (v > 0xFFFFFFL) { pmFDead = true; vxP("puro: relogio PM do L2: valor " + Long.toHexString(v) + " acima de 24 bits, atalho desligado"); return; }
+            long t = System.nanoTime();
+            if (pmFN > 0) {
+                long exp = pmFV0 + (long) ((t - pmFT0) * 3.579545e-3);
+                int diff = ((int) (v - exp) << 8) >> 8;
+                if (Math.abs(diff) <= 7200 + (t - pmFT0) * 3.579545e-3 * 0.02) {
+                    if (diff > 0) pmFV0 += diff;      // amostra menos atrasada: o atalho nunca fica atras de um valor ja entregue
+                    if (++pmFN >= 8 && t - pmFTf >= 50_000_000L) {
+                        pmFOn = true;
+                        vxP("puro: relogio PM do L2 (porta 608) agora respondido pelo Vm: " + pmFN + " amostras em " + (t - pmFTf) / 1000000 + " ms, recomecos=" + pmFRe);
+                    }
+                    return;
+                }
+                pmFRe++;
+            }
+            pmFV0 = v; pmFT0 = t; pmFTf = t; pmFN = 1;
+        }
         final int[] nIoP = new int[65536];      // saidas de E/S do L2 por porta (diagnostico)
         final StringBuilder nSerL = new StringBuilder(); int nSerN;
         String natIoTxt() {
-            StringBuilder sb = new StringBuilder(" cr8=" + nTpr + " cr8Velho=" + nCr8Old + " partidasL2=" + nRst + " portas=");
+            StringBuilder sb = new StringBuilder(" cr8=" + nTpr + " cr8Velho=" + nCr8Old + " partidasL2=" + nRst + " pmDireto=" + nPmF + "(amostras=" + nPmS + (pmFOn ? ",ligado" : pmFDead ? ",morto" : ",aprendendo") + ") portas=");
             int[] best = new int[4];
             java.util.Arrays.fill(best, -1);
             for (int p = 0; p < 65536; p++) { int c = nIoP[p]; if (c == 0) continue; for (int k = 0; k < 4; k++) if (best[k] < 0 || c > nIoP[best[k]]) { for (int j = 3; j > k; j--) best[j] = best[j - 1]; best[k] = p; break; } }
@@ -76712,6 +76811,8 @@ class Vm{
             sb.append(" apic=");
             for (int i = 0; i < 256; i++) if (nApicR[i] != 0) sb.append(Integer.toHexString(i << 4)).append(":").append(nApicR[i]).append(",");
             sb.append(" outros49=").append(nDevN).append("(").append(Long.toHexString(nDevLast)).append(")");
+            { long q = 0; for (Vx vq : vx) if (vq != null) q += vq.bCr2; sb.append(" cr2DaRajada=").append(q); }
+            sb.append(" bpL2=").append(nBpArm).append("/").append(nBpHit).append(" relogioL2=").append(nTkN).append("(").append(nTkAsk / 1000).append("us,fora=").append(nTkSkip).append(")");
             sb.append(" msrFimRajada(w=escrita)=");
             vxMsrBail.entrySet().stream().sorted((p, q) -> Long.compare(q.getValue()[0], p.getValue()[0])).limit(8).forEach(en -> sb.append((en.getKey() >>> 32) != 0 ? "w" : "").append(Long.toHexString(en.getKey() & 0xFFFFFFFFL)).append(":").append(en.getValue()[0]).append(","));
             return sb.toString();
@@ -76721,7 +76822,7 @@ class Vm{
             Vcpu v;
             volatile boolean running;
             byte[] s0, sLast, fLast, fIn;
-            long[] mLast;
+            long[] mLast, dbgSet;      // dbgSet: breakpoints do hipervisor de dentro armados nesta vCPU da 2a maquina (null = nenhum)
             boolean tscOk; long tscWant;
             long cpVmcs = -1, ripPushed = -1, rip1 = -1;
             int same1;
@@ -76731,6 +76832,7 @@ class Vm{
         final StringBuilder nDbgL = new StringBuilder(); final java.util.ArrayDeque<String> nDbgQ = new java.util.ArrayDeque<>();      // porta 0x402 do L2 (texto de depuracao do firmware de dentro): ultimas linhas
         final class NVm {                                 // por VMCS: estado de verdade do L2 durante as saidas inventadas + tabela de CPUID
             boolean hold, shadow;
+            boolean pmPend; long pmRip;      // leitura da porta 608 entregue ao L1: na volta o rax e uma amostra do relogio PM (pmFSample)
             byte[] regs, sregs;
             long[] msr;
             int runs;
@@ -76890,6 +76992,52 @@ class Vm{
                     if (bad) natFlush(k);
                 }
             }
+        }
+
+        // YVM_VTXL2BP=1 (padrao desligado ate uma partida provar): breakpoints de hardware que o hipervisor de dentro armou para o L2 valem
+        // tambem no caminho puro. Sem isso o L2 nunca para neles: o Vm de dentro arma o MSRBP (breakpoint no rdmsr do kernel do Windows) para
+        // responder os MSRs de machine check, que o driver "responde" com LIXO da pilha (x86.c kvm_get_msr_common, default com #if 0: volta 0
+        // sem preencher o dado). Visto na vw33: o Windows do L2 le 179 e recebe ffffaa0a756b8c20, cria registros 'Whea' ate acabar a RAM dele
+        // e fica girando em STATUS_INSUFFICIENT_RESOURCES (c000009a). Aqui: o L1 pede saida de #DB (excBm bit 1) -> a vCPU da 2a maquina roda
+        // com SET_GUEST_DEBUG (DR0-3 = os DR que o L1 deixou carregados, lidos por GET_DEBUGREGS; DR7 = o da VMCS) e a saida 4 (DEBUG) vira
+        // saida 0 com #DB para o L1.
+        // YVM_VTXCR2=0 desliga. O CR2 e um registrador so, que a entrada/saida do VT-x NAO troca: o hipervisor de dentro poe nele o endereco
+        // antes de injetar um #PF no L2 ("mov cr2" logo antes do VMRESUME) e le o do convidado logo depois da saida. O Vm nao passava nem um nem
+        // outro (e o "mov cr2" feito pelo nucleo da rajada se perdia no finish): o #PF injetado chegava ao Windows do L2 com um CR2 velho.
+        // Visto na vw38: #PF erro 4 injetado em smss.exe (cpl 3) e em seguida tela azul ef (processo critico morreu).
+        final boolean vxCr2 = !"0".equals(System.getenv("YVM_VTXCR2"));
+        final boolean vxL2Bp = "1".equals(System.getenv("YVM_VTXL2BP"));
+        long nBpArm, nBpHit, nCoreExc, nBpCore;
+        final boolean vxL2BpN = !"0".equals(System.getenv("YVM_VTXL2BPN"));
+        // diagnostico: ultimas 64 excecoes que chegaram ao L2 por caminho do Vm (1 = entregue pelo nucleo em software, 2 = virou saida para o
+        // L1, 3 = injetada pelo L1); as que a CPU entrega sozinha na 2a maquina nao passam aqui. Impressa na tela azul ef/7e do L2.
+        final long[][] nUx = new long[64][9]; int nUxI;
+        void natUx(int how, int vec, long err, long rip, long cr2, int cpl, long cr3, long rsp) {
+            synchronized (nUx) { long[] q = nUx[nUxI++ & 63]; q[0] = how; q[1] = vec; q[2] = err; q[3] = rip; q[4] = cr2; q[5] = cpl; q[6] = cr3; q[7] = rsp; q[8] = (System.nanoTime() - aT0) / 1000000; }
+        }
+        void natUxDump(String who) {
+            StringBuilder sb = new StringBuilder(who + " ultimas excecoes do L2 pelo Vm (como[1 nucleo,2 saida p/ L1,3 injetada pelo L1] vetor erro rip cr2 cpl cr3 rsp ms):");
+            synchronized (nUx) { for (int i = Math.max(0, nUxI - 64); i < nUxI; i++) { long[] q = nUx[i & 63]; sb.append("\n  ").append(q[0]).append(" ").append(Long.toHexString(q[1])).append(" ").append(Long.toHexString(q[2])).append(" ").append(Long.toHexString(q[3])).append(" ").append(Long.toHexString(q[4])).append(" ").append(q[5]).append(" ").append(Long.toHexString(q[6])).append(" ").append(Long.toHexString(q[7])).append(" ").append(q[8]); } }
+            vxP(sb.toString());
+        }
+        final int vxSlow0 = vxSlowEnv();
+        int vxSlowEnv() { try { String q = System.getenv("YVM_VTXSLOW"); return q == null || q.isEmpty() ? 8 : Math.max(1, Math.min(4096, Integer.parseInt(q.trim()))); } catch (RuntimeException e) { return 8; } }
+        void natDbg(NCpu n, Vcpu v, VxL2 c) {
+            long[] want = null;
+            if (vxL2Bp && (c.excBm & 2) != 0) {
+                want = new long[]{0, 0, 0, 0, c.dbg[7]};
+                if ((c.dbg[7] & 0xFF) != 0) {
+                    try { java.nio.ByteBuffer d = le(a.ioc(v.h, 0xa1, null, new byte[128])); for (int i = 0; i < 4; i++) want[i] = d.getLong(8 * i); }
+                    catch (Throwable t) { if (nBpArm == 0) vxP("vcpu" + v.id + " puro: GET_DEBUGREGS do L1 falhou: " + t); want = null; }
+                }
+            }
+            if (java.util.Arrays.equals(want, n.dbgSet)) return;
+            byte[] g = new byte[72];
+            java.nio.ByteBuffer b = le(g);
+            if (want != null) { b.putInt(0, 1 | 0x20000); for (int i = 0; i < 4; i++) b.putLong(8 + 8 * i, want[i]); b.putLong(8 + 56, want[4]); }
+            try { a.ioc(n.v.h, 0x9b, g, null); } catch (Throwable t) { vxP("vcpu" + v.id + " puro: SET_GUEST_DEBUG da 2a maquina falhou: " + t); return; }
+            n.dbgSet = want;
+            if (want != null && (want[4] & 0xFF) != 0 && nBpArm++ < 4) vxP("vcpu" + v.id + " puro: breakpoints do hipervisor de dentro armados para o L2: dr7=" + Long.toHexString(want[4]) + " dr0-3=" + Long.toHexString(want[0]) + " " + Long.toHexString(want[1]) + " " + Long.toHexString(want[2]) + " " + Long.toHexString(want[3]));
         }
 
         // este VMLAUNCH/VMRESUME pode ir para a CPU de verdade?
@@ -77277,6 +77425,7 @@ class Vm{
                     if (vxLog) vxP("vcpu" + v.id + " puro: CPUID do L2 aprendido com o hipervisor de dentro, " + w.cpRes.size() + " folhas");
                 }
                 if (w.cpTab != null && n.cpVmcs != c.vmcs) { a.ioc(n.v.h, 0x90, w.cpTab, null); n.cpVmcs = c.vmcs; }
+                if (w.pmPend) { w.pmPend = false; if (c.rip == w.pmRip) pmFSample(c.g[0] & 0xFFFFFFFFL); }
                 if (c.pend != 0) vxPend(c);
                 long want = x.tscD + ((c.proc & 8) != 0 ? c.tscOff : 0);
                 if (!n.tscOk || n.tscWant != want) { n.v.tscSet(want); n.tscOk = true; n.tscWant = want; }
@@ -77284,6 +77433,7 @@ class Vm{
                 if (!java.util.Arrays.equals(n.fIn, n.fLast)) a.ioc(n.v.h, 0x8d, n.fIn, null);
                 fpu = true;
                 natPush(n, c, w);
+                if (vxL2Bp || n.dbgSet != null) natDbg(n, v, c);
                 boolean fresh = true;      // o nucleo (c) esta igual a 2a maquina?
                 for (; ; ) {
                     if (fresh && (c.proc & 4) != 0 && (c.rfl & 0x200) != 0 && !c.shadow) return new VxExit(7, 0);      // janela de interrupcao
@@ -77325,10 +77475,22 @@ class Vm{
                         c.fpuIn();
                         try {
                             // a CPU nao andou nada desde a ultima vez (pagina que nao da para espelhar: ROM, dispositivo): passos maiores
-                            n.burst = c.rip == n.ripPushed ? Math.min(n.burst * 2, 4096) : 8;
+                            n.burst = c.rip == n.ripPushed ? Math.min(n.burst * 2, 4096) : vxSlow0;      // YVM_VTXSLOW=N: passos no nucleo depois de uma falta (padrao 8; 1 = so a instrucao da falta)
                             for (int i = 0; i < n.burst; i++) {
                                 if ((i & 63) == 63 && (stopping || System.nanoTime() - t0 > vxSliceNs || vxIrq(v))) throw new VxExit(1, 0);
                                 if ((c.proc & 4) != 0 && (c.rfl & 0x200) != 0 && !c.shadow) throw new VxExit(7, 0);
+                                // breakpoints de execucao do hipervisor de dentro (natDbg) valem tambem nos passos do nucleo: sem isto o rdmsr/wrmsr de
+                                // machine check que o MSRBP de dentro apanha na CPU passava direto aqui e o driver de dentro dava #GP ao L2 (tela azul 7e
+                                // c0000096 em wrmsr 281, vw45). YVM_VTXL2BPN=0 = como antes.
+                                long[] bs = n.dbgSet;
+                                if (bs != null && vxL2BpN && (bs[4] & 0xFF) != 0 && (c.rfl & 0x10000) == 0) {
+                                    for (int k = 0; k < 4; k++) if (((bs[4] >> (2 * k)) & 3) != 0 && ((bs[4] >> (16 + 4 * k)) & 3) == 0 && bs[k] == c.rip) {
+                                        if (nBpCore++ < 6) vxP("vcpu" + v.id + " puro: #DB do L2 entregue ao hipervisor de dentro (pelo nucleo): rip=" + Long.toHexString(c.rip) + " rcx=" + Long.toHexString(c.g[1]) + " bp=" + k);
+                                        VxExit e = new VxExit(0, 1L << k);
+                                        e.info = 0x80000000 | (3 << 8) | 1; e.len = 0;
+                                        throw e;
+                                    }
+                                }
                                 c.step();
                                 if (c.triple) throw new VxExit(2, 0);
                                 if (c.halted) { if ((c.proc & 0x80) != 0) { c.halted = false; c.rip = c.ip0; VxExit q = new VxExit(12, 0); q.len = 1; throw q; } break; }
@@ -77342,6 +77504,7 @@ class Vm{
                             int dir = u.getByte(run + 32), sz = u.getByte(run + 33), port = u.getShort(run + 34) & 0xFFFF, cnt = u.getInt(run + 36);
                             long p = run + u.getLong(run + 40);
                             nIoP[port]++;
+                            if (pmFOn && port == 0x608 && dir == 0 && sz == 4 && cnt == 1) { u.putInt(p, pmFNow()); nPmF++; continue; }      // relogio PM do L2: o Vm responde (ver pmFSample)
                             if (vxLog && port == 0x3F8 && dir == 1 && sz == 1 && nSerN < 600) {      // console serial do L2: copia no registro
                                 for (int i = 0; i < cnt && i < 4096; i++) {
                                     char ch = (char) (u.getByte(p + i) & 255);
@@ -77388,6 +77551,66 @@ class Vm{
                                     long[] st6 = new long[160]; int sn6 = 0;
                                     try { for (; sn6 < 160; sn6++) { st6[sn6] = c.rdl(c.sbase[2] + c.g[4] + 8L * sn6, 8, 0); q6.append(Long.toHexString(st6[sn6])).append(" "); } } catch (RuntimeException ex) { q6.append("?"); }
                                     vxP(q6.toString());
+                                    // tela azul ef do L2 (processo critico morreu): na pilha "ef, EPROCESS"; nome do processo (ImageFileName, deslocamento conforme a versao)
+                                    try { for (int i = 0; i + 1 < sn6; i++) if (st6[i] == 0xEF && (st6[i + 1] >>> 47) == 0x1FFFFL) {
+                                        StringBuilder q8 = new StringBuilder("vcpu" + v.id + " puro: tela azul ef do L2: processo " + Long.toHexString(st6[i + 1]) + " nome em 5a8 / 450 / 338 / 2e0:");
+                                        for (int of : new int[]{0x5a8, 0x450, 0x338, 0x2e0}) {
+                                            q8.append(" '");
+                                            try { for (int k = 0; k < 15; k++) { int ch = (int) c.rdl(st6[i + 1] + of + k, 1, 0) & 255; if (ch == 0) break; q8.append(ch >= 32 && ch < 127 ? (char) ch : '?'); } } catch (RuntimeException ex) { q8.append("?"); }
+                                            q8.append("'");
+                                        }
+                                        vxP(q8.toString());
+                                        natUxDump("vcpu" + v.id + " puro: tela azul ef do L2 (cr3 do processo na hora = " + Long.toHexString(c.cr3) + "):");
+                                        break;
+                                    } } catch (Throwable ex) { vxP("puro: nome do processo falhou: " + ex); }
+                                    // tela azul 7e do L2 (excecao em thread do sistema): na pilha "7e, codigo, endereco, registro da excecao, CONTEXT";
+                                    // mostra a instrucao e rax/rcx/rdx do CONTEXT (c0000096 = #GP: qual MSR em rcx)
+                                    try { for (int i = 0; i + 4 < sn6; i++) if (st6[i] == 0x7E && (st6[i + 1] >>> 28) == 0xFFFFFFFFCL && (st6[i + 2] >>> 47) == 0x1FFFFL && (st6[i + 4] >>> 47) == 0x1FFFFL) {
+                                        StringBuilder q9 = new StringBuilder("vcpu" + v.id + " puro: tela azul 7e do L2: codigo=" + Long.toHexString(st6[i + 1] & 0xFFFFFFFFL) + " em " + Long.toHexString(st6[i + 2]) + " bytes(-16..+16)=");
+                                        try { for (int k = -16; k < 16; k++) q9.append(String.format("%02x", c.rdl(st6[i + 2] + k, 1, 0) & 255)).append(k == -1 ? " | " : ""); } catch (RuntimeException ex) { q9.append("?"); }
+                                        for (int pc = 3; pc <= 4; pc++) {
+                                            q9.append(" | p" + pc + "=" + Long.toHexString(st6[i + pc]) + " +78(rax) +80(rcx) +88(rdx) +f8(rip):");
+                                            try { for (int of : new int[]{0x78, 0x80, 0x88, 0xF8}) q9.append(" ").append(Long.toHexString(c.rdl(st6[i + pc] + of, 8, 0))); } catch (RuntimeException ex) { q9.append(" ?"); }
+                                        }
+                                        // a instrucao de verdade (rip guardado em p3+f8) e o CONTEXT achado na pilha (ContextFlags AMD64 em +30, Rip em +f8)
+                                        long ri9 = 0;
+                                        try { ri9 = c.rdl(st6[i + 3] + 0xF8, 8, 0); } catch (RuntimeException ex) { }
+                                        if ((ri9 >>> 47) == 0x1FFFFL) {
+                                            q9.append(" | instrucao " + Long.toHexString(ri9) + " bytes(-32..+16)=");
+                                            try { for (int k = -32; k < 16; k++) q9.append(String.format("%02x", c.rdl(ri9 + k, 1, 0) & 255)).append(k == -1 ? " | " : ""); } catch (RuntimeException ex) { q9.append("?"); }
+                                            q9.append(" | CONTEXT na pilha:");
+                                            boolean ach9 = false;
+                                            long sp9 = c.sbase[2] + c.g[4];
+                                            try { for (int k = 0; k < 2048 && !ach9; k++) {
+                                                long x9 = sp9 + 8L * k;
+                                                if (c.rdl(x9 + 0xF8, 8, 0) == ri9 && (c.rdl(x9 + 0x30, 4, 0) & 0xFFF00000L) == 0x100000L) {
+                                                    ach9 = true;
+                                                    q9.append(" em " + Long.toHexString(x9) + " rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15=");
+                                                    for (int of = 0x78; of < 0xF8; of += 8) q9.append(" ").append(Long.toHexString(c.rdl(x9 + of, 8, 0)));
+                                                }
+                                            } } catch (RuntimeException ex) { q9.append(" ?"); }
+                                            if (!ach9) q9.append(" nao achado");
+                                        }
+                                        // registro da excecao na pilha (codigo c0000096 em +0, endereco da instrucao em +10): a instrucao que deu o #GP
+                                        q9.append(" | registros c0000096 na pilha:");
+                                        try { long sp8 = c.sbase[2] + c.g[4], last8 = 0; int n8 = 0; for (int k = 0; k < 4096 && n8 < 6; k++) {
+                                            long x8 = sp8 + 8L * k;
+                                            long v8 = c.rdl(x8, 8, 0);
+                                            if ((v8 & 0xFFFFFFFFL) != 0xC0000096L) {      // ou um ponteiro para o registro (ele fica na pilha da thread, outra pilha)
+                                                if ((v8 >>> 47) != 0x1FFFFL || v8 == last8) continue;
+                                                try { if (c.rdl(v8, 8, 0) != 0xC0000096L) continue; } catch (RuntimeException ex) { continue; }
+                                                last8 = v8; x8 = v8;
+                                            }
+                                            long a8;
+                                            try { a8 = c.rdl(x8 + 16, 8, 0); } catch (RuntimeException ex) { continue; }
+                                            if ((a8 >>> 47) != 0x1FFFFL) continue;
+                                            n8++;
+                                            q9.append(" em " + Long.toHexString(x8) + " instrucao " + Long.toHexString(a8) + " bytes(-16..+16)=");
+                                            try { for (int j = -16; j < 16; j++) q9.append(String.format("%02x", c.rdl(a8 + j, 1, 0) & 255)).append(j == -1 ? " | " : ""); } catch (RuntimeException ex) { q9.append("?"); }
+                                        } } catch (RuntimeException ex) { q9.append(" (fim da pilha)"); }
+                                        vxP(q9.toString());
+                                        break;
+                                    } } catch (Throwable ex) { vxP("puro: leitura da tela azul 7e falhou: " + ex); }
                                     // tela azul 0xA do L2 (Rcx = a, Rdx = endereco no CONTEXT guardado na pilha): anda as tabelas de pagina do L2 para esse endereco
                                     try { for (int i = 0; i + 1 < sn6; i++) if (st6[i] == 0xA && (st6[i + 1] >>> 47) == 0x1FFFFL) {
                                         vxP("vcpu" + v.id + " puro: cr2=" + Long.toHexString(c.cr2) + natWalk(c, st6[i + 1]));
@@ -77421,6 +77644,7 @@ class Vm{
                             if (f != null) return f;
                             VxExit e = new VxExit(30, (sz - 1) | (dir == 0 ? 8 : 0) | (d[2] == 1 ? 16 : 0) | (d[3] == 1 ? 32 : 0) | (d[5] >= 0 ? 64 : 0) | ((long) port << 16));
                             e.len = d[0];
+                            if (vxL2Pm && !pmFOn && !pmFDead && port == 0x608 && dir == 0 && sz == 4 && cnt == 1 && d[2] != 1) { w.pmPend = true; w.pmRip = c.rip + d[0]; }
                             return e;
                         }
                         case 5: {      // HLT (o driver ja passou da instrucao)
@@ -77449,6 +77673,16 @@ class Vm{
                             natEv(2000, c.rip, w.cr8, c);
                             nTpr++;
                             continue;
+                        }
+                        case 4: {      // DEBUG: #DB do L2 com os breakpoints do hipervisor de dentro armados (natDbg) -> saida 0 (#DB) para o L1
+                            long d6 = u.getLong(run + 48);
+                            natPull(n, c, w, null);
+                            VxExit f = natOut(x, c, w);
+                            if (f != null) return f;
+                            if (nBpHit++ < 6) vxP("vcpu" + v.id + " puro: #DB do L2 entregue ao hipervisor de dentro: rip=" + Long.toHexString(c.rip) + " rcx=" + Long.toHexString(c.g[1]) + " dr6=" + Long.toHexString(d6));
+                            VxExit e = new VxExit(0, d6 & 0x600FL);
+                            e.info = 0x80000000 | (3 << 8) | 1; e.len = 0;
+                            return e;
                         }
                         case 9: n.v.failDump(); stop("puro: fail_entry da 2a maquina 0x" + Long.toHexString(u.getLong(run + 32))); natPull(n, c, w, null); return new VxExit(1, 0);
                         case 6: stop("puro: acesso do L2 fora do espelho, endereco " + Long.toHexString(u.getLong(run + 32)) + " (aumentar YVM_VTXPUREGB?)"); natPull(n, c, w, null); return new VxExit(1, 0);
@@ -80044,10 +80278,26 @@ class Vm{
         return "\tsnap=" + (snapOn ? 1 : 0) + "\tusa=" + sb;
     }
 
-    // y vm gui PID / nogui PID
+    // "y vm gui ARQUIVO": acha a VM ligada que usa esse disco (-disco ou inserido pela janela; vale tambem com -snapshot)
+    long pidOfDisk(String path) throws Exception {
+        String k = diskKey(path);
+        java.util.ArrayList<Long> hit = new java.util.ArrayList<>();
+        for (long p : ctlPids()) {
+            if (p == ProcessHandle.current().pid()) continue;
+            try {
+                java.util.HashMap<String, String> m = ctlMap(ctlSend(p, "info"));
+                for (String d : m.containsKey("usa") ? m.get("usa").split("\\|") : m.getOrDefault("disco", "").split(";")) if (!d.isEmpty() && k.equals(diskKey(d))) { hit.add(p); break; }
+            } catch (Throwable e) { /* VM que nao responde: segue */ }
+        }
+        if (hit.isEmpty()) throw new RuntimeException("nenhuma VM ligada usa o disco " + path + " (nem e um PID; ver: y vm list)");
+        if (hit.size() > 1) throw new RuntimeException("mais de uma VM usa o disco " + path + ": PIDs " + hit + " (use o PID)");
+        return hit.get(0);
+    }
+
+    // y vm gui PID / nogui PID   (no lugar do PID vale o caminho de um disco da VM)
     void guiCmd(String cmd, String spid) throws Exception {
         long pid;
-        try { pid = Long.parseLong(spid.trim()); } catch (NumberFormatException e) { throw new RuntimeException("PID invalido: " + spid); }
+        try { pid = Long.parseLong(spid.trim()); } catch (NumberFormatException e) { pid = pidOfDisk(spid.trim()); }
         String vis = System.getenv("YVM_VISOR");
         if (cmd.equals("gui") && vis != null && !vis.equals("0")) { telaRun(pid, vis); return; }   // processo aberto pelo telaSpawn
         // gui: na sessao da VM ela mostra a janela dela; em outra sessao a janela abre aqui. VM de versao antiga nao conhece o "tela"
