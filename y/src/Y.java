@@ -60157,6 +60157,10 @@ class Vm{
                 accelCmd(new String[]{"-accel", a[0]});
                 return;
             }
+            case "-test": {
+                plenoTest(a);
+                return;
+            }
             case "pcTest": {
                 pcTest(a);
                 return;
@@ -60249,11 +60253,12 @@ class Vm{
                 vhdxCompact(a[1]);
                 return;
             }
-            case "virglTest": {   // 3D, etapa 1: inicia o renderizador (virglrenderer + OpenGL do host) e mostra a placa
-                glLoad();
-                int r = glInit();
+            case "glserve": glServe(); System.exit(0); return;      // ajudante do 3D em cadeia (ver GlOps); fala por stdin/stdout
+            case "virglTest": {   // 3D, etapa 1: inicia o renderizador (virglrenderer + OpenGL do host, ou o Vm de fora) e mostra a placa
+                int r = glOpen();
                 if (r != 0) throw new RuntimeException("3D nao iniciou (etapa " + r + "): " + glError());
-                System.out.println("virglTest: OK | " + glInfo());
+                System.out.println("virglTest: OK | " + glo.info());
+                if (glo.far()) System.exit(0);
                 glClose();
                 break;
             }
@@ -60524,8 +60529,7 @@ class Vm{
                 -fwd H:V         porta H do host (127.0.0.1) -> porta V do convidado (pode repetir)
                 -tap [NOME]      liga o convidado a um adaptador TAP-Windows do host (NOME = nome da conexao de rede
                                  ou GUID; sem NOME = 1o adaptador TAP livre). Exige o driver tap-windows6 no host: y vm install_tap
-                                 No -ubuntu e no -alpine sao 2 placas: a 1a com internet (NAT; no Ubuntu, ens3) e a 2a no TAP (ens4).
-                                 No -windows e no -android a placa unica vai para o TAP, em vez do NAT.
+                                 Sao SEMPRE 2 placas, em qualquer perfil ou sem perfil: a 1a com internet (NAT; no Ubuntu, ens3) e a 2a no TAP (ens4).
                                  Sem ponte/compartilhamento no Windows o convidado so fala com o host (IP fixo nos dois lados).
                 -bridge [NOME]   poe o convidado na rede local pela placa do host: ele pega IP do roteador, como outro computador.
                                  NOME = nome da conexao de rede ou GUID; sem NOME = a placa em uso (cabo ou Wi-Fi).
@@ -60537,7 +60541,7 @@ class Vm{
                                  No Wi-Fi o convidado sai com o MAC do host; alguns roteadores podem recusar.
                 -mac XX:XX:XX:XX:XX:XX   MAC da placa do -bridge (ou do -tap, sem -bridge). Sem -mac, no -bridge, cada VM tem o seu e ele nao muda.
                 -semRede         sobe com o cabo de rede desligado (a placa existe: o botao de rede da janela liga a qualquer momento).
-                                 Sem -semRede todos os perfis sobem COM rede (NAT; com -tap usa o adaptador TAP; com -bridge, a rede local).
+                                 Sem -semRede todos os perfis sobem COM rede (NAT; com -tap, NAT e TAP; com -bridge, a rede local).
                                  -comRede ainda e aceito (ja e o padrao).
                                  -net none = sem placa. O Windows 11 ja tem o driver da e1000 (rede sem instalar nada).
                                  -net pv = placa paravirtual (mais rapida; o Windows precisa do driver: botao da caixa de ferramentas).
@@ -60794,6 +60798,10 @@ class Vm{
     native long nMirReserve(long size);       // reserva de enderecos para o espelho (0 = falhou)
     native int nMirMap(long sec, long addr, long off, long len, int ro);   // vista de len bytes da secao (a partir de off) em addr; 0 = ok
     native int nMirUnmap(long addr);          // tira a vista (a reserva fica)
+    native int nMirJoin(long addr, long len); // junta pedacos vizinhos sem vista da reserva num so (0 = ok)
+    native int nVkHook();                     // passa a guardar a secao de cada memoria que a yvmvk.dll mapeia (0 = ok); so no ajudante glserve
+    native long nVkSec(long ptr);             // secao da memoria devolvida por vkBlobCreate (0 = nao achou)
+    native long nSecDup(long pid, long h);    // copia para ca a secao h do processo pid (>0) ou -erro
     native void nMirFree(long addr);
     long vxRamSec;                            // secao da RAM do convidado (0 = RAM comum, por VirtualAlloc)
     native long nExecAlloc(long size);        // memoria executavel (JIT do TCG)
@@ -60919,6 +60927,752 @@ class Vm{
         int gb = nGlBind();   // a yvmgl.dll ainda exporta os nomes da classe antiga (Yvm)
         if (gb != 0) throw new RuntimeException("video 3D: yvmgl.dll nao combina com este Vm.java (" + gb + ")");
         glLoaded = true;
+    }
+
+    // ---- 3D EM CADEIA (31/12): VM dentro de VM. O Vm que roda dentro de um convidado sem placa 3D (Windows do nivel 1) nao desenha: manda os
+    // comandos 3D para o Vm de FORA, que desenha e devolve a imagem. O de fora faz igual se tambem estiver dentro de outra VM: a cadeia vai
+    // ate quem tem placa (nivel 3 -> 2 -> 1 -> PC). Caminho: TCP do convidado para 10.0.2.2:GLPORT, que a rede NAT do Vm atende por dentro
+    // (nao abre porta no host) ligando a um ajudante "Vm glserve" (processo proprio: numeros de recurso separados dos da VM de fora, e
+    // se o desenho do nivel de dentro cair a VM de fora segue). Quadro: {int tamanho, byte pedido, dados}, little-endian.
+    // YVM_GLFAR: 0 = desliga (nos dois lados); 1 = usa a cadeia mesmo com placa aqui; proc = teste: ajudante direto, sem rede.
+    // VULKAN (venus): comandos e cercas vao pelo mesmo canal. A memoria da placa NAO e copiada: o ajudante diz ao Vm de fora qual e a secao
+    // de cada blob (quadros de controle, que o GlSock tira do caminho) e o Vm de fora a poe direto no espaco fisico do convidado de DENTRO
+    // (FarMem: na 2a maquina do VT-x, natFar). O sistema do meio nao participa nem ve essa memoria. Precisa do VT-x puro no Vm de fora.
+    // So 1 nivel: Vm de fora que tambem repassa o 3D nao oferece Vulkan ao de dentro.
+    final int GLPORT = 5390, GLMAGIC = 0x33444D56, GLVER = 2;
+    final int FCTL = 1 << 30, FASY = 1 << 29;      // no tamanho do quadro que volta: controle (para o Vm de fora) / aviso fora de hora (cerca)
+    interface FarMem { int map(long sec, long size, long gpa); void unmap(long size, long gpa); }
+    volatile FarMem farMem;      // quem poe memoria no convidado de dentro (VT-x puro; null = nao da)
+    volatile FarMem farProc;     // o mesmo para o teste YVM_GLFAR=proc (o ajudante serve a propria VM)
+    class GlOps {      // o renderizador DESTE nivel (yvmgl.dll)
+        boolean far() { return false; }
+        String error() { return glError(); }
+        String info() { return glInfo(); }
+        void capInfo(int set, int[] o) { glCapInfo(set, o); }
+        void caps(int set, int ver, byte[] o) {
+            glCaps(set, ver, o);
+            if (System.getenv("YVM_GLCAPOFF") != null && set == 2 && o.length >= 396) le(o).putInt(392, le(o).getInt(392) & ~glCapOff());
+        }
+        int resCreate(int[] a) { return glResCreate(a); }
+        void resUnref(int id) { glResUnref(id); }
+        int attach(int id, long[] p, int n) { return glAttach(id, p, n); }
+        void detach(int id) { glDetach(id); }
+        int ctxCreate(int id, byte[] nm, int n) { return glCtxCreate(id, nm, n); }
+        void ctxDestroy(int id) { glCtxDestroy(id); }
+        void ctxRes(int c, int r, boolean at) { glCtxRes(c, r, at); }
+        int submit(int c, byte[] b, int o, int n) { return glSubmit(c, b, o, n); }
+        int xfer(int dir, int[] a, long off) { return glXfer(dir, a, off); }
+        int readScan(int r, int[] px, int w, int h) { return glReadScan(r, px, w, h); }
+        void reset() { glReset(); }
+    }
+    GlOps glo = new GlOps();
+    int glCapOff() { String e = System.getenv("YVM_GLCAPOFF"); return e != null && !e.isEmpty() ? Integer.parseUnsignedInt(e, 16) : 1 << 31; }      // YVM_GLCAPOFF=hex: teste (vale tambem com a placa daqui)
+    // inicia o 3D: placa daqui; sem ela, o Vm de fora. 0 = ok (na thread que vai chamar todo o resto)
+    int glOpen() {
+        if (glo.far()) return 0;
+        String e = System.getenv("YVM_GLFAR");
+        int r = -1;
+        RuntimeException x = null;
+        if (!"1".equals(e) && !"proc".equals(e)) {
+            try { glLoad(); r = glInit(); } catch (Throwable t) { x = new RuntimeException(String.valueOf(t.getMessage()), t); }
+            if (r == 0) return 0;
+        }
+        if (!"0".equals(e)) {
+            GlFar f = glFarOpen("proc".equals(e));
+            if (f != null) { glo = f; return 0; }
+        }
+        if (x != null) throw x;
+        if (!glLoaded) throw new RuntimeException("sem Vm de fora para desenhar o 3D (YVM_GLFAR=" + e + ")");
+        return r;
+    }
+    GlFar glFarOpen(boolean proc) {
+        java.net.Socket s = null;
+        try {
+            if (proc) s = new GlSock(true);
+            else {
+                s = new java.net.Socket();
+                s.connect(new java.net.InetSocketAddress(java.net.InetAddress.getByAddress(new byte[]{10, 0, 2, 2}), GLPORT), 2000);
+                s.setTcpNoDelay(true);
+                s.setSoTimeout(40000);      // o ajudante leva alguns segundos para abrir (mais ainda se ele tambem repassar)
+            }
+            GlFar f = new GlFar(s);
+            if (!proc) s.setSoTimeout(0);
+            return f;
+        } catch (Throwable t) {
+            if (s != null) try { s.close(); } catch (java.io.IOException e) { /* ignorado */ }
+            System.err.println("[vgpu] 3D pelo Vm de fora: nao deu (" + t.getMessage() + ")");
+            return null;
+        }
+    }
+
+    // lado de DENTRO: cada pedido vira um quadro. So espera resposta o que precisa dela (imagem, leitura, tabelas)
+    final class GlFar extends GlOps {
+        final java.net.Socket sock; final java.io.InputStream in; final java.io.OutputStream out;
+        final String inf;
+        byte[] ob = new byte[1 << 16], ib = new byte[1 << 16];
+        java.nio.ByteBuffer o = le(ob);
+        boolean dead, qPend;
+        final class FRes { int[] a; long[] at; long tot; int[] acc; }
+        final java.util.HashMap<Integer, FRes> rs = new java.util.HashMap<>();
+        long nReq, nOut, nIn;
+        GlFar(java.net.Socket s) throws java.io.IOException {
+            sock = s;
+            in = new java.io.BufferedInputStream(s.getInputStream(), 1 << 18);
+            out = new java.io.BufferedOutputStream(s.getOutputStream(), 1 << 18);
+            beg(0, 8); o.putInt(GLMAGIC); o.putInt(GLVER);
+            java.nio.ByteBuffer b = le(call0());
+            if (b.getInt(0) != GLMAGIC || b.getInt(4) != GLVER) throw new java.io.IOException("o Vm de fora e de outra versao");
+            int r = b.getInt(8), n = b.getInt(12);
+            inf = new String(ib, 16, n, java.nio.charset.StandardCharsets.UTF_8);
+            if (r != 0) throw new java.io.IOException("o Vm de fora tambem nao tem 3D: " + inf);
+        }
+        void beg(int op, int max) {
+            if (ob.length < max + 5) ob = new byte[Math.max(max + 5, ob.length * 2)];
+            o = le(ob);
+            o.position(4); o.put((byte) op);
+        }
+        void put(boolean flush) throws java.io.IOException {
+            int n = o.position();
+            o.putInt(0, n - 4);
+            out.write(ob, 0, n);
+            nReq++; nOut += n;
+            if (flush) out.flush();
+        }
+        byte[] call0() throws java.io.IOException {      // manda e espera a resposta (em ib)
+            put(true);
+            if (rq != null) {
+                int k;
+                try { k = rq.take(); } catch (InterruptedException e) { throw new java.io.IOException("interrompido"); }
+                if (k < 0) throw new java.io.IOException("ligacao encerrada pelo Vm de fora");
+                return ib;
+            }
+            byte[] h = in.readNBytes(4);
+            if (h.length < 4) throw new java.io.IOException("ligacao encerrada pelo Vm de fora");
+            int n = le(h).getInt(0);
+            if (n < 0 || n > 1 << 29) throw new java.io.IOException("resposta invalida");
+            if (ib.length < n) ib = new byte[n];
+            if (in.readNBytes(ib, 0, n) != n) throw new java.io.IOException("ligacao encerrada pelo Vm de fora");
+            nIn += n;
+            return ib;
+        }
+        void die(java.io.IOException e) {
+            if (!dead) System.err.println("[vgpu] 3D pelo Vm de fora caiu: " + e.getMessage() + " (a tela para de atualizar; reinicie a VM)");
+            dead = true;
+            try { sock.close(); } catch (java.io.IOException x) { /* ignorado */ }
+        }
+        // Vulkan: as cercas chegam a qualquer hora, entao uma thread le tudo que volta e entrega as respostas ao call()
+        java.util.concurrent.LinkedBlockingQueue<Integer> rq;
+        byte[] capset;
+        String vkErr = "";
+        int vkInit(int v) {
+            beg(20, 4); o.putInt(v);
+            byte[] b = call();
+            if (b == null) { vkErr = "ligacao caiu"; return -1; }
+            java.nio.ByteBuffer q = le(b);
+            int r = q.getInt(0), n = q.getInt(4), m = q.getInt(8);
+            capset = java.util.Arrays.copyOfRange(b, 12, 12 + n);
+            vkErr = r == -77 ? "o Vm de fora nao tem como por memoria neste convidado (precisa do -vtx)" : new String(b, 12 + n, m, java.nio.charset.StandardCharsets.UTF_8);
+            if (r == 0 && rq == null) {
+                rq = new java.util.concurrent.LinkedBlockingQueue<>();
+                Thread t = new Thread(this::reader, "yvm-farread");
+                t.setDaemon(true);
+                t.start();
+            }
+            return r;
+        }
+        void reader() {
+            byte[] h = new byte[4], a = new byte[16];
+            try {
+                for (;;) {
+                    if (in.readNBytes(h, 0, 4) != 4) break;
+                    int n = le(h).getInt(0);
+                    if ((n & FASY) != 0) {
+                        if ((n & ~FASY) != 16 || in.readNBytes(a, 0, 16) != 16) break;
+                        vkFenceCb(le(a).getInt(0), le(a).getInt(4), le(a).getLong(8));
+                        continue;
+                    }
+                    if (n < 0 || n > 1 << 29) break;
+                    if (ib.length < n) ib = new byte[n];      // livre: a resposta anterior ja foi usada (um pedido por vez)
+                    if (in.readNBytes(ib, 0, n) != n) break;
+                    nIn += n;
+                    rq.add(n);
+                }
+            } catch (java.io.IOException e) { /* ligacao fechada */ }
+            rq.add(-1);
+        }
+        int call1() { byte[] b = call(); return b == null ? -1 : le(b).getInt(0); }
+        int vkCtxCreate(int id, byte[] nm, int n) { n = Math.max(0, Math.min(64, n)); beg(21, 8 + n); o.putInt(id); o.putInt(n); o.put(nm, 0, n); return call1(); }
+        void vkCtxDestroy(int id) { beg(22, 4); o.putInt(id); send(true); }
+        int vkSubmit(int ctx, byte[] b, int off, int n) { beg(23, 8 + n); o.putInt(ctx); o.putInt(n); o.put(b, off, n); send(true); return dead ? -1 : 0; }
+        int vkFence(int ctx, int ring, long id) { beg(24, 16); o.putInt(ctx); o.putInt(ring); o.putLong(id); send(true); return dead ? -1 : 0; }
+        int vkBlobCreate(int ctx, int res, long blobId, long size, int flags, long[] r) {
+            beg(25, 28); o.putInt(ctx); o.putInt(res); o.putLong(blobId); o.putLong(size); o.putInt(flags);
+            byte[] b = call();
+            if (b == null) return -1;
+            java.nio.ByteBuffer q = le(b);
+            r[0] = res & 0xFFFFFFFFL; r[1] = q.getLong(8); r[2] = q.getInt(4);      // "endereco" = numero do recurso: a memoria mora la fora
+            return q.getInt(0);
+        }
+        int vkMap(int res, long gpa) { beg(26, 12); o.putInt(res); o.putLong(gpa); return call1(); }
+        void vkUnmap(int res) { beg(27, 4); o.putInt(res); call1(); }      // espera: depois disto o convidado pode reusar o endereco
+        void vkFree(long res) { beg(28, 4); o.putInt((int) res); send(true); }
+        void vkResDestroy(int ctx, int res) { beg(29, 8); o.putInt(ctx); o.putInt(res); send(true); }
+        int vkResImport(int ctx, int res, long size, long[] r) { beg(30, 16); o.putInt(ctx); o.putInt(res); o.putLong(size); int e = call1(); r[0] = res & 0xFFFFFFFFL; r[1] = size; return e; }
+
+        void send(boolean flush) { if (!dead) try { put(flush); } catch (java.io.IOException e) { die(e); } }
+        byte[] call() { if (!dead) try { return call0(); } catch (java.io.IOException e) { die(e); } return null; }
+
+        boolean far() { return true; }
+        String error() { return "3D pelo Vm de fora"; }
+        String info() { return "pelo Vm de fora: " + inf; }
+        void capInfo(int set, int[] r) { beg(1, 4); o.putInt(set); byte[] b = call(); if (b != null) { r[0] = le(b).getInt(0); r[1] = le(b).getInt(4); } }
+        void caps(int set, int ver, byte[] r) {
+            beg(2, 12); o.putInt(set); o.putInt(ver); o.putInt(r.length);
+            byte[] b = call();
+            if (b == null) return;
+            System.arraycopy(b, 0, r, 0, r.length);
+            // esconde ARB_BUFFER_STORAGE (bit 31 de capability_bits, em 392): seria memoria dividida com o renderizador. TRANSFER (17) e
+            // COPY_TRANSFER (26) TEM de aparecer: sem eles o SurfaceFlinger do Android reinicia em laco (31/12, ate com a placa direta)
+            if (set == 2 && r.length >= 396) le(r).putInt(392, le(r).getInt(392) & ~glCapOff());
+        }
+        int resCreate(int[] a) { FRes f = new FRes(); f.a = a.clone(); rs.put(a[0], f); beg(3, 44); for (int k = 0; k < 11; k++) o.putInt(a[k]); send(false); return 0; }
+        void resUnref(int id) { rs.remove(id); beg(4, 4); o.putInt(id); send(false); }
+        int attach(int id, long[] p, int n) {
+            FRes f = rs.get(id);
+            if (f == null) return -22;
+            f.at = java.util.Arrays.copyOf(p, 2 * n); f.tot = 0;
+            for (int k = 0; k < n; k++) f.tot += p[2 * k + 1];
+            beg(5, 12); o.putInt(id); o.putLong(f.tot); send(false);
+            return 0;
+        }
+        void detach(int id) { FRes f = rs.get(id); if (f != null) f.at = null; beg(6, 4); o.putInt(id); send(false); }
+        int ctxCreate(int id, byte[] nm, int n) { n = Math.max(0, Math.min(64, n)); beg(7, 8 + n); o.putInt(id); o.putInt(n); o.put(nm, 0, n); send(false); return 0; }
+        void ctxDestroy(int id) { beg(8, 4); o.putInt(id); send(false); }
+        void ctxRes(int c, int r, boolean at) { beg(9, 12); o.putInt(c); o.putInt(r); o.putInt(at ? 1 : 0); send(false); }
+        int submit(int c, byte[] b, int off, int n) {
+            boolean q = false;
+            java.util.ArrayList<long[]> back = null;
+            java.nio.ByteBuffer s = le(b);
+            for (int p = off, e = off + (n & ~3); p < e; ) {      // {comando 8 bits, objeto 8, tamanho 16 (em palavras)}
+                int h = s.getInt(p), op = h & 255;
+                if (op == 21) q = true;                              // GET_QUERY_RESULT: o resultado e escrito na memoria do convidado
+                else if ((op == 43 || op == 45) && (h >>> 16) >= 13 && p + 4 + 4 * (h >>> 16) <= e) {
+                    // copias dentro dos comandos: TRANSFER3D {res, level, uso, stride, layer_stride, x, y, z, w, h, d, offset, sentido 1 = para a
+                    // placa / 2 = da placa} e COPY_TRANSFER3D {iguais ate d, recurso da memoria, offset, opcoes (bit 1 = da placa)}. A memoria do
+                    // convidado que elas usam vai antes dos comandos, ou volta depois
+                    int id = s.getInt(p + (op == 43 ? 4 : 48));
+                    long mo = s.getInt(p + (op == 43 ? 48 : 52)) & 0xFFFFFFFFL;
+                    boolean rd = op == 43 ? s.getInt(p + 52) == 2 : (h >>> 16) >= 14 && (s.getInt(p + 56) & 2) != 0;
+                    FRes f = rs.get(id), dst = rs.get(s.getInt(p + 4));
+                    if (f != null && f.at != null && mo < f.tot) {
+                        long len = span(dst, f.tot - mo, s.getInt(p + 16), s.getInt(p + 20), s.getInt(p + 36), s.getInt(p + 40), s.getInt(p + 44));
+                        if (rd) { if (back == null) back = new java.util.ArrayList<>(); back.add(new long[]{id, mo, len}); }
+                        else mem(id, f, mo, len);
+                    }
+                }
+                p += 4 + 4 * (h >>> 16);
+            }
+            beg(10, 8 + n); o.putInt(c); o.putInt(n); o.put(b, off, n);
+            send(true);
+            if (back != null) for (long[] r : back) {
+                FRes f = rs.get((int) r[0]);
+                beg(18, 16); o.putInt((int) r[0]); o.putLong(r[1]); o.putInt((int) r[2]);
+                byte[] d = call();
+                if (d != null && le(d).getInt(0) == 0 && f != null && f.at != null) iov(f, r[1], d, 4, (int) r[2], false);
+            }
+            if (q) qPend = true;
+            if (qPend) queries();
+            return 0;
+        }
+        // memoria do convidado -> sombra la fora (sem mandar copiar nada para a placa)
+        void mem(int id, FRes f, long off, long len) {
+            for (int n; len > 0; off += n, len -= n) {
+                n = (int) Math.min(len, 1 << 24);
+                beg(17, 16 + n); o.putInt(id); o.putLong(off); o.putInt(n);
+                iov(f, off, ob, o.position(), n, true);
+                o.position(o.position() + n);
+                send(false);
+            }
+        }
+        // quanto da memoria (que tem max bytes a partir do offset) uma copia de w x h x d no recurso r toca
+        long span(FRes r, long max, int stride, int lstride, int w, int h, int d) {
+            max = Math.min(max, 1 << 29);
+            if (r == null) return max;
+            if (r.a[1] == 0) return Math.min(max, w & 0xFFFFFFFFL);      // buffer
+            long st = stride & 0xFFFFFFFFL, ls = lstride & 0xFFFFFFFFL, hh = Math.max(1, h), dd = Math.max(1, d);
+            return st != 0 && (dd == 1 || ls != 0) ? Math.min(max, ls * (dd - 1) + st * hh) : max;
+        }
+        // resultados de consultas: a memoria dos recursos do tipo CUSTOM que mudou la fora volta para o convidado
+        void queries() {
+            beg(16, 0);
+            byte[] r = call();
+            if (r == null) return;
+            java.nio.ByteBuffer b = le(r);
+            int n = b.getInt(0);
+            for (int k = 0, p = 4; k < n; k++) {
+                int id = b.getInt(p), len = b.getInt(p + 4);
+                FRes f = rs.get(id);
+                if (f != null && f.at != null) iov(f, 0, r, p + 8, len, false);
+                p += 8 + len;
+                qPend = false;
+            }
+        }
+        // memoria do convidado (pares endereco/tamanho) <-> vetor
+        void iov(FRes f, long pos, byte[] b, int bo, int len, boolean get) {
+            final Mem u = unsafe();
+            for (int k = 0; k + 1 < f.at.length && len > 0; k += 2) {
+                long sz = f.at[k + 1];
+                if (pos >= sz) { pos -= sz; continue; }
+                int n = (int) Math.min(len, sz - pos);
+                if (get) u.copyMemory(null, f.at[k] + pos, b, u.B0 + bo, n); else u.copyMemory(b, u.B0 + bo, null, f.at[k] + pos, n);
+                bo += n; len -= n; pos = 0;
+            }
+        }
+        int xfer(int dir, int[] a, long off) {
+            FRes f = rs.get(a[0]);
+            if (f == null || f.at == null || off < 0 || off >= f.tot) return -22;
+            // trecho da memoria do convidado que o pedido toca. a = {res, ctx, level, stride, layer_stride, x, y, z, w, h, d}
+            int st0 = a[3];
+            if (st0 == 0 && a[1] == 0 && a[4] == 0 && a[10] == 1 && f.a[1] == 2) st0 = 4 * f.a[4];      // pedido 2D: 4 bytes por ponto
+            long len = span(f, f.tot - off, st0, a[4], a[8], a[9], a[10]);
+            int n = (int) len;
+            if (dir == 0) {
+                beg(11, 56 + n);
+                for (int k = 0; k < 11; k++) o.putInt(a[k]);
+                o.putLong(off); o.putInt(n);
+                iov(f, off, ob, o.position(), n, true);
+                o.position(o.position() + n);
+                send(false);
+                return 0;
+            }
+            beg(12, 56);
+            for (int k = 0; k < 11; k++) o.putInt(a[k]);
+            o.putLong(off); o.putInt(n);
+            byte[] r = call();
+            if (r == null) return -5;
+            int e = le(r).getInt(0);
+            if (e == 0) iov(f, off, r, 4, n, false);
+            return e;
+        }
+        int readScan(int r, int[] px, int w, int h) {
+            if (r == -1) return 0;
+            if (r < 0) return -1;      // leitura em 2 passos: so com a placa daqui
+            FRes f = rs.get(r);
+            if (f == null) return -22;
+            if (f.acc == null || f.acc.length != w * h) f.acc = new int[w * h];
+            beg(13, 12); o.putInt(r); o.putInt(w); o.putInt(h);
+            byte[] b = call();
+            if (b == null) return -5;
+            java.nio.ByteBuffer q = le(b);
+            int e = q.getInt(0), nb = q.getInt(4), p = 8;
+            if (e != 0) return e;
+            for (int k = 0; k < nb; k++) {      // so as faixas que mudaram desde a ultima leitura deste recurso
+                int y = q.getInt(p), n = q.getInt(p + 4);
+                q.position(p + 8);
+                q.asIntBuffer().get(f.acc, y * w, n * w);
+                p += 8 + 4 * n * w;
+            }
+            System.arraycopy(f.acc, 0, px, 0, w * h);
+            return 0;
+        }
+        void reset() { rs.clear(); qPend = false; beg(14, 0); send(true); }
+    }
+
+    // ligacao com um ajudante "Vm glserve" (stdin/stdout dele) com cara de Socket: para a NAT e como outra conexao qualquer
+    final java.util.concurrent.atomic.AtomicInteger glSrvN = new java.util.concurrent.atomic.AtomicInteger();
+    final class GlSock extends java.net.Socket {
+        final Process p;
+        final boolean self;      // o ajudante serve esta mesma VM (YVM_GLFAR=proc)
+        boolean closed;
+        final java.util.HashMap<Integer, long[]> secs = new java.util.HashMap<>();      // recurso -> {secao, tamanho, endereco no convidado de dentro (-1 = nao mapeado)}
+        FarMem mem() { return self ? farProc : farMem; }
+        void unmap(long[] s) { FarMem m = mem(); if (s != null && s[2] != -1 && m != null) m.unmap(s[1], s[2]); if (s != null) s[2] = -1; }
+        void drop(long[] s) { if (s != null) { unmap(s); nSecFree(s[0], 0); } }
+        // pedido do ajudante a este Vm; o resultado (0 = ok) entra na proxima resposta que passar para o convidado
+        int ctl(java.nio.ByteBuffer b) {
+            synchronized (secs) {
+                int op = b.getInt(0), key = b.getInt(4);
+                switch (op) {
+                    case 0: return mem() == null ? -77 : 0;
+                    case 1: {
+                        long s = closed ? -1 : nSecDup(p.pid(), b.getLong(8));
+                        if (s <= 0) { System.err.println("[vgpu] Vulkan em cadeia: secao do recurso " + key + " nao veio (" + s + ")"); return -5; }
+                        drop(secs.put(key, new long[]{s, b.getLong(16), -1}));
+                        return 0;
+                    }
+                    case 2: {
+                        long[] s = secs.get(key);
+                        FarMem m = mem();
+                        if (s == null || m == null || closed) return -22;
+                        unmap(s);
+                        int r = m.map(s[0], s[1], b.getLong(8));
+                        if (r == 0) s[2] = b.getLong(8); else System.err.println("[vgpu] Vulkan em cadeia: memoria do recurso " + key + " (" + s[1] + " bytes) recusada em " + Long.toHexString(b.getLong(8)) + ": " + r);
+                        return r;
+                    }
+                    case 3: unmap(secs.get(key)); return 0;
+                    case 4: drop(secs.remove(key)); return 0;
+                    default: for (long[] s : secs.values()) drop(s); secs.clear(); return 0;
+                }
+            }
+        }
+        final java.io.InputStream fin = new java.io.InputStream() {
+            final byte[] pre = new byte[8];
+            int pp, pn, left, bad;
+            public int read() throws java.io.IOException { byte[] b = new byte[1]; int k = read(b, 0, 1); return k < 1 ? -1 : b[0] & 255; }
+            public int available() throws java.io.IOException { return pn - pp + Math.min(left, p.getInputStream().available()); }
+            public int read(byte[] b, int off, int len) throws java.io.IOException {
+                if (len == 0) return 0;
+                final java.io.InputStream in = p.getInputStream();
+                for (;;) {
+                    if (pp < pn) { int k = Math.min(len, pn - pp); System.arraycopy(pre, pp, b, off, k); pp += k; return k; }
+                    if (left > 0) { int k = in.read(b, off, Math.min(len, left)); if (k > 0) left -= k; return k; }
+                    if (in.readNBytes(pre, 0, 4) != 4) return -1;
+                    int n = le(pre).getInt(0);
+                    pp = pn = 0;
+                    if ((n & FCTL) != 0) {
+                        byte[] d = in.readNBytes(n & 0xFFFF);
+                        if (d.length < 24) return -1;
+                        int r = ctl(le(d));
+                        if (r != 0) bad = r;
+                        continue;
+                    }
+                    pn = 4; left = n & ~FASY;
+                    if (bad != 0 && (n & FASY) == 0 && left >= 4) {
+                        if (in.readNBytes(4).length != 4) return -1;
+                        le(pre).putInt(4, bad);
+                        pn = 8; left -= 4; bad = 0;
+                    }
+                }
+            }
+        };
+        GlSock(boolean self) throws java.io.IOException {
+            this.self = self;
+            if (Vm.class.getClassLoader() != ClassLoader.getSystemClassLoader()) throw new java.io.IOException("ajudante do 3D precisa do Vm compilado (.class)");
+            if (glSrvN.incrementAndGet() > 4) { glSrvN.decrementAndGet(); throw new java.io.IOException("ja ha 4 ajudantes do 3D"); }
+            boolean ok = false;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(new java.io.File(System.getProperty("java.home"), "bin\\java.exe").getPath(), "-Xmx768m", "-cp", System.getProperty("java.class.path"), Vm.class.getName(), "glserve");
+                if (!"0".equals(pb.environment().get("YVM_GLFAR"))) pb.environment().remove("YVM_GLFAR");      // o ajudante decide sozinho: placa daqui ou o proximo Vm de fora
+                pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+                p = pb.start();
+                ok = true;
+            } finally { if (!ok) glSrvN.decrementAndGet(); }
+        }
+        public java.io.InputStream getInputStream() { return fin; }
+        public java.io.OutputStream getOutputStream() { return p.getOutputStream(); }
+        public void setTcpNoDelay(boolean b) { }
+        public void shutdownOutput() throws java.io.IOException { p.getOutputStream().close(); }
+        public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            glSrvN.decrementAndGet();
+            try { p.getOutputStream().close(); } catch (java.io.IOException e) { /* ja fechado */ }
+            synchronized (secs) { for (long[] s : secs.values()) try { drop(s); } catch (RuntimeException e) { /* a VM de dentro ja acabou */ } secs.clear(); }
+            p.destroy();
+        }
+    }
+
+    // lado de FORA: o ajudante. Le os quadros do stdin e desenha com o renderizador deste nivel (ou repassa: glOpen). Os dados vem de um
+    // convidado: tudo que vira endereco ou tamanho e conferido
+    void glServe() throws Exception {
+        final java.io.OutputStream out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), 1 << 16);
+        System.setOut(System.err);      // o stdout e o canal
+        final java.io.InputStream in = new java.io.BufferedInputStream(new java.io.FileInputStream(java.io.FileDescriptor.in), 1 << 18);
+        final Mem u = unsafe();
+        final java.util.HashMap<Integer, long[]> sh = new java.util.HashMap<>();      // recurso -> {memoria de sombra, tamanho}
+        final java.util.HashMap<Integer, int[]> prev = new java.util.HashMap<>();     // recurso -> ultima imagem mandada
+        final java.util.HashMap<Integer, byte[]> cust = new java.util.HashMap<>();    // recursos CUSTOM (consultas) -> ultimo conteudo mandado
+        byte[] ib = new byte[1 << 16], ob = new byte[1 << 16], cb = new byte[1 << 16];
+        final java.util.HashMap<Integer, int[]> dim = new java.util.HashMap<>();      // recurso -> {largura, altura}
+        final java.util.HashMap<Integer, long[]> vb = new java.util.HashMap<>();      // Vulkan: recurso -> {memoria, tamanho, 1 = buffer de janela importado}
+        final long[] vup = {-1, 0};
+        boolean vk = false;
+        long nVs = 0, nVb = 0, nVm = 0, nVu = 0;
+        int nErr = 0, nScan = 0;
+        int[] cur = new int[0];
+        long memTot = 0;
+        for (;;) {
+            byte[] h = in.readNBytes(4);
+            if (h.length < 4) { if (vk && System.getenv("YVM_GLFARLOG") != null) System.err.println("[glserve] Vulkan: envios=" + nVs + " blobs=" + nVb + " mapeados=" + nVm + " quadros=" + nVu); return; }
+            int n = le(h).getInt(0);
+            if (n < 1 || n > 1 << 29) throw new RuntimeException("glserve: quadro invalido (" + n + ")");
+            if (ib.length < n) ib = new byte[Math.max(n, Math.min(ib.length * 2, 1 << 29))];
+            if (in.readNBytes(ib, 0, n) != n) return;
+            java.nio.ByteBuffer b = le(ib);
+            b.limit(n);
+            int op = b.get(), rn = -1;      // rn = tamanho da resposta (-1 = pedido sem resposta)
+            switch (op) {
+                case 0: {
+                    String s; int r;
+                    try { r = glOpen(); s = r == 0 ? glo.info() : glo.error(); if (r == 0) glo.readScan(-1, null, System.getenv("YVM_GLFARLOG") != null ? 1 : 0, 0); } catch (Throwable t) { r = -1; s = String.valueOf(t.getMessage()); }
+                    byte[] t = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    ob = new byte[Math.max(ob.length, 16 + t.length)];
+                    le(ob).putInt(0, GLMAGIC).putInt(4, b.getInt() == GLMAGIC ? GLVER : 0).putInt(8, r).putInt(12, t.length);
+                    System.arraycopy(t, 0, ob, 16, t.length);
+                    rn = 16 + t.length;
+                    break;
+                }
+                case 1: { int[] o = new int[2]; int s = b.getInt(); if (s == 1 || s == 2) glo.capInfo(s, o); le(ob).putInt(0, o[0]).putInt(4, o[1]); rn = 8; break; }
+                case 2: {
+                    int s = b.getInt(), v = b.getInt(), l = b.getInt();
+                    if (l < 0 || l > 65536) throw new RuntimeException("glserve: tabela invalida");
+                    int[] o = new int[2];
+                    byte[] d = new byte[l];
+                    if (s == 1 || s == 2) glo.capInfo(s, o);
+                    byte[] t = new byte[Math.max(o[1], 4)];
+                    if (o[1] > 0) glo.caps(s, v, t);
+                    System.arraycopy(t, 0, d, 0, Math.min(l, o[1]));
+                    if (ob.length < l) ob = new byte[l];
+                    System.arraycopy(d, 0, ob, 0, l);
+                    rn = l;
+                    break;
+                }
+                case 3: {
+                    int[] a = new int[11];
+                    for (int k = 0; k < 11; k++) a[k] = b.getInt();
+                    int r = glo.resCreate(a);
+                    dim.put(a[0], new int[]{a[4], a[5]});
+                    if (r != 0) System.err.println("[glserve] recurso " + a[0] + " recusado (" + r + ")");
+                    else if ((a[3] & 1 << 17) != 0 && a[4] > 0 && a[4] <= 65536) cust.put(a[0], new byte[a[4]]);
+                    break;
+                }
+                case 4: case 6: {
+                    int id = b.getInt();
+                    if (op == 4) { glo.resUnref(id); dim.remove(id); prev.remove(id); cust.remove(id); } else glo.detach(id);
+                    long[] m = sh.remove(id);
+                    if (m != null) { u.freeMemory(m[0]); memTot -= m[1]; }
+                    break;
+                }
+                case 5: {
+                    int id = b.getInt(); long t = b.getLong();
+                    long[] m = sh.remove(id);
+                    if (m != null) { glo.detach(id); u.freeMemory(m[0]); memTot -= m[1]; }
+                    if (t <= 0 || t > 1L << 30 || memTot + t > 3L << 30) { System.err.println("[glserve] memoria recusada: " + t + " bytes (em uso " + memTot + ")"); break; }
+                    long q = u.allocateMemory(t);
+                    u.setMemory(q, t, (byte) 0);
+                    if (glo.attach(id, new long[]{q, t}, 1) != 0) { u.freeMemory(q); break; }
+                    sh.put(id, new long[]{q, t}); memTot += t;
+                    break;
+                }
+                case 7: { int id = b.getInt(), l = b.getInt(); byte[] nm = new byte[64]; b.get(nm, 0, Math.max(0, Math.min(64, l))); int r = glo.ctxCreate(id, nm, Math.max(0, Math.min(64, l))); if (r != 0) System.err.println("[glserve] contexto " + id + " recusado (" + r + ")"); break; }
+                case 8: glo.ctxDestroy(b.getInt()); break;
+                case 9: { int c = b.getInt(), r = b.getInt(); glo.ctxRes(c, r, b.getInt() != 0); break; }
+                case 10: {
+                    int c = b.getInt(), l = b.getInt();
+                    if (l < 0 || l > b.remaining()) throw new RuntimeException("glserve: comandos cortados");
+                    if (cb.length < l) cb = new byte[Math.max(l, cb.length * 2)];      // alinhado: no quadro os comandos comecam no byte 9
+                    System.arraycopy(ib, b.position(), cb, 0, l);
+                    if (vk) nVu += vkShow(vb, dim, sh, vup);
+                    int r = glo.submit(c, cb, 0, l);
+                    if (r != 0 && nErr++ < 20) System.err.println("[glserve] comandos recusados no contexto " + c + " (" + r + ")");
+                    break;
+                }
+                case 11: case 12: {
+                    int[] a = new int[11];
+                    for (int k = 0; k < 11; k++) a[k] = b.getInt();
+                    long off = b.getLong(); int l = b.getInt();
+                    long[] m = sh.get(a[0]);
+                    boolean ok = m != null && l >= 0 && l <= 1 << 29 && off >= 0 && off + l <= m[1] && (op == 12 || l <= b.remaining());
+                    if (op == 11) {
+                        int r = -22;
+                        if (ok) { u.copyMemory(ib, u.B0 + b.position(), null, m[0] + off, l); r = glo.xfer(0, a, off); }
+                        if (r != 0 && nErr++ < 20) System.err.println("[glserve] copia para o recurso " + a[0] + " recusada (" + r + (ok ? "" : ", sem memoria") + ")");
+                        break;
+                    }
+                    if (l < 0 || l > 1 << 29) throw new RuntimeException("glserve: leitura invalida");
+                    if (ob.length < 4 + l) ob = new byte[4 + l];
+                    int r = ok ? glo.xfer(1, a, off) : -22;
+                    if (ok) u.copyMemory(null, m[0] + off, ob, u.B0 + 4, l);
+                    le(ob).putInt(0, r);
+                    rn = 4 + (ok ? l : 0);
+                    break;
+                }
+                case 17: case 18: {      // so a sombra: memoria usada pelas copias dentro dos comandos
+                    long[] m = sh.get(b.getInt());
+                    long off = b.getLong(); int l = b.getInt();
+                    boolean ok = m != null && l >= 0 && l <= 1 << 29 && off >= 0 && off + l <= m[1] && (op == 18 || l <= b.remaining());
+                    if (op == 17) {
+                        if (ok) u.copyMemory(ib, u.B0 + b.position(), null, m[0] + off, l);
+                        else if (nErr++ < 20) System.err.println("[glserve] memoria de copia fora do recurso (" + off + "+" + l + ", tem " + (m == null ? -1 : m[1]) + ")");
+                        break;
+                    }
+                    if (ok && ob.length < 4 + l) ob = new byte[4 + l];
+                    if (ok) u.copyMemory(null, m[0] + off, ob, u.B0 + 4, l);
+                    le(ob).putInt(0, ok ? 0 : -22);
+                    rn = 4 + (ok ? l : 0);
+                    break;
+                }
+                case 13: {
+                    int id = b.getInt(), w = b.getInt(), ht = b.getInt();
+                    if (w < 1 || ht < 1 || (long) w * ht > 64L << 20) throw new RuntimeException("glserve: tela invalida");
+                    int t = w * ht;
+                    if (cur.length != t) cur = new int[t];
+                    int r = glo.readScan(id, cur, w, ht);
+                    if (System.getenv("YVM_GLFARLOG") != null && nScan++ % 40 == 0) { int z = 0; for (int k = 0; k < t; k += 97) if ((cur[k] & 0xFFFFFF) != 0) z++; System.err.println("[glserve] tela " + id + " " + w + "x" + ht + " r=" + r + " pontos acesos=" + z * 97L * 100 / t + "%"); }
+                    int[] pv = prev.get(id);
+                    boolean all = pv == null || pv.length != t;
+                    if (ob.length < 8 + 4 * t + 8 * ht) ob = new byte[8 + 4 * t + 8 * ht];
+                    java.nio.ByteBuffer o = le(ob);
+                    int nb = 0, p = 8;
+                    if (r == 0) {
+                        final int F = 8;      // linhas por faixa
+                        for (int y = 0; y < ht; ) {
+                            int e = y;
+                            while (e < ht) { int z = Math.min(ht, e + F); if (!all && java.util.Arrays.equals(cur, e * w, z * w, pv, e * w, z * w)) break; e = z; }
+                            if (e > y) {
+                                o.putInt(p, y).putInt(p + 4, e - y).position(p + 8);
+                                o.asIntBuffer().put(cur, y * w, (e - y) * w);
+                                p += 8 + 4 * (e - y) * w; nb++;
+                            }
+                            y = Math.min(ht, e + F);
+                        }
+                        prev.put(id, cur); cur = all ? new int[t] : pv;
+                    }
+                    o.putInt(0, r).putInt(4, nb);
+                    rn = p;
+                    break;
+                }
+                case 14: {
+                    for (int id : sh.keySet()) glo.detach(id);
+                    glo.reset();
+                    for (long[] m : sh.values()) u.freeMemory(m[0]);
+                    sh.clear(); prev.clear(); cust.clear(); memTot = 0;
+                    break;
+                }
+                case 16: {      // resultados de consultas que mudaram; espera ate 4 ms pela placa
+                    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                    int k = 0;
+                    for (int v = 0; v < 4 && k == 0; v++) {
+                        if (v > 0) Thread.sleep(1);
+                        glo.submit(0, new byte[4], 0, 0);      // so faz o virgl conferir o que ficou pronto
+                        for (java.util.Map.Entry<Integer, byte[]> e : cust.entrySet()) {
+                            long[] m = sh.get(e.getKey());
+                            byte[] a = e.getValue();
+                            if (m == null || m[1] < a.length) continue;
+                            byte[] t = new byte[a.length];
+                            u.copyMemory(null, m[0], t, u.B0, t.length);
+                            if (java.util.Arrays.equals(t, a)) continue;
+                            e.setValue(t);
+                            byte[] c = new byte[8];
+                            le(c).putInt(0, e.getKey()).putInt(4, t.length);
+                            o.write(c, 0, 8); o.write(t, 0, t.length);
+                            k++;
+                        }
+                    }
+                    rn = 4 + o.size();
+                    if (ob.length < rn) ob = new byte[rn];
+                    le(ob).putInt(0, k);
+                    System.arraycopy(o.toByteArray(), 0, ob, 4, o.size());
+                    break;
+                }
+                // ---- Vulkan
+                case 20: {
+                    int vv = b.getInt(), r;
+                    String s = "";
+                    byte[] cs = new byte[0];
+                    try {
+                        if (glo.far()) { r = -78; s = "o Vm de fora tambem esta dentro de outro Vm (Vulkan so passa 1 nivel)"; }
+                        else {
+                            vkLoad();
+                            if (vk) { vkClose(); for (long[] q : vb.values()) vkBlobUnmap(q[0]); vb.clear(); farCtl(out, 5, 0, 0, 0); }
+                            r = nVkHook();
+                            if (r != 0) s = "gancho da yvmvk.dll: " + r;
+                            else if ((r = vkInit()) != 0) s = "etapa " + r + ": " + vkError();
+                            else {
+                                vkFenceSink = f -> {
+                                    byte[] a = new byte[20];
+                                    le(a).putInt(0, 16 | FASY).putInt(4, (int) f[0]).putInt(8, (int) f[1]).putLong(12, f[2]);
+                                    synchronized (out) { try { out.write(a); out.flush(); } catch (java.io.IOException e) { /* o convidado foi embora */ } }
+                                };
+                                vkResRead(-1, 1L, vv);
+                                cs = new byte[vkCapset(null)];
+                                vkCapset(cs);
+                                vk = true;
+                                farCtl(out, 0, 0, 0, 0);      // o Vm de fora consegue por a memoria no convidado? (se nao, ele troca o resultado)
+                            }
+                        }
+                    } catch (Throwable t) { r = -1; s = String.valueOf(t.getMessage()); }
+                    byte[] t = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    rn = 12 + cs.length + t.length;
+                    if (ob.length < rn) ob = new byte[rn];
+                    le(ob).putInt(0, r).putInt(4, cs.length).putInt(8, t.length);
+                    System.arraycopy(cs, 0, ob, 12, cs.length);
+                    System.arraycopy(t, 0, ob, 12 + cs.length, t.length);
+                    break;
+                }
+                case 21: case 22: case 23: case 24: case 25: case 26: case 27: case 28: case 29: case 30: {
+                    if (!vk) throw new RuntimeException("glserve: Vulkan nao iniciado");
+                    int x = b.getInt(), r = 0;
+                    switch (op) {
+                        case 21: { int l = Math.max(0, Math.min(64, b.getInt())); byte[] nm = new byte[64]; b.get(nm, 0, l); r = vkCtxCreate(x, nm, l); rn = 4; break; }
+                        case 22: vkCtxDestroy(x); break;
+                        case 23: {
+                            int l = b.getInt();
+                            if (l < 0 || l > b.remaining()) throw new RuntimeException("glserve: comandos cortados");
+                            nVs++;
+                            if (vkSubmit(x, ib, b.position(), l) != 0 && nErr++ < 20) System.err.println("[glserve] Vulkan: comandos recusados no contexto " + x);
+                            break;
+                        }
+                        case 24: { int ring = b.getInt(); long id = b.getLong(); if (vkFence(x, ring, id) != 0) vkFenceCb(x, ring, id); break; }      // recusada: solta na hora
+                        case 25: {
+                            int res = b.getInt(); long bid = b.getLong(), sz = b.getLong(); int fl = b.getInt();
+                            long[] q = new long[3];
+                            r = sz <= 0 || sz > 8L << 30 || vb.containsKey(res) ? -22 : vkBlobCreate(x, res, bid, sz, fl, q);
+                            if (r == 0) {
+                                vb.put(res, new long[]{q[0], q[1], 0}); nVb++;
+                                farCtl(out, 1, res, nVkSec(q[0]), q[1]);
+                            } else if (nErr++ < 20) System.err.println("[glserve] Vulkan: blob " + res + " (id " + bid + ", " + sz + " bytes) recusado (" + r + ")");
+                            le(ob).putInt(4, (int) q[2]).putLong(8, q[1]);
+                            rn = 16;
+                            break;
+                        }
+                        case 26: nVm++; farCtl(out, 2, x, b.getLong(), 0); rn = 4; break;
+                        case 27: farCtl(out, 3, x, 0, 0); rn = 4; break;
+                        case 28: { long[] q = vb.remove(x); if (q != null) { if (q[2] == 0) farCtl(out, 4, x, 0, 0); vkBlobUnmap(q[0]); } break; }
+                        case 29: vkResDestroy(x, b.getInt()); break;
+                        case 30: {
+                            int res = b.getInt(); long sz = b.getLong();
+                            long[] q = new long[2];
+                            r = sz <= 0 || sz > 1L << 30 || vb.containsKey(res) || !dim.containsKey(res) ? -22 : vkResImport(x, res, sz, q);
+                            if (r == 0) vb.put(res, new long[]{q[0], q[1], 1});
+                            rn = 4;
+                            break;
+                        }
+                    }
+                    if (rn >= 0) le(ob).putInt(0, r);
+                    break;
+                }
+                default: throw new RuntimeException("glserve: pedido " + op + " desconhecido");
+            }
+            if (rn >= 0) synchronized (out) { le(h).putInt(0, rn); out.write(h); out.write(ob, 0, rn); out.flush(); }
+        }
+    }
+
+    // quadro de controle do ajudante para o Vm que o abriu (GlSock.ctl); sai antes da resposta seguinte
+    void farCtl(java.io.OutputStream out, int op, int key, long a, long b) throws java.io.IOException {
+        byte[] q = new byte[28];
+        le(q).putInt(0, 24 | FCTL).putInt(4, op).putInt(8, key).putLong(12, a).putLong(20, b);
+        synchronized (out) { out.write(q); out.flush(); }
+    }
+
+    // no ajudante: o que o Vulkan desenhou nos buffers de janela vai para a textura do virgl (o mesmo que o gVkUpload0 da placa)
+    int vkShow(java.util.HashMap<Integer, long[]> vb, java.util.HashMap<Integer, int[]> dim, java.util.HashMap<Integer, long[]> sh, long[] st) {
+        long now = System.nanoTime(), e = vkEpoch();
+        int n = 0;
+        if (e != st[0]) { st[0] = e; st[1] = now; } else if (now - st[1] > 150_000_000L) return 0;
+        for (java.util.Map.Entry<Integer, long[]> en : vb.entrySet()) {
+            int id = en.getKey();
+            long[] q = en.getValue(), m = sh.get(id);
+            int[] d = dim.get(id);
+            if (q[2] == 0 || d == null || vkResRead(id, q[0], q[1]) != 1) continue;
+            glo.detach(id);
+            if (glo.attach(id, new long[]{q[0], q[1]}, 1) == 0) glo.xfer(0, new int[]{id, 0, 0, d[0] * 4, 0, 0, 0, 0, d[0], d[1], 1}, 0);
+            glo.detach(id);
+            if (m != null) glo.attach(id, new long[]{m[0], m[1]}, 1);
+            vkResRead(id, q[0], -1L);
+            n++;
+        }
+        return n;
     }
 
     // CPU hibrida: ordem de uso dos processadores logicos (1 thread por nucleo, P antes de E, depois irmas de HT).
@@ -63228,7 +63982,7 @@ class Vm{
         long jitMb() { return 1024L; }   // MiB da arena de codigo nativo deste nucleo (a rajada do VT-x usa bem menos)
         boolean jitInit() {
             try { loadNative(); } catch (Throwable t) { return false; }
-            jSt = UU.allocateMemory(1024); UU.setMemory(jSt, 1024, (byte) 0);   // +288 = XMM alterados pelo nativo; +512 = XMM0-15
+            jSt = UU.allocateMemory(1088); UU.setMemory(jSt, 1088, (byte) 0);      /* 920/928 = despachantes; 1040 = tabela de MSRs da rajada */   // +288 = XMM alterados pelo nativo; +512 = XMM0-15
             jTlb = UU.allocateMemory(TLBN * 32L); UU.setMemory(jTlb, TLBN * 32L, (byte) 0);
             jTab = UU.allocateMemory((JTM + 1) * 32); UU.setMemory(jTab, (JTM + 1) * 32, (byte) 0);
             long sz = (System.getenv("YVM_JITMB") != null ? Long.parseLong(System.getenv("YVM_JITMB").trim()) : jitMb()) << 20;   // por vCPU. Era 256: o Windows tem > 1 milhao de blocos quentes (~1 KB cada) e a arena era descartada inteira a cada ~10 s (21/12)
@@ -63546,6 +64300,9 @@ class Vm{
             if (JSTAT) { for (int f = 0; f < 2; f++) gsN[f] = gsG[f] = gsI[f] = gsNat[f] = gsNew[f] = gsIn[f] = 0; gsPg.clear(); }
         }
 
+        void jitPre(long st) { }      // a rajada do VT-x (VxL1) poe aqui a tabela e a VMCS atual para o vmread/vmwrite nativo
+        void jitPost(long st) { }
+        long jN;      // instrucoes feitas pela ultima ida ao nativo (o icount ainda nao as conta no jitPost)
         long jitRun(long blob, long base, long h) {
             long LB = unsafe().L0;
             long st = jSt;
@@ -63574,6 +64331,7 @@ class Vm{
             UU.putLong(st + 480, lstar); UU.putLong(st + 488, ~(sfmask | 0x10000L)); UU.putLong(st + 496, 0L);   // syscall/sysret nativos
             if (wallTsc) { long tm = bus.tscMul(); UU.putLong(st + 464, tm); if (tm != 0) UU.putLong(st + 472, bus.tscBase() - tsc0 + tscOff + (icount + 1) * tm); }   // rdtsc nativo
             UU.putLong(st + 128, base); UU.putLong(st + 184, 0L); UU.putLong(st + 192, JLIM); UU.putLong(st + 208, gen);
+            jitPre(st);
             long n;
             if (JSTAT) {
                 long t0 = System.nanoTime(); n = nCall(jEntry, st); jitNs += System.nanoTime() - t0; nJitIns += n; if (n == 0) nJit0++;
@@ -63600,6 +64358,7 @@ class Vm{
                 }
             }
             else n = nCall(jEntry, st);
+            jN = n; jitPost(st);
             long nbl = UU.getLong(st + 272);
             if (nbl != jBailC) { jBailC = nbl; jBailed = true; }
             if (UU.getByte(st + 288) != 0) { UU.putByte(st + 288, (byte) 0); UU.copyMemory(null, st + 512, xm, LB, 256); }
@@ -63815,6 +64574,7 @@ class Vm{
                 case "hMmxR": case "hMmxM": case "hEmms": return MMXN;
                 case "hCr8R": case "hCr8W": case "hMxcsr": return CR8N;
                 case "hCx16": return CX16N;
+                case "hVmRd": case "hVmWr": case "hVmRdM": case "hVmWrM": case "hVmPtr": case "hVmClr": case "hVmOn": case "hVmOff": case "hCrR": case "hCrW": case "hGpa": case "hMsrR": case "hMsrW": return true;
                 case "hMulR": case "hMulM": case "hSti": case "hSwapgs": case "hPushM": case "hMovs": case "hRdtsc": case "hSyscall": case "hSysret": case "hCld": return NAT2;
                 default: return false;
             }
@@ -63829,7 +64589,7 @@ class Vm{
                 case "hSseR": case "hSseM": return (a[3] == 0x2E || a[3] == 0x2F) && a[2] <= 1 ? 2 : 0;   // comis/ucomis gravam ZF/PF/CF e zeram o resto
                 case "hShR": case "hShM": return a[2] == 2 || a[2] == 3 ? 1 : 0;
                 case "hCmovRR": case "hCmovRM": case "hSetR": case "hSetM": case "hJcc": case "hPushf": case "hSyscall": case "hSysret":
-                case "hJmp": case "hCall": case "hRet": case "hJmpR": case "hJmpM": case "hCallR": case "hCallM": return 1;
+                case "hJmp": case "hCall": case "hRet": case "hJmpR": case "hJmpM": case "hCallR": case "hCallM": case "hGpa": return 1;
                 default: return 0;
             }
         }
@@ -64540,6 +65300,153 @@ class Vm{
                         if (o2 != 0xA3) jOp(sz, 0x88, 0x02);                // mov [rdx], (r/e)ax
                         break;
                     }
+                    // MmGetPhysicalAddress(rcx) inteira (VxL1.gpaDec): endereco do host pelo TLB - RAM do convidado = endereco fisico; rax = ele e "ret".
+                    // Falta de TLB ou pagina fora da RAM: sai antes da 1a instrucao e a funcao do Windows roda como sempre
+                    case "hGpa": {
+                        jEA(a, 2, true); jTlbChk(1, false, true, user, ip, k);
+                        jFlSave();
+                        j2(0x49, 0xB8); jI8(gpaHva); j3(0x4C, 0x29, 0xC2);              // mov r8, RAM; sub rdx, r8
+                        j2(0x49, 0xB8); jI8(gpaLow); j3(0x4C, 0x39, 0xC2);              // mov r8, tamanho da RAM baixa; cmp rdx, r8
+                        if (gpaHigh > 0) {
+                            j2(0x72, 32);                                               // jb +32
+                            j2(0x49, 0xB8); jI8(gpaLow + gpaHigh); j3(0x4C, 0x39, 0xC2); j2(0x0F, 0x83); jStub(1, ip, k);   // fora da RAM: saida
+                            j2(0x49, 0xB8); jI8(0x100000000L - gpaLow); j3(0x4C, 0x01, 0xC2);   // RAM acima de 4 GiB
+                        } else { j2(0x0F, 0x83); jStub(1, ip, k); }
+                        j3(0x48, 0x89, 0xD0); jSt(0, 0);                                // rax = fisico
+                        jFlRest();
+                        jLd(2, 4); jTlbChk(8, false, true, user, ip, k);                // ret
+                        j3(0x48, 0x8B, 0x02); jMS(0x89, 0, 128);
+                        jRspAdd(8);
+                        jExitR(k + 1); ended = true;
+                        break;
+                    }
+                    case "hCrR": { int cn = (int) a[2]; jMS(0x8B, 0, cn == 0 ? 936 : cn == 2 ? 944 : cn == 3 ? 952 : 960); jSt(0, (int) a[3]); break; }   // mov reg, CRn (so a rajada do VT-x gera; valores postos pelo jitPre)
+                    case "hCrW": {       // mov CR0/CR4, reg: so quando nao muda nada (o VMXE do CR4 mora no Vm)
+                        jFlSave();
+                        jLd(0, (int) a[3]);
+                        if (a[2] == 0) { jMS(0x3B, 0, 936); j2(0x0F, 0x85); jStub(1, ip, k); }   // cmp rax, [r9+936]; jne saida
+                        else {
+                            j3(0x48, 0x89, 0xC1); j3(0x48, 0x81, 0xE1); jI4(0xFFFFDFFFL);       // mov rcx, rax; and rcx, ~0x2000
+                            jMS(0x3B, 1, 960); j2(0x0F, 0x85); jStub(1, ip, k);                 // cmp rcx, [r9+960]; jne saida
+                            j1(0xA9); jI4(0x2000); j2(0x74, 7); jMS(0x89, 0, 824);              // test eax, 0x2000; jz +7; mov [r9+824], rax  (VMXE pedido)
+                        }
+                        jFlRest();
+                        break;
+                    }
+                    // 01/01/2027: rdmsr/wrmsr (so a rajada do VT-x gera; ver msDec). [r9+1040] = tabela: 7 x {valor, marcas}; 0-3 = c0000081..84, 4-6 = c0000100..102.
+                    // marcas: 1 le, 2 grava, 4 grava so se igual, 8 nao confere canonico, 10h gravado, 20h lido. Fora disso sai do bloco antes da instrucao.
+                    case "hMsrR": case "hMsrW": {
+                        jFlSave();
+                        jLd(0, 1);
+                        j2(0x89, 0xC1);                                     // mov ecx, eax
+                        j2(0x81, 0xE9); jI4(0xC0000081L);                   // sub ecx, 0xC0000081
+                        j3(0x83, 0xF9, 0x04); j2(0x72, 15);                 // cmp ecx, 4; jb +15
+                        j3(0x83, 0xE9, 0x7B); j3(0x8D, 0x41, 0xFC); j3(0x83, 0xF8, 0x03);      // sub ecx, 0x7B; lea eax, [rcx-4]; cmp eax, 3
+                        j2(0x0F, 0x83); jStub(1, ip, k);                    // jae saida
+                        j3(0xC1, 0xE1, 0x04);                               // shl ecx, 4
+                        jMS(0x03, 1, 1040);                                 // add rcx, [r9+1040]
+                        if (cs.get(k)[0].equals("hMsrR")) {
+                            j3(0xF6, 0x41, 0x08); j1(0x01); j2(0x0F, 0x84); jStub(1, ip, k);      // test byte [rcx+8], 1; jz saida
+                            j3(0x80, 0x49, 0x08); j1(0x20);                 // or byte [rcx+8], 0x20
+                            j3(0x48, 0x8B, 0x01); j3(0x48, 0x89, 0xC2); j3(0x48, 0xC1, 0xEA); j1(0x20); j2(0x89, 0xC0);      // mov rax, [rcx]; mov rdx, rax; shr rdx, 32; mov eax, eax
+                            jSt(0, 0); jSt(2, 2);
+                        } else {
+                            j3(0xF6, 0x41, 0x08); j1(0x02); j2(0x0F, 0x84); jStub(1, ip, k);      // test byte [rcx+8], 2; jz saida
+                            jLd(0, 0); jLd(2, 2);
+                            j2(0x89, 0xC0); j3(0x48, 0xC1, 0xE2); j1(0x20); j3(0x48, 0x09, 0xC2);  // mov eax, eax; shl rdx, 32; or rdx, rax
+                            j3(0xF6, 0x41, 0x08); j1(0x04); j2(0x74, 9);    // test byte [rcx+8], 4; jz +9
+                            j3(0x48, 0x3B, 0x11); j2(0x0F, 0x85); jStub(1, ip, k);                // cmp rdx, [rcx]; jne saida
+                            j3(0xF6, 0x41, 0x08); j1(0x08); j2(0x75, 20);   // test byte [rcx+8], 8; jnz +20
+                            j3(0x48, 0x89, 0xD0); j3(0x48, 0xC1, 0xF8); j1(0x2F); j3(0x48, 0xFF, 0xC0); j3(0x48, 0x83, 0xF8); j1(0x01);      // mov rax, rdx; sar rax, 47; inc rax; cmp rax, 1
+                            j2(0x0F, 0x87); jStub(1, ip, k);                // ja saida (nao canonico)
+                            j3(0x48, 0x89, 0x11);                           // mov [rcx], rdx
+                            j3(0x80, 0x61, 0x08); j1(0xDF); j3(0x80, 0x49, 0x08); j1(0x11);       // and byte [rcx+8], 0xDF; or byte [rcx+8], 0x11
+                        }
+                        jFlRest();
+                        break;
+                    }
+                    case "hVmOn": {      // vmxon m64 da regiao conhecida ([r9+976] / [r9+968]); [r9+984] = VMX ligado
+                        jEA(a, 2, true); jTlbChk(8, false, true, user, ip, k);
+                        jFlSave();
+                        j3(0x48, 0x8B, 0x02);                               // mov rax, [rdx]
+                        jMS(0x3B, 0, 976);                                  // cmp rax, [r9+976]
+                        j2(0x0F, 0x85); jStub(1, ip, k);
+                        jMS(0x8B, 8, 968);                                  // mov r8, [r9+968]
+                        j3(0x4D, 0x85, 0xC0);                               // test r8, r8
+                        j2(0x0F, 0x84); jStub(1, ip, k);
+                        j3(0x41, 0x81, 0x38); jI4(0x1259);                  // cmp dword [r8], 0x1259
+                        j2(0x0F, 0x85); jStub(1, ip, k);
+                        jMS(0x8B, 0, 984); j3(0x48, 0x85, 0xC0);            // ja ligado? (VMfail 15: o vxEmu2 faz)
+                        j2(0x0F, 0x85); jStub(1, ip, k);
+                        j1(0xB8); jI4(1); jMS(0x89, 0, 984);                // ligado
+                        j2(0x31, 0xC0); jMS(0x89, 0, 1008);                 // sem VMCS atual
+                        j1(0xB8); jI4(0x200); j2(0x04, 0x7F); j1(0x9E);     // VMsucceed
+                        break;
+                    }
+                    case "hVmOff": {     // vmxoff
+                        jFlSave();
+                        jMS(0x8B, 0, 984); j3(0x48, 0x85, 0xC0);            // ligado?
+                        j2(0x0F, 0x84); jStub(1, ip, k);
+                        j2(0x31, 0xC0); jMS(0x89, 0, 984); jMS(0x89, 0, 1008);
+                        j1(0xB8); jI4(0x200); j2(0x04, 0x7F); j1(0x9E);
+                        break;
+                    }
+                    case "hVmPtr": case "hVmClr": {      // vmptrld m64 / vmclear m64 da VMCS conhecida ([r9+1016] = endereco no convidado, [r9+992] = no host); a[2..6] = memoria
+                        jEA(a, 2, true); jTlbChk(8, false, true, user, ip, k);
+                        jFlSave();
+                        jMS(0x8B, 0, 984); j3(0x48, 0x85, 0xC0);            // mov rax, [r9+984]; test rax, rax  (VMX ligado?)
+                        j2(0x0F, 0x84); jStub(1, ip, k);                    // jz saida
+                        j3(0x48, 0x8B, 0x02);                               // mov rax, [rdx]
+                        jMS(0x3B, 0, 1016);                                 // cmp rax, [r9+1016]
+                        j2(0x0F, 0x85); jStub(1, ip, k);                    // jne saida (outra VMCS: o vxEmu2 confere e faz)
+                        jMS(0x8B, 8, 992);                                  // mov r8, [r9+992]
+                        j3(0x4D, 0x85, 0xC0);                               // test r8, r8
+                        j2(0x0F, 0x84); jStub(1, ip, k);                    // jz saida
+                        j3(0x41, 0x81, 0x38); jI4(0x1259);                  // cmp dword [r8], 0x1259  (revisao)
+                        j2(0x0F, 0x85); jStub(1, ip, k);                    // jne saida
+                        if (nm.equals("hVmPtr")) jMS(0x89, 8, 1008);        // mov [r9+1008], r8  (vira a atual)
+                        else {
+                            j4(0x49, 0xC7, 0x40, 0x08); jI4(0);             // mov qword [r8+8], 0  (estado "limpa")
+                            jMS(0x8B, 0, 1008);                             // mov rax, [r9+1008]
+                            j3(0x4C, 0x39, 0xC0);                           // cmp rax, r8
+                            j2(0x75, 9);                                    // jne +9: nao era a atual
+                            j2(0x31, 0xC0); jMS(0x89, 0, 1008);             // xor eax, eax; mov [r9+1008], rax  (sem VMCS atual)
+                        }
+                        j1(0xB8); jI4(0x200); j2(0x04, 0x7F); j1(0x9E);     // VMsucceed
+                        break;
+                    }
+                    case "hVmRd": case "hVmWr": case "hVmRdM": case "hVmWrM": {      // vmread/vmwrite (so a rajada do VT-x gera): a[2] = registrador com o codigo do campo, a[3] = o outro registrador, ou a[3..7] = memoria
+                        boolean wr = nm.startsWith("hVmWr"), mem = nm.endsWith("M");
+                        if (mem) { jEA(a, 3, true); jTlbChk(8, !wr, true, user, ip, k); }   // rdx = endereco no host do operando de 8 bytes (falta de TLB: sai antes da instrucao)
+                        jFlSave();                                         // flags do convidado em r11 (as saidas abaixo sao "bail com flags em r11")
+                        jLd(0, (int) a[2]);                                 // rax = codigo do campo
+                        j2(0x48, 0x3D); jI4(0x7000);                        // cmp rax, 0x7000
+                        j2(0x0F, 0x83); jStub(1, ip, k);                    // jae saida
+                        jMS(0x8B, 8, 1000);                                 // mov r8, [r9+1000]  (tabela)
+                        j4(0x41, 0x8B, 0x04, 0x80);                         // mov eax, [r8+rax*4]
+                        j2(0x85, 0xC0);                                     // test eax, eax
+                        j2(0x0F, 0x84); jStub(1, ip, k);                    // jz saida (campo que nao existe / acesso alto)
+                        if (wr) { j1(0xA9); jI4(0x40000); j2(0x0F, 0x85); jStub(1, ip, k); }   // test eax, 0x40000; jnz saida (so leitura)
+                        jMS(0x8B, 8, 1008);                                 // mov r8, [r9+1008]  (pagina da VMCS atual no host; 0 = nenhuma)
+                        j3(0x4D, 0x85, 0xC0);                               // test r8, r8
+                        j2(0x0F, 0x84); jStub(1, ip, k);                    // jz saida
+                        j2(0x89, 0xC1);                                     // mov ecx, eax
+                        if (!wr) {
+                            j1(0x25); jI4(0xFFFF);                          // and eax, 0xFFFF
+                            j4(0x49, 0x8B, 0x04, 0x00);                     // mov rax, [r8+rax]
+                            j2(0xF7, 0xC1); jI4(0x10000); j2(0x74, 3); j3(0x0F, 0xB7, 0xC0);   // campo de 16 bits: movzx eax, ax
+                            j2(0xF7, 0xC1); jI4(0x20000); j2(0x74, 2); j2(0x89, 0xC0);         // campo de 32 bits: mov eax, eax
+                            if (mem) j3(0x48, 0x89, 0x02); else jSt(0, (int) a[3]);   // mov [rdx], rax
+                        } else {
+                            if (mem) j3(0x48, 0x8B, 0x12); else jLd(2, (int) a[3]);   // rdx = valor (mov rdx, [rdx])
+                            j2(0xF7, 0xC1); jI4(0x10000); j2(0x74, 3); j3(0x0F, 0xB7, 0xD2);   // movzx edx, dx
+                            j2(0xF7, 0xC1); jI4(0x20000); j2(0x74, 2); j2(0x89, 0xD2);         // mov edx, edx
+                            j2(0x81, 0xE1); jI4(0xFFFF);                    // and ecx, 0xFFFF
+                            j4(0x49, 0x89, 0x14, 0x08);                     // mov [r8+rcx], rdx
+                        }
+                        j1(0xB8); jI4(0x200); j2(0x04, 0x7F); j1(0x9E);     // VMsucceed: CF PF AF ZF SF OF = 0  (mov eax, 0x200; add al, 0x7F; sahf)
+                        break;
+                    }
                     default: throw new RuntimeException("jit: " + nm);
                 }
             }
@@ -64651,6 +65558,7 @@ class Vm{
             }
             return (op >= 0x60 && op <= 0x6B) || (op >= 0x74 && op <= 0x76) || (op >= 0xD1 && op <= 0xD5) || (op >= 0xD8 && op <= 0xDF) || (op >= 0xE0 && op <= 0xE5) || (op >= 0xE8 && op <= 0xEF) || (op >= 0xF1 && op <= 0xF6) || (op >= 0xF8 && op <= 0xFE);
         }
+        long gpaHva, gpaLow, gpaHigh;      // hGpa: RAM do convidado no host (a rajada do VT-x preenche)
         void tMark(java.util.ArrayList<Object[]> cs) { Object[] c = cs.get(cs.size() - 1); cs.set(cs.size() - 1, new Object[]{c[0], c[1], c[2], Boolean.TRUE}); }   // 4o elemento: nas camadas Java vira hGen (como as instrucoes lock)
         void jSseOp(int pb, int w, int op, int modrm) { if (pb != 0) j1(pb); if (w != 0) j1(0x48); j1(0x0F); if (op >= 0x100) j1(op >= 0x200 ? 0x3A : 0x38); j1(op); j1(modrm); }   // op 0x1xx = 0F 38 xx, 0x2xx = 0F 3A xx
 
@@ -66630,6 +67538,8 @@ class Vm{
             xm[2 * to] = w == 8 ? v : (xm[2 * to] & ~0xFFFFFFFFL) | (v & 0xFFFFFFFFL);
         }
 
+        void ldmx(int v) { mxcsr = v; }      // ldmxcsr / stmxcsr (a rajada do VT-x troca: o MXCSR do L1 mora no driver)
+        int stmx() { return mxcsr; }
         void fxsave(long a, boolean save) {
             if (save) {
                 wrm(eaSeg, a, 2, fcw); wrm(eaSeg, a + 2, 2, swGet());
@@ -66960,8 +67870,8 @@ class Vm{
                     switch (regf & 7) {
                         case 0: fxsave(eaOff, true); return;
                         case 1: fxsave(eaOff, false); return;
-                        case 2: mxcsr = (int) rdm(eaSeg, eaOff, 4); return;
-                        case 3: wrm(eaSeg, eaOff, 4, mxcsr & 0xFFFFFFFFL); return;
+                        case 2: ldmx((int) rdm(eaSeg, eaOff, 4)); return;
+                        case 3: wrm(eaSeg, eaOff, 4, stmx() & 0xFFFFFFFFL); return;
                         case 7: return;   // clflush
                         default: fault(6); return;
                     }
@@ -68659,6 +69569,21 @@ class Vm{
             int r = nIoctl(h, ctl(0x88), b, o);
             return r < 0 || le(o).getInt(0) != 1 ? null : (Long) le(o).getLong(16);
         }
+        // varios MSRs numa chamada so ao driver (01/01/2027; YVM_MSRLOTE=0 = um por vez, como antes). null / false = o driver parou no meio: quem chama faz um por vez
+        final boolean LOTE = !"0".equals(System.getenv("YVM_MSRLOTE"));
+        long[] getMsrs(int[] idx) {
+            if (!LOTE) return null;
+            byte[] b = new byte[8 + 16 * idx.length], o = new byte[b.length];
+            le(b).putInt(0, idx.length); for (int i = 0; i < idx.length; i++) le(b).putInt(8 + 16 * i, idx[i]);
+            if (nIoctl(h, ctl(0x88), b, o) < 0 || le(o).getInt(0) != idx.length) return null;
+            long[] r = new long[idx.length]; for (int i = 0; i < r.length; i++) r[i] = le(o).getLong(16 + 16 * i); return r;
+        }
+        boolean setMsrs(int[] idx, long[] val, int from) {      // val[from + i] vai em idx[i]
+            if (!LOTE) return false;
+            byte[] b = new byte[8 + 16 * idx.length], o = new byte[b.length];
+            le(b).putInt(0, idx.length); for (int i = 0; i < idx.length; i++) { le(b).putInt(8 + 16 * i, idx[i]); le(b).putLong(16 + 16 * i, val[from + i]); }
+            return nIoctl(h, ctl(0x89), b, o) >= 0 && le(o).getInt(0) == idx.length;
+        }
         boolean setMsr(int idx, long v) {
             byte[] b = new byte[24], o = new byte[24];
             le(b).putInt(0, 1); le(b).putInt(8, idx); le(b).putLong(16, v);
@@ -69017,6 +69942,7 @@ class Vm{
                 vmL.writeLock().lock();
                 vmClosed = true;                                        // deste Pc ninguem mais chama a VM
                 vmL.writeLock().unlock();
+                for (BarDev b : barDevs) if (b instanceof Ahci) ((Ahci) b).shOff();
                 fVars.map(false);
                 fCode.map(false);
                 if (vga.mapped >= 0) { long m = vga.mapped; vga.mapped = -1; setMemHv(vga.SLOT, m, 0, 0, 0); }
@@ -69674,6 +70600,7 @@ class Vm{
                 synchronized (pitSync) {
                     long period = pReload[0] * 1000000000L / 1193182L;
                     ch0Next = gnow() + period;
+                    pitLost = 0; pitFine = PITF && !tcg && period < 3000000L && (pMode[0] & 3) == 2 ? System.nanoTime() + 5000000000L : 0;
                     ch0Active = true;
                     pitSync.notifyAll();
                 }
@@ -69716,10 +70643,41 @@ class Vm{
             speaker = (v & 2) != 0;
         }
 
+        // 01/01/2027 (YVM_PITF=0 desliga): o Linux confere o relogio na partida (check_timer): quer 5 batidas em ~15 ms, a 1000 por segundo; sem isso entra em panico e fica num
+        // laco logo depois do "Booting" (Alpine do nivel 2, metade das vezes). A espera do Windows atrasa e as batidas atrasadas saiam coladas: o LAPIC junta as que o convidado ainda
+        // nao atendeu. Nos 5 s depois de programar um periodo < 3 ms: espera precisa, e a batida que o driver disse ter juntado (estado 0 do 0x67) volta a ser dada, espacada.
+        final boolean PITF = !"0".equals(System.getenv("YVM_PITF"));
+        long pitFine, pitTry; int pitLost;
+        int pitPulse() {
+            byte[] b = new byte[8], o = new byte[8];
+            le(b).putInt(0, 0); le(b).putInt(4, 1);
+            int r = vmIoc(0x67, b, o), st = r < 0 ? 1 : le(o).getInt(0);
+            irq(0, 0);
+            pitTry = System.nanoTime() + 250000L;
+            return st;
+        }
+        void pitStep() {      // com pitSync
+            long now = gnow();
+            if (ch0Next <= now) {
+                long period = pReload[0] * 1000000000L / 1193182L;
+                ch0Next += period;
+                if (ch0Next < now - 30 * period) ch0Next = now + period;
+                if (pitLost > 0 || pitPulse() == 0) pitLost = Math.min(pitLost + 1, 30);
+            } else if (pitLost > 0 && System.nanoTime() >= pitTry && pitPulse() != 0) pitLost--;
+        }
         void pitThread() {
             try {
-                synchronized (pitSync) {
-                    while (!stopping) {
+                while (!stopping) {      // trecho preciso: gira fora do pitSync, para a vCPU poder reprogramar
+                    boolean fine;
+                    synchronized (pitSync) { fine = ch0Active && pitFine != 0 && System.nanoTime() < pitFine; if (fine) pitStep(); else { pitFine = 0; pitLost = 0; pitSlow(); } }
+                    if (fine) for (int i = 0; i < 50; i++) Thread.onSpinWait();
+                }
+            } catch (InterruptedException e) { /* fim */ }
+        }
+        void pitSlow() throws InterruptedException {      // com pitSync; volta quando comeca um trecho preciso
+            {
+                {
+                    while (!stopping && pitFine == 0) {
                         if (!ch0Active) { pitSync.wait(); continue; }
                         long now = gnow();
                         long wait = ch0Next - now;
@@ -69738,7 +70696,7 @@ class Vm{
                         pulse(0);
                     }
                 }
-            } catch (InterruptedException e) { /* fim */ }
+            }
         }
 
         // --- serial 16550 (COM1, IRQ4) ---
@@ -70361,9 +71319,16 @@ class Vm{
                 mapped = on;
             }
 
+            // Volta ao modo "ler array": o slot so e reposto depois de FLZ leituras seguidas sem comando (YVM_FLASHLAZY=0 = repoe na hora,
+            // como antes). O OVMF grava a VARS byte a byte (comando, dado, estado, FF): repor e tirar o slot a cada byte eram 2 trocas de
+            // faixa por byte, e o AEHD joga fora TODA a tabela de memoria do convidado a cada troca (dentro de outra VM cada pagina volta
+            // por uma ida ao hipervisor de fora: o firmware do nivel 2 levava 46 s). Sem slot as leituras saem pelo readByte: mesmo dado.
+            final int FLZ = "0".equals(System.getenv("YVM_FLASHLAZY")) ? 0 : 64;
+            int rdIdle;
             void setMode(int m) {
                 mode = m;
-                map(m == 0);
+                rdIdle = 0;
+                if (m != 0 || FLZ == 0) map(m == 0);
             }
 
             boolean has(long addr) { return addr >= gpa && addr < gpa + size; }
@@ -70387,6 +71352,7 @@ class Vm{
                     default: {
                         byte[] b = new byte[1];
                         nPeek(hva + off, b, 0, 1);
+                        if (!mapped && ++rdIdle >= FLZ) map(true);
                         return b[0] & 255;
                     }
                 }
@@ -70486,7 +71452,7 @@ class Vm{
                     if (!no3D && (with3D || "1".equals(g3e) || (!"0".equals(g3e) && ("android".equals(profile) || "ubuntu".equals(profile) || "windows".equals(profile) || multi())))) {   // 3D (virgl): tudo que toca o renderizador roda na thread "yvm-gl"
                         boolean again = glEx != null;      // reset: o renderizador ja existe
                         if (!again) glEx = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-gl"); th.setDaemon(true); return th; });
-                        int r3 = g3(() -> { glLoad(); int e = glInit(); if (e == 0 && again) { gRdDrain(); glReset(); } return e; });   // solta o que sobrou da partida anterior
+                        int r3 = g3(() -> { int e = glOpen(); if (e == 0 && again) { gRdDrain(); glReset(); } return e; });   // solta o que sobrou da partida anterior
                         if (r3 != 0) throw new RuntimeException("video 3D nao iniciou (etapa " + r3 + "): " + glError());
                         g3d = true;
                         g3(() -> glReadScan(-1, null, verbose ? 1 : 0, 0));   // recado a yvmgl.dll: avisos de diagnostico so com -v
@@ -70498,7 +71464,31 @@ class Vm{
                     if (withVk && tcg) System.out.println("[yvm] -vulkan sem efeito: precisa do acelerador aehd");
                     if (g3d && !tcg && venusWanted()) {
                         String ve = null;
-                        try {
+                        if (glo.far()) {      // Vulkan pelo Vm de fora
+                            HVSIZE = 4L << 30;
+                            farProc = new FarMem() {      // teste YVM_GLFAR=proc: a secao entra nesta propria VM
+                                final java.util.HashMap<Long, long[]> mp = new java.util.HashMap<>();
+                                public synchronized int map(long sec, long size, long gpa) {
+                                    int s = gSlots.nextClearBit(0);
+                                    long v = s < VKSLOTS ? nSecView(sec, size) : 0;
+                                    if (v == 0) return -12;
+                                    try { setMemHv(VKSLOT0 + s, gpa, size, v, 0); } catch (RuntimeException e) { nSecFree(0, v); return -5; }
+                                    gSlots.set(s);
+                                    mp.put(gpa, new long[]{s, v});
+                                    return 0;
+                                }
+                                public synchronized void unmap(long size, long gpa) {
+                                    long[] q = mp.remove(gpa);
+                                    if (q == null) return;
+                                    setMemHv(VKSLOT0 + (int) q[0], gpa, 0, 0, 0);
+                                    gSlots.clear((int) q[0]);
+                                    nSecFree(0, q[1]);
+                                }
+                            };
+                            final GlFar f = (GlFar) glo;
+                            int rv = g3(() -> f.vkInit(verbose ? 1 : 0));
+                            if (rv != 0) ve = rv + ": " + f.vkErr;
+                        } else try {
                             vkLoad();
                             vkClose();                 // reset: solta o que sobrou da partida anterior
                             int rv = vkInit();
@@ -70524,8 +71514,8 @@ class Vm{
                         dev.roHi = sc + 24;
                         gVk = true;
                         gVkStart();
-                        vkResRead(-1, 1L, verbose ? 1 : 0);   // recado a yvmvk.dll: avisos de diagnostico so com -v
-                        if (verbose) System.err.println("[vgpu] Vulkan do convidado ligado (venus, regiao de " + (HVSIZE >> 30) + " GiB)");
+                        if (!glo.far()) vkResRead(-1, 1L, verbose ? 1 : 0);   // recado a yvmvk.dll: avisos de diagnostico so com -v
+                        if (verbose) System.err.println("[vgpu] Vulkan do convidado ligado " + (glo.far() ? "pelo Vm de fora " : "") + "(venus, regiao de " + (HVSIZE >> 30) + " GiB)");
                     }
                     if (verbose) System.err.println("[vgpu] video paravirtual ligado (1af4:1050)");
                 }
@@ -70737,6 +71727,37 @@ class Vm{
             final java.util.concurrent.ExecutorService glRd = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread th = new Thread(r, "yvm-glread"); th.setDaemon(true); return th; });
             // espera as leituras de tela pendentes (antes de destruir recurso ou reiniciar o renderizador). Chamar da thread GL
             void gRdDrain() { try { glRd.submit(() -> { }).get(); } catch (Exception e) { /* ignorado */ } }
+            // os pedidos 3D desta placa vao para o renderizador escolhido no glOpen (placa daqui ou o Vm de fora): estes nomes cobrem os do Vm
+            String glError() { return glo.error(); }
+            String glInfo() { return glo.info(); }
+            void glCapInfo(int s, int[] o) { glo.capInfo(s, o); }
+            void glCaps(int s, int v, byte[] o) { glo.caps(s, v, o); }
+            int glResCreate(int[] a) { return glo.resCreate(a); }
+            void glResUnref(int id) { glo.resUnref(id); }
+            int glAttach(int id, long[] p, int n) { return glo.attach(id, p, n); }
+            void glDetach(int id) { glo.detach(id); }
+            int glCtxCreate(int id, byte[] nm, int n) { return glo.ctxCreate(id, nm, n); }
+            void glCtxDestroy(int id) { glo.ctxDestroy(id); }
+            void glCtxRes(int c, int r, boolean at) { glo.ctxRes(c, r, at); }
+            int glSubmit(int c, byte[] b, int o, int n) { return glo.submit(c, b, o, n); }
+            int glXfer(int d, int[] a, long off) { return glo.xfer(d, a, off); }
+            int glReadScan(int r, int[] px, int w, int h) { return glo.readScan(r, px, w, h); }
+            void glReset() { glo.reset(); }
+            // idem para o Vulkan. No repasse tudo passa pela thread "yvm-gl" (um pedido por vez no canal)
+            int vkCapset(byte[] r) {
+                if (!glo.far()) return Vm.this.vkCapset(r);
+                byte[] s = ((GlFar) glo).capset;
+                if (r != null) System.arraycopy(s, 0, r, 0, Math.min(r.length, s.length));
+                return s.length;
+            }
+            int vkCtxCreate(int id, byte[] nm, int n) { return glo.far() ? g3(() -> ((GlFar) glo).vkCtxCreate(id, nm, n)) : Vm.this.vkCtxCreate(id, nm, n); }
+            void vkCtxDestroy(int id) { if (glo.far()) g3(() -> { ((GlFar) glo).vkCtxDestroy(id); return 0; }); else Vm.this.vkCtxDestroy(id); }
+            int vkSubmit(int c, byte[] b, int off, int n) { return glo.far() ? g3(() -> ((GlFar) glo).vkSubmit(c, b, off, n)) : Vm.this.vkSubmit(c, b, off, n); }
+            int vkFence(int c, int ring, long id) { return glo.far() ? g3(() -> ((GlFar) glo).vkFence(c, ring, id)) : Vm.this.vkFence(c, ring, id); }
+            int vkBlobCreate(int c, int res, long bid, long size, int fl, long[] r) { return glo.far() ? g3(() -> ((GlFar) glo).vkBlobCreate(c, res, bid, size, fl, r)) : Vm.this.vkBlobCreate(c, res, bid, size, fl, r); }
+            void vkBlobUnmap(long ptr) { if (glo.far()) g3(() -> { ((GlFar) glo).vkFree(ptr); return 0; }); else Vm.this.vkBlobUnmap(ptr); }
+            void vkResDestroy(int c, int res) { if (glo.far()) g3(() -> { ((GlFar) glo).vkResDestroy(c, res); return 0; }); else Vm.this.vkResDestroy(c, res); }
+            int vkResImport(int c, int res, long size, long[] r) { return glo.far() ? g3(() -> ((GlFar) glo).vkResImport(c, res, size, r)) : Vm.this.vkResImport(c, res, size, r); }
             <T> T g3(java.util.concurrent.Callable<T> k) {
                 final long t0 = System.nanoTime();
                 try { return glEx.submit(k).get(); } catch (Exception e) { throw new RuntimeException("3D: " + e, e); }
@@ -71017,7 +72038,7 @@ class Vm{
             // regiao "host visible" (BAR4, 64 bits) como um memslot proprio do hipervisor. Cercas: a resposta do pedido fica guardada
             // ate a yvmvk.dll avisar (vkFenceCb, de outra thread -> fila gVq -> thread "yvm-vkfence").
             boolean gVk;
-            final long HVSIZE = 8L << 30;
+            long HVSIZE = 8L << 30;                          // (4 GiB quando o Vulkan vem do Vm de fora: cabe na janela da 2a maquina dele, natHi)
             final int VKSLOT0 = 32, VKSLOTS = 440;           // memslots do hipervisor usados pelos blobs mapeados
             final java.util.HashMap<Integer, Integer> gCtxK = new java.util.HashMap<>();    // contexto -> capset (4 = venus)
             class GBlob { int id, ctx, mapInfo, slot = -1; long ptr, size, gpa = -1; }      // ptr 0 = blob de memoria do convidado (sem objeto no host)
@@ -71077,6 +72098,7 @@ class Vm{
 
             void gBlobUnmap(GBlob bl) {
                 if (bl.slot < 0) return;
+                if (glo.far()) { g3(() -> { ((GlFar) glo).vkUnmap(bl.id); return 0; }); bl.slot = -1; bl.gpa = -1; return; }
                 setMemHv(VKSLOT0 + bl.slot, bl.gpa, 0, 0, 0);
                 gSlots.clear(bl.slot);
                 bl.slot = -1; bl.gpa = -1;
@@ -71251,6 +72273,16 @@ class Vm{
                         long off = b.getLong(32), base = dev.memOn() ? dev.barBase(4) : 0;
                         if (bl == null) { rt = 0x1203; break; }
                         if (bl.ptr == 0 || bl.slot >= 0 || base == 0 || off < 0 || (off & 4095) != 0 || off + bl.size > HVSIZE) { rt = 0x1204; break; }
+                        if (glo.far()) {      // quem poe a memoria neste convidado e o Vm de fora
+                            final long at = base + off;
+                            if (g3(() -> ((GlFar) glo).vkMap(bl.id, at)) != 0) { rt = 0x1200; System.err.println("[vgpu] Vulkan: o Vm de fora recusou mapear o blob " + bl.id + " em " + Long.toHexString(at)); break; }
+                            bl.slot = 0; bl.gpa = at;
+                            gVkNMap++;
+                            resp = new byte[32];
+                            le(resp).putInt(24, bl.mapInfo);
+                            rt = 0x1106;
+                            break;
+                        }
                         int s = gSlots.nextClearBit(0);
                         if (s >= VKSLOTS) { rt = 0x1201; System.err.println("[vgpu] Vulkan: acabaram os memslots para blobs mapeados (" + VKSLOTS + ")"); break; }
                         try { setMemHv(VKSLOT0 + s, base + off, bl.size, bl.ptr, 0); }
@@ -71564,7 +72596,7 @@ class Vm{
                     case 0x207: {    // SUBMIT_3D {tamanho em bytes, pad, comandos}
                         final int sz = b.getInt(24);
                         if (sz < 0 || 32L + sz > clen) { rt = 0x1204; break; }
-                        if (!gVkImp.isEmpty()) gVkUpload();
+                        if (!gVkImp.isEmpty() && !glo.far()) gVkUpload();      // no repasse quem faz e o ajudante (vkShow)
                         int r = g3(() -> glSubmit(ctx, c, 32, sz));
                         if (r != 0) { rt = 0x1200; if (verbose && gNXfer++ < 20) System.err.println("[vgpu] 3D: comandos recusados no contexto " + ctx + " (" + r + ")"); }
                         break;
@@ -71782,6 +72814,18 @@ class Vm{
             int vtn;
             Thread th;
 
+            // 02/01/2027 disco de partida (YVM_BOOTPV=0 desliga): no firmware e no carregador do Windows o 1o disco aparece aqui (1 escrita por comando) e a porta do AHCI
+            // fica vazia (la sao ~9 escritas por comando; dentro de outra VM cada uma custa uma ida ao nivel de baixo). Ao sair dos servicos de partida o firmware zera o
+            // estado deste disco: nessa hora ele some do PCI e o mesmo disco aparece na porta do AHCI, antes de o sistema procurar os dispositivos.
+            Ahci boot; int bootPort; volatile boolean bootOut;
+            void bootSwap(boolean out) {
+                if (out == bootOut) return;
+                bootOut = out;
+                if (out) { boot.attach(bootPort, disk, false); pci[slotN << 3] = null; }
+                else { pci[slotN << 3] = pd; synchronized (boot) { boot.present[bootPort] = false; boot.disk[bootPort] = null; boot.ssts[bootPort] = 0; boot.sig[bootPort] = -1; boot.tfd[bootPort] = 0x7F; boot.sh(); } }
+                if (verbose) System.err.println("[disco] partida: " + (out ? "fim do firmware, disco agora so no AHCI" : "firmware voltou a usar o disco pv") + " aos " + (System.nanoTime() - t0) / 1000000 + " ms; leituras=" + nRd + " escritas=" + nWr);
+            }
+
             VirtioBlk(int slot, Blk d) {
                 disk = d;
                 slotN = slot;
@@ -71871,13 +72915,16 @@ class Vm{
                         break;
                     case 14: qsel = v & 0xFFFF; break;
                     case 16: synchronized (wl) { kick = true; wl.notifyAll(); } break;
-                    case 18:
+                    case 18: {
+                        final int era = status;
                         synchronized (ql) {
                             if (jl != null) jlog("STATUS " + Integer.toHexString(v & 255) + " (era " + Integer.toHexString(status) + ") last=" + lastAvail);
                             status = v & 255;
                             if (status == 0) { qpfn = 0; lastAvail = 0; broken = false; synchronized (lock) { isr = 0; pd.intx = false; updateIntx(); } }
                         }
+                        if (boot != null) { if (status == 0 && (era & 4) != 0) bootSwap(true); else if (status != 0 && bootOut) bootSwap(false); }
                         break;
+                    }
                     default: break;
                 }
             }
@@ -72619,7 +73666,14 @@ class Vm{
                     if (b.getInt(0) != 0) sendCaps(0);
                     boolean first = !caps;
                     caps = true;
-                    if (first) { offer(true); if (wantW > 0) sendRes(); }
+                    if (first) offer(true);
+                    // Agente que acabou de subir (anuncia pedindo resposta): no Windows o da tela de login sai e o da sessao do usuario entra
+                    // depois do login. O tamanho pedido enquanto o desktop ainda nao existia (janela que ja nasceu grande / foi maximizada
+                    // antes do login) se perdia: so uma NOVA mudanca de tamanho era entendida. Agora o pedido guardado vai de novo.
+                    if ((first || b.getInt(0) != 0) && wantW > 0) {
+                        sendRes();
+                        try { if (vga != null && vga.gW > 0 && !prof("android")) vga.gpuResize(vga.gW, vga.gH); } catch (Throwable t) { }
+                    }
                 } else if (type == 9) {
                     gOwn = false;
                 } else if (type == 7) {
@@ -73344,6 +74398,7 @@ class Vm{
         }
 
         // ---- AHCI (Intel ICH9, 8086:2922) com discos ATA e CD-ROM ATAPI ----
+        int nAhci; final boolean AHCISH = !"0".equals(System.getenv("YVM_AHCISH"));
         class Ahci extends BarDev {
             final int NP = 6;
             final Blk[] disk = new Blk[NP];
@@ -73359,6 +74414,8 @@ class Vm{
 
             Ahci(int slot) {
                 pd = new PciDev(0x8086, 0x2922, 0x010601, 2, 0);
+                shSlot = 16 + nAhci++;
+                pd.onCfg = () -> shMap(false);
                 pd.setBar(5, 4096, 0);
                 pd.cfg[0x3d] = 1;
                 bar = 5; len = 4096; io = false;
@@ -73366,6 +74423,35 @@ class Vm{
                 barDevs.add(this);
                 for (int i = 0; i < NP; i++) { tfd[i] = 0x7F; sig[i] = -1; hot[i] = true; }
                 if (!"0".equals(System.getenv("YVM_HDHOT"))) pi = (1 << NP) - 1;   // portas vazias existem (disco extra a quente); YVM_HDHOT=0 = so as ocupadas
+            }
+
+            // ---- 01/01/2027 (YVM_AHCISH=0 desliga): copia dos registradores numa pagina que o convidado le direto (memslot so de leitura), sem sair para o Vm.
+            // Nenhum registrador do AHCI muda por ser lido. As escritas continuam saindo. Dentro de outra VM cada leitura custava uma ida ao java do nivel de
+            // baixo (~250 mil ate a area de trabalho). A pagina so entra depois de 64 leituras com o BAR no mesmo lugar e sai se ele muda.
+            int shSlot, shN; volatile long shH, shAt = -1; long shSeen = -1; final int[] shV = new int[256]; final Object shL = new Object();
+            void shMap(boolean on) {      // shL nunca envolve this nem lock
+                synchronized (shL) {
+                    long b = pd.memOn() ? pd.barBase(bar) : 0;
+                    if (shAt >= 0 && b != shAt) { setMemHv(shSlot, shAt, 0, 0, 0); shAt = -1; shN = 0; }
+                    if (on && shAt < 0 && b != 0 && b + 4096 <= 0x100000000L) { setMemHv(shSlot, b, 4096, shH, 2); shAt = b; if (verbose) System.err.println("[ahci] registradores em " + Long.toHexString(b) + " lidos direto pelo convidado (slot " + shSlot + ")"); }
+                }
+            }
+            void shOff() { synchronized (shL) { if (shAt >= 0) { setMemHv(shSlot, shAt, 0, 0, 0); shAt = -1; } shN = Integer.MIN_VALUE; } }
+            void shPut(int o) { int v = rd32(o); if (shV[o >> 2] != v) { shV[o >> 2] = v; unsafe().putInt(shH + o, v); } }
+            // chamar com this, depois de qualquer mudanca e ANTES de levantar a interrupcao
+            void sh() {
+                if (shH == 0) return;
+                for (int p = 0; p < NP; p++) for (int r = 0x38; r >= 0; r -= 4) shPut(0x100 + (p << 7) + r);
+                for (int o = 0x10; o >= 0; o -= 4) shPut(o);
+            }
+            void shTry() {      // leitura que saiu para o Vm: conta e, com o BAR parado, poe a pagina
+                if (shAt >= 0 || a == null || tcg || !AHCISH) return;
+                long b = pd.barBase(bar);
+                if (b != shSeen) { shSeen = b; shN = 0; }
+                if (++shN < 64) return;
+                shN = 0;
+                synchronized (this) { if (shH == 0) { shH = nAlloc(4096); if (shH == 0) { shN = Integer.MIN_VALUE; return; } } sh(); }
+                try { shMap(true); } catch (RuntimeException e) { shN = Integer.MIN_VALUE; System.err.println("[ahci] pagina de registradores recusada: " + e.getMessage()); }
             }
 
             final boolean[] present = new boolean[NP];   // porta com dispositivo (o leitor de CD pode estar sem midia: disk[p] == null)
@@ -73419,6 +74505,7 @@ class Vm{
                 sig[p] = cd ? 0xEB140101 : 0x101;
                 tfd[p] = 0x50;
                 pcmd[p] = 0x6 | (cd ? 1 << 24 : 0);
+                sh();
             }
 
             void start() {
@@ -73433,6 +74520,7 @@ class Vm{
             int cap() { return (1 << 31) | (1 << 30) | (1 << 18) | (1 << 20) | (31 << 8) | (NP - 1); }
 
             void irqUpdate() {
+                sh();
                 boolean lv = is != 0 && (ghc & 2) != 0;
                 if (lv != pd.intx) { pd.intx = lv; updateIntx(); }
             }
@@ -73484,7 +74572,8 @@ class Vm{
                 }
             }
 
-            synchronized void wr32(int o, int v) {
+            synchronized void wr32(int o, int v) { wr32x(o, v); sh(); }
+            void wr32x(int o, int v) {
                 if (o < 0x100) {
                     switch (o) {
                         case 0x04:
@@ -73548,6 +74637,7 @@ class Vm{
 
             int rd(long off, int size) {
                 int o = (int) off;
+                shTry();
                 int v = rd32(o & ~3) >>> (8 * (o & 3));
                 return size == 4 ? v : v & ((1 << (8 * size)) - 1);
             }
@@ -74548,10 +75638,15 @@ class Vm{
             if (nets.size() > 1) for (NetBack n : nets) addNic(slot++, n);
             // leitor de CD: sempre existe (vazio sem -iso), para o botao ISO da janela trocar a midia. YVM_CDVAZIO=0 = so com -iso (como antes).
             final boolean cdAlways = !"0".equals(System.getenv("YVM_CDVAZIO"));
+            final boolean bootPv = ah && "windows".equals(profile) && !diskList.isEmpty() && !"0".equals(System.getenv("YVM_BOOTPV"));
+            Ahci bootA = null;
             if (cdrom != null || (ah && !diskList.isEmpty())) {
                 Ahci a1 = new Ahci(slot++);
                 int port = 0;
-                if (ah) for (Blk d : diskList) if (port < a1.NP) a1.attach(port++, d, false);
+                if (ah) for (Blk d : diskList) if (port < a1.NP) {
+                    if (port == 0 && bootPv) { a1.pi |= 1; a1.ssts[0] = 0; a1.sig[0] = -1; a1.tfd[0] = 0x7F; bootA = a1; port++; continue; }
+                    a1.attach(port++, d, false);
+                }
                 if ((cdrom != null || cdAlways) && port < a1.NP) { cdAhci = a1; cdPort = port; a1.attach(port++, cdrom, true); }
                 a1.start();
             }
@@ -74577,6 +75672,7 @@ class Vm{
             // tablet virtio-input (ponteiro absoluto): em todos os perfis; YVM_TABLET=0 = sem ele.
             // Android trata o tablet como tela de toque e nao desenha cursor: la vale o mouse comum. Slot depois de todos (nao muda os outros)
             String tbe = System.getenv("YVM_TABLET");
+            if (bootA != null) { VirtioBlk vb = new VirtioBlk(slot + 1, diskList.get(0)); vb.boot = bootA; vb.bootPort = 0; }      // ultimo slot (nao muda os outros)
             if (!"0".equals(tbe)) vinp = new VirtioInput(slot++);      // no -android a placa existe (como no generics) mas a janela so a usa durante o REC: ver abs()
             // discos extras postos a quente antes de um reset: voltam nas mesmas portas
             if (cdAhci != null) synchronized (hotDisks) {
@@ -75021,12 +76117,16 @@ class Vm{
         }
 
         // vCPU 0, depois de uma saida: se ja ha tabelas de pagina com a faixa do kernel (PML4[0x1F0]), procura a rotina nas paginas executaveis
+        // rdmsr 48x em linha ainda nao achados: o prazo conta de quando o kernel apareceu, nao da partida (31/12: no nivel 2 ele aparece aos
+        // ~130 s e o prazo de 60 s da partida ja tinha vencido = #GP no rdmsr 482 e tela azul 1AA)
+        volatile long mbFoundT, mbFoundVa;
+        boolean mbSiteOn() { return VTX && vxSite.length == 0 && mbFoundT != 0 && System.nanoTime() - mbFoundT < 120000000000L; }
         void mbScan(Vcpu v) {
             long now = System.nanoTime();
             if (now < mbNext) return;
             mbNext = now + 2000000L;
             if (mbT0 == 0) mbT0 = now;
-            if (now - mbT0 > 600000000000L) { mbOff = true; mbP("[msrbp] rotina de rdmsr nao achada em 10 min: desisto"); return; }
+            if (mbN == 0 && now - mbT0 > 600000000000L) { mbOff = true; mbP("[msrbp] rotina de rdmsr nao achada em 10 min: desisto"); return; }
             java.nio.ByteBuffer s = le(v.getSregs());
             if ((s.getLong(264) & 0x400) == 0) return;
             final long M = 0x000FFFFFFFFFF000L;
@@ -75050,6 +76150,7 @@ class Vm{
             long t0 = System.nanoTime(), pages = 0;
             int n = 0;
             long[] found = new long[4];
+            final long near = mbN > 0 ? mbFoundVa : 0;
             long t3 = e4 & M;
             for (int i3 = 0; i3 < 512 && (n < 4 || VTX); i3++) {
                 long h3 = hva(t3 + i3 * 8L, 8);
@@ -75062,7 +76163,7 @@ class Vm{
                     if (h2 == 0) break;
                     long e2 = u.getLong(h2);
                     if ((e2 & 1) == 0) continue;
-                    long va2 = 0xFFFFF80000000000L | ((long) i3 << 30) | ((long) i2 << 21);
+                    long va2 = 0xFFFFF80000000000L | ((long) i3 << 30) | ((long) i2 << 21); if (near != 0 && Math.abs(va2 - near) > 0x4000000L) continue;      // so a regiao do kernel ja achado
                     if ((e2 & 0x80) != 0) {
                         if (e2 >= 0) { n = mbFind(u, e2 & M & ~0x1FFFFFL, 0x200000, va2, found, n); pages += 512; }
                         continue;
@@ -75079,7 +76180,7 @@ class Vm{
                 }
             }
             long dt = System.nanoTime() - t0;
-            mbNext = System.nanoTime() + Math.max(20000000L, 3 * dt);
+            mbNext = System.nanoTime() + (near != 0 ? Math.max(3000000L, dt) : Math.max(20000000L, 3 * dt));
             if (VTX && !vxSiteL.isEmpty()) {
                 long[] ns = new long[vxSiteL.size()];
                 for (int i = 0; i < ns.length; i++) ns[i] = vxSiteL.get(i);
@@ -75102,6 +76203,7 @@ class Vm{
                     long kb = mbExport(s.getLong(240), found[0], "KeBugCheckEx");
                     if (kb != 0) { mbBug = kb; mbVa[n++] = kb; }
                 } catch (Throwable t) { mbP("[msrbp] exportacao falhou: " + t); }
+                if (mbFoundT == 0) { mbFoundVa = found[0]; mbFoundT = System.nanoTime(); if (vxLog) vxP("kernel do Windows achado, rdmsr 48x em linha=" + vxSite.length + " t=" + (mbFoundT - aT0) / 1000 + "us"); }
                 mbN = n;
                 guestIs("windows");
             }
@@ -75158,7 +76260,108 @@ class Vm{
             for (byte x : mbRd(cr3, va, n)) sb.append(String.format(" %02X", x & 255));
             return sb.toString();
         }
+        // "caixa-preta" da tela azul (YVM_VTXBUG=1), nos dois niveis: codigo e parametros, registradores, pilha com o driver de cada endereco, codigo em
+        // volta da falta e a imagem em memoria dos drivers envolvidos (arquivo bug_<hora>_<nivel>_<nome>_<base>.bin na pasta atual). So leitura.
+        interface BugRd { byte[] rd(long va, int len); }      // zeros onde nao ha mapeamento
+        int nBugFull;
+        String bugName(BugRd m, long base, int pe) {      // nome do .pdb (RSDS) pela tabela de depuracao; "sem-nome" se nao der
+            java.nio.ByteBuffer o = le(m.rd(base + pe + 24 + 112 + 48, 8));
+            int rva = o.getInt(0), sz = o.getInt(4);
+            for (int i = 0; rva > 0 && i + 28 <= sz && i < 28 * 16; i += 28) {
+                java.nio.ByteBuffer e = le(m.rd(base + rva + i, 28));
+                if (e.getInt(12) != 2 || e.getInt(20) <= 0) continue;
+                byte[] q = m.rd(base + e.getInt(20), 300);
+                if (le(q).getInt(0) != 0x53445352) continue;
+                StringBuilder sb = new StringBuilder();
+                for (int k = 24; k < q.length && q[k] != 0; k++) { char ch = (char) (q[k] & 255); if (ch == '\\' || ch == '/') sb.setLength(0); else sb.append(Character.isLetterOrDigit(ch) || ch == '.' || ch == '_' || ch == '-' ? ch : '_'); }
+                return sb.toString().replace(".pdb", "");
+            }
+            return "sem-nome";
+        }
+        void bugFull(String who, BugRd m, long[] g, long rip, long cr2, long cr3, long cr8) {      // g = rax rcx rdx rbx rsp rbp rsi rdi r8..r15, no comeco do KeBugCheckEx
+            synchronized (this) { if (nBugFull++ >= 4) return; }
+            final long t0 = System.nanoTime(), lim = t0 + 4000000000L;
+            long code = g[1] & 0xFFFFFFFFL, sp = g[4], p4 = le(m.rd(sp + 0x28, 8)).getLong(0);
+            long[] p = {g[2], g[8], g[9], p4};
+            StringBuilder q = new StringBuilder("[bug] " + who + " TELA AZUL codigo=" + Long.toHexString(code) + " p1..p4=");
+            for (long z : p) q.append(Long.toHexString(z)).append(' ');
+            q.append("cr2=" + Long.toHexString(cr2) + " cr3=" + Long.toHexString(cr3) + " cr8=" + cr8 + " t=" + (t0 - aT0) / 1000000 + "ms regs(rax rcx rdx rbx rsp rbp rsi rdi r8..r15)=");
+            for (long z : g) q.append(Long.toHexString(z)).append(' ');
+            System.err.println(q);
+            final int NS = 768;
+            java.nio.ByteBuffer st = le(m.rd(sp, NS * 8));
+            q = new StringBuilder("[bug] " + who + " pilha crua de " + Long.toHexString(sp) + ":");
+            for (int i = 0; i < NS; i++) q.append(' ').append(Long.toHexString(st.getLong(8 * i)));
+            System.err.println(q);
+            // drivers: base, tamanho, nome, n. de vezes na pilha
+            java.util.ArrayList<long[]> mod = new java.util.ArrayList<>(); java.util.ArrayList<String> nom = new java.util.ArrayList<>();
+            java.util.HashSet<Long> nao = new java.util.HashSet<>();
+            long fault = code == 0xD1 || code == 0xA ? p4 : code == 0x7E || code == 0x1000007EL || code == 0x1E || code == 0x3B || code == 0x8E || code == 0x50 ? (code == 0x50 ? p[2] : p[1]) : 0;
+            int nl = 0;
+            for (int i = -2; i < NS && System.nanoTime() < lim; i++) {
+                long a = i == -2 ? rip : i == -1 ? fault : st.getLong(8 * i);
+                if ((a >>> 43) != 0x1FFFFFL) continue;      // fffff800.. = kernel e drivers
+                int k = -1;
+                for (int j = 0; j < mod.size(); j++) if (a >= mod.get(j)[0] && a < mod.get(j)[0] + mod.get(j)[1]) k = j;
+                if (k < 0) {
+                    if (nao.contains(a >>> 16)) continue;
+                    long b = a & ~0xFFFL; int pe = 0, sz = 0;
+                    for (int j = 0; j < 4096 && System.nanoTime() < lim; j++, b -= 4096) {
+                        java.nio.ByteBuffer h = le(m.rd(b, 0x40));
+                        if (h.getShort(0) != 0x5A4D) continue;
+                        pe = h.getInt(0x3C);
+                        if (pe > 0 && pe < 0x800 && le(m.rd(b + pe, 4)).getInt(0) == 0x4550) { sz = le(m.rd(b + pe + 24 + 56, 4)).getInt(0); break; }
+                        pe = 0;
+                    }
+                    if (pe == 0 || sz <= 0 || a >= b + sz) { nao.add(a >>> 16); continue; }
+                    k = mod.size(); mod.add(new long[] {b, sz, 0}); nom.add(bugName(m, b, pe));
+                    System.err.println("[bug] " + who + " driver " + nom.get(k) + " em " + Long.toHexString(b) + " tamanho " + Integer.toHexString(sz));
+                }
+                mod.get(k)[2]++;
+                if (nl++ < 120) System.err.println("[bug] " + who + (i == -2 ? " rip " : i == -1 ? " FALTA " : " pilha+" + Integer.toHexString(8 * i) + " ") + Long.toHexString(a) + " = " + nom.get(k) + "+" + Long.toHexString(a - mod.get(k)[0]));
+            }
+            if (fault != 0) {
+                q = new StringBuilder("[bug] " + who + " codigo da falta " + Long.toHexString(fault) + " (-128..+64):");
+                byte[] z = m.rd(fault - 128, 192);
+                for (int i = 0; i < 192; i++) { if (i == 128) q.append(" |"); q.append(String.format(" %02x", z[i] & 255)); }
+                System.err.println(q);
+            }
+            String hora = new java.text.SimpleDateFormat("HHmmss").format(new java.util.Date());
+            int nf = 0;
+            for (int j = 0; j < mod.size() && nf < 6; j++) {      // mod[0] = o kernel (do rip): fica de fora, e grande e ha copia no disco
+                if (j == 0 || mod.get(j)[1] > 0x1000000L || System.nanoTime() > lim) continue;
+                String fn = "bug_" + hora + "_" + who.replace(' ', '-') + "_" + nom.get(j) + "_" + Long.toHexString(mod.get(j)[0]) + ".bin";
+                try { java.nio.file.Files.write(java.nio.file.Paths.get(fn), m.rd(mod.get(j)[0], (int) mod.get(j)[1])); nf++; System.err.println("[bug] " + who + " gravado " + fn); } catch (Exception ex) { System.err.println("[bug] " + who + " nao gravou " + fn + ": " + ex); }
+            }
+            System.err.println("[bug] " + who + " fim, " + (System.nanoTime() - t0) / 1000000 + " ms");
+        }
+        byte[] bugRd2(VxL2 c, long va0, int len) {      // memoria virtual do L2 (tabelas dele + EPT de dentro), sem efeito colateral; zeros onde nao ha
+            byte[] b = new byte[len];
+            final Mem u = unsafe();
+            for (int o = 0; o < len; ) {
+                long va = va0 + o; int k = (int) Math.min(len - o, 4096 - (va & 0xFFF));
+                long t = c.cr3 & 0x000FFFFFFFFFF000L, gpa = -1;
+                for (int lv = 3; lv >= 0; lv--) {
+                    long ga = t + (((va >>> (12 + 9 * lv)) & 511) << 3), e1 = natEpt(c.eptp, ga), h = e1 < 0 ? 0 : hva((e1 & ~0xFFFL) | (ga & 0xFFF), 8);
+                    long e = h == 0 ? 0 : u.getLong(h);
+                    if ((e & 1) == 0) break;
+                    long base = e & 0x000FFFFFFFFFF000L;
+                    if (lv == 0) { gpa = base | (va & 0xFFF); break; }
+                    if ((e & 0x80) != 0) { long mk = (1L << (12 + 9 * lv)) - 1; gpa = (base & ~mk) | (va & mk); break; }
+                    t = base;
+                }
+                if (gpa >= 0) { long e1 = natEpt(c.eptp, gpa), h = e1 < 0 ? 0 : hva((e1 & ~0xFFFL) | (gpa & 0xFFF), k); if (h != 0) nPeek(h, b, o, k); }
+                o += k;
+            }
+            return b;
+        }
         void mbBugDump(Vcpu v, java.nio.ByteBuffer r) {
+            if ("1".equals(System.getenv("YVM_VTXBUG"))) try {
+                java.nio.ByteBuffer s0 = le(v.getSregs()); final long k3 = s0.getLong(240); long[] g = new long[16];
+                final int[] PO = {0, 16, 24, 8, 48, 56, 32, 40, 64, 72, 80, 88, 96, 104, 112, 120};
+                for (int i = 0; i < 16; i++) g[i] = r.getLong(PO[i]);
+                bugFull("convidado vcpu" + v.id, (va, len) -> mbRd(k3, va, len), g, r.getLong(128), s0.getLong(232), k3, s0.getLong(256));
+            } catch (Throwable t) { System.err.println("[bug] falhou: " + t); }
             if (mbBugN++ >= 4) return;
             long cr3 = le(v.getSregs()).getLong(240), rsp = r.getLong(48), code = r.getLong(16) & 0xFFFFFFFFL, p1 = r.getLong(24), p2 = r.getLong(64), p3 = r.getLong(72);
             long p4 = le(mbRd(cr3, rsp + 0x28, 8)).getLong(0);
@@ -75256,6 +76459,15 @@ class Vm{
                         long od6 = db.getLong(32);
                         db.putLong(32, ((od6 & ~15L) | (xd6 & 0x6000L) | 0x10000L) & 0xFFFFFFFFL);
                         a.ioc(v.h, 0xa2, dg, null);
+                        // INT1 (F1, "icebp"): a saida vem sem marca nenhuma no DR6 e com o rip AINDA na instrucao; o driver sozinho avanca o rip
+                        // antes de entregar (vmx.c 4319-4320). Sem isto o IRET do convidado volta para o F1 e o #DB se repete para sempre (v35:
+                        // o nivel 1 travou). SET_REGS limpa a excecao pendente: tem de vir antes do SET_VCPU_EVENTS.
+                        if ((xd6 & 0xE00FL) == 0) {
+                            byte[] op = mbRd(le(v.getSregs()).getLong(240), rip, 8);
+                            boolean i1 = op[0] == (byte) 0xF1;
+                            if (i1) { r.putLong(128, rip + 1); v.setRegs(rg); }
+                            if (mbReN < 40) System.err.println("[dbg] vcpu" + v.id + " #DB sem marca no DR6: bytes=" + String.format("%02X %02X %02X %02X", op[0], op[1], op[2], op[3]) + (i1 ? " = INT1, rip avancado" : " (nao e INT1)"));
+                        }
                         byte[] ev = a.ioc(v.h, 0x9f, null, new byte[64]);
                         int sh = ev[11];
                         ev[0] = 1; ev[1] = 1; ev[2] = 0; ev[3] = 0; ev[4] = 0; ev[5] = 0; ev[6] = 0; ev[7] = 0; ev[11] = 0;
@@ -75324,7 +76536,7 @@ class Vm{
                 long last = 0;
                 boolean kickBad = false;
                 while (!stopping) {
-                    if (mbN == 0 && !mbOff) {
+                    if ((mbN == 0 || mbSiteOn()) && !mbOff) {
                         Thread.sleep(1);
                         if (!kickBad) { int kr = vmIoc(0x49, i32(0), null); if (kr < 0 && !stopping) { kickBad = true; mbP("[msrbp] KICK_VCPU falhou (sigo so com as saidas normais): erro win32 " + -kr); } }
                     } else {
@@ -75352,6 +76564,7 @@ class Vm{
         int vxLogN;
         class Vx {
             long ud, gp, chkT, fastT, w6, w13, wHit;
+            int nProv;      // vezes em que a IDT provisoria do Windows foi vista
             boolean dirty, vmxe, on;
             long vmxon = -1, cur = -1, feat;
             long traps, emu, pass, nExit, nChk, dIdt, dCr0, dCr3;
@@ -75366,6 +76579,12 @@ class Vm{
             // tLoad, tFin (finish + setRegs), tIrq (vxIrq), tCore (tbStep/step), tVmx (instrucoes de VT-x menos entrada), tL2 (VMLAUNCH/VMRESUME
             // inteiro); dentro do tL2: tNat (vxRunNat) e dentro dele tRun (ioctl RUN da 2a maquina, nRun vezes)
             long tEmu, tBurst, tLoad, tFin, tIrq, tCore, tVmx, tL2, tNat, tRun, nRun;
+            final java.util.HashSet<Long> opSeen = new java.util.HashSet<>(), vkSeen = new java.util.HashSet<>();
+            final long[] bVk = new long[6], bVop = new long[3], bSt = new long[512]; long bAgain, bScSet, bScSkip, bCx, bGsDo, bGs2;
+            final long[] scK = new long[4]; final boolean[] scKOk = new boolean[4];      // STAR..SFMASK que o driver do L1 tem (sabido dentro da rajada)
+            int mxV = 0x1F80;      // ultimo MXCSR do L1 visto pela rajada
+            boolean fpuC, mxKOk; byte[] fpuK; int mxK; long bFpuSet, bFpuSkip, bFpuHit, bMxSkip, bMx, bMxNo, bVex, bSeg, bSrSkip, bSrSet, bGdt; boolean l1Def, l1Pend; final long[] l1Sc = new long[5]; long bL1Def, bL1Set, bMsN;      // L1 adiado (YVM_VTXL1DEF): sb e l1Sc[1..4] (STAR LSTAR CSTAR SFMASK) valem; o driver ainda tem o estado velho      // rajada: imagem da FPU e MXCSR que o driver do L1 tem (YVM_VTXFXLAZY)
+            int gpaN; final long[] rnN = new long[19], rnT = new long[19], rnH = new long[40];      // diagnostico: RUN da 2a maquina por motivo (vezes, ns) e histograma em us do SET_TPR (11)
             VxL1 l1; long bN, bI, bV, bIfChk, bFx, bTr, bTb, bKgs, bDr, bCr2; final long[] bWhy = new long[64]; final int[] bOp = new int[512];      // rajadas (vxBurst)
         }
         final boolean vxNoW = !"1".equals(System.getenv("YVM_VTXWATCH"));      // vigia de escrita na IDT: so pedindo (nao resolveu nada e gasta 2 breakpoints)
@@ -75458,6 +76677,13 @@ class Vm{
                 long ib = s.getLong(208);
                 if (!vxNoW && (ib & 7) == 0 && (s.getShort(216) & 0xFFFF) >= (lm ? 223 : 111)) { w6 = ib + (lm ? 6 * 16 + 8 : 6 * 8); w13 = ib + (lm ? 13 * 16 + 8 : 13 * 8); }
             }
+            // v37 (e v35): o proprio Windows troca a IDT por alguns ms por uma provisoria sem rotina de #UD/#GP (com INT1 e passo unico) e volta
+            // para a dele. Desarmar aqui deixava uma janela: se a IDT boa volta e o AEHD do nivel 1 faz "mov cr4" com VMXE antes da proxima
+            // sondagem, o #GP chega ao Windows (tela azul 3b em aehd.sys). As rotinas do kernel continuam no mesmo endereco: ficam armadas.
+            if (ud == 0 && gp == 0 && x.ud < 0 && x.gp < 0 && (s.getLong(264) & 0x400) != 0 && (s.getLong(224) & 1) != 0 && s.getLong(208) < 0) {
+                if (x.nProv++ < 20 && vxLog) vxP("vcpu" + v.id + " IDT provisoria " + Long.toHexString(s.getLong(208)) + ": rotinas mantidas, t=" + (now - aT0) / 1000 + "us");
+                return;
+            }
             if (ud != x.ud || gp != x.gp || w6 != x.w6 || w13 != x.w13) {
                 x.w6 = w6; x.w13 = w13;
                 x.ud = ud; x.gp = gp; x.dirty = true; x.fastT = now + 3000000000L;
@@ -75472,12 +76698,12 @@ class Vm{
                     long now = System.nanoTime();
                     for (Vcpu v : cpus) { Vx x = vx[v.id]; if (x == null || now < x.fastT || n % 10 == 0) { unsafe().putByte(v.run + 1, (byte) 1); vmIoc(0x49, i32(v.id), null); } }      // user_event_pending: sem ele o KICK nao volta ao ring 3
                     if (vxPure) synchronized (nLock) {      // VT-x puro: a 2a maquina volta ao Vm a cada 1 ms para ver se o L1 tem interrupcao a receber
-                        NCpu[] nc = nCpu;
-                        if (nb != null && nc != null) for (NCpu q : nc) if (q != null && q.running) { unsafe().putByte(q.v.run + 1, (byte) 1); nIoctl(nb.vm, ctl(0x49), i32(q.v.id), null); }
+                        for (NatM m : nMs) { m.tick(m.nCpu); m.tick(m.nCpuI); }
                     }
                     if (vxLog && vxPure && n % 5000 == 4999) vxP(natStat());
                     if (vxLog && n % 5000 == 4999) for (Vcpu v : cpus) {
                         Vx x = vx[v.id];
+                        if (x != null) { StringBuilder rs = new StringBuilder("vcpu" + v.id + " RUNs (motivo:vezes/ms):"); for (int i = 0; i < 19; i++) if (x.rnN[i] != 0) rs.append(" ").append(i).append(":").append(x.rnN[i]).append("/").append(x.rnT[i] / 1000000); rs.append(" | SET_TPR por us:"); for (int i = 0; i < 40; i++) rs.append(" ").append(x.rnH[i]); vxP(rs.toString()); }
                         if (x != null) vxP("vcpu" + v.id + " saidas=" + x.nExit + " checagens=" + x.nChk + " escritasIDT=" + x.wHit + " apanhadas=" + x.traps + " emuladas=" + x.emu + " L2entradas=" + x.l2n + " L2instr=" + x.l2i + " L2ultima=" + x.l2r + "@" + Long.toHexString(x.l2rip) + " cr0=" + Long.toHexString(x.l2cr0) + vxBurstTxt(x) +" ud=" + Long.toHexString(x.ud) + " gp=" + Long.toHexString(x.gp) + " idt=" + Long.toHexString(x.dIdt) + "/" + Integer.toHexString(x.dLim) + " cr0=" + Long.toHexString(x.dCr0) + " cr3=" + Long.toHexString(x.dCr3));
                     }
                 }
@@ -75485,13 +76711,22 @@ class Vm{
         }
 
         // MSRs de capacidade do VT-x mostrados ao convidado (so o que a etapa 2 vai saber cumprir); null = nao e daqui
+        // 01/01/2027 TPR shadow (YVM_VTXVTPR=0 desliga): o CR8 do L2 mora no byte 80h da pagina do APIC virtual que o L1 indicou (campo 2012), lido na
+        // entrada e gravado na saida; o L1 so e chamado (motivo 43) quando o CR8 cai abaixo do limite dele (campo 401C).
+        final boolean vxVtpr = !"0".equals(System.getenv("YVM_VTXVTPR"));
+        // 01/01/2027 bits A/D na EPT (YVM_VTXAD=0 desliga): com eles o driver do L1 busca ate 8 paginas vizinhas por falta (mmu.c direct_pte_prefetch); sem eles cada
+        // pagina de 4K do L2 custava uma ida ao L1 (744 mil na v42). O Vm marca A (e D, se a vista e de escrita) ao por a pagina no espelho.
+        final boolean vxAd = !"0".equals(System.getenv("YVM_VTXAD")); long nAdV, nAd8; final boolean vxAd8 = !"0".equals(System.getenv("YVM_VTXAD8"));
+        long nTpr43, nApDR, nApDW; final boolean vxApicD = !"0".equals(System.getenv("YVM_VTXAPICD"));
+        final long[] nApicW = new long[256]; final java.util.concurrent.ConcurrentHashMap<Long, long[]> nDevR = new java.util.concurrent.ConcurrentHashMap<>();      // contagem das saidas 49: escritas no APIC e registradores de dispositivo
+        String natDevTop() { StringBuilder sb = new StringBuilder(); nDevR.entrySet().stream().sorted((p, q) -> Long.compare(q.getValue()[0], p.getValue()[0])).limit(12).forEach(e -> sb.append(Long.toHexString(e.getKey() >>> 1)).append((e.getKey() & 1) != 0 ? "w:" : "r:").append(e.getValue()[0]).append(",")); return sb.toString(); }
         Long vxMsr(Vx x, int idx) {
             switch (idx) {
                 case 0x3A: return x.feat | 5;                                   // travado + VMXON permitido
                 case 0x480: return 0x00D8100000001259L;                         // revisao 0x1259, 4096 bytes, WB, INS/OUTS, controles "true"
                 case 0x481: case 0x48D: return 0x0000003F00000016L;             // pinos: int. externa, NMI, NMI virtual
-                case 0x482: return 0xF7D9FFFE0401E172L;                         // processador (sem TPR shadow: o CR8 sai para o hipervisor de dentro)
-                case 0x48E: return 0xF7D9FFFE04006172L;                         // idem, sem obrigar saida de CR3
+                case 0x482: return vxVtpr ? 0xF7F9FFFE0401E172L : 0xF7D9FFFE0401E172L;                         // processador (sem TPR shadow: o CR8 sai para o hipervisor de dentro)
+                case 0x48E: return vxVtpr ? 0xF7F9FFFE04006172L : 0xF7D9FFFE04006172L;                         // idem, sem obrigar saida de CR3
                 case 0x483: case 0x48F: return 0x003FEFFF00036DFFL;             // saida: 64 bits, reconhece int., PAT, EFER
                 case 0x484: case 0x490: return 0x0000D3FF000011FFL;             // entrada: IA-32e, PAT, EFER
                 case 0x485: return 0x20L;                                       // guarda EFER.LMA
@@ -75501,7 +76736,7 @@ class Vm{
                 case 0x489: return 0x003767FFL;
                 case 0x48A: return 0x2EL;
                 case 0x48B: return 0x000000A200000000L;                         // secundarios: EPT, VPID, convidado irrestrito
-                case 0x48C: return 0x00000F0106134040L;                         // EPT de 4 niveis, WB, 2M/1G, INVEPT, INVVPID
+                case 0x48C: return vxAd ? 0x00000F0106334040L : 0x00000F0106134040L;                         // EPT de 4 niveis, WB, 2M/1G, INVEPT, INVVPID
                 case 0x491: return 0L;
             }
             return null;
@@ -75712,8 +76947,10 @@ class Vm{
                     else {
                         err = vxEnter(v, x, vmcs, r, sb, modrm == 0xC2);
                         if (err == 0) {     // o L2 rodou e saiu: o L1 segue na rotina de saida dele
-                            v.setSregs(sb);
-                            for (int q = 1; q < 5; q++) v.setMsr(VXSC[q - 1], x.l2.fin[q]);      // o SET_SREGS zera estes no driver (ver vxSetSregs)
+                            if (x.l1Def) { System.arraycopy(x.l2.fin, 1, x.l1Sc, 1, 4); x.l1Pend = true; x.bL1Def++; return 2; }
+                            long q9 = System.nanoTime(); v.setSregs(sb);
+                            if (!v.setMsrs(VXSC, x.l2.fin, 1)) for (int q = 1; q < 5; q++) v.setMsr(VXSC[q - 1], x.l2.fin[q]);
+                            natIo(9, q9);      // o SET_SREGS zera estes no driver (ver vxSetSregs)
                             return 2;
                         }
                     }
@@ -75759,6 +76996,8 @@ class Vm{
         // STAR/LSTAR/CSTAR/SFMASK do convidado; a chamada de sistema seguinte ia para o endereco 0 (tela azul 0x7F no Windows). Guarda e repoe.
         final int[] VXSC = {0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084};
         void vxSetSregs(Vcpu v, byte[] sb) {
+            long[] q4 = v.getMsrs(VXSC);
+            if (q4 != null) { v.setSregs(sb); if (!v.setMsrs(VXSC, q4, 0)) for (int i = 0; i < 4; i++) v.setMsr(VXSC[i], q4[i]); return; }
             Long[] q = new Long[4];
             for (int i = 0; i < 4; i++) q[i] = v.getMsr(VXSC[i]);
             v.setSregs(sb);
@@ -75785,6 +77024,7 @@ class Vm{
             // endereco fisico do L2 -> endereco fisico do L1 (acc: 0 leitura, 1 escrita, 2 busca de codigo). exit=false: -1 em vez de sair
             long map(long gpa, int acc, boolean exit) {
                 if (c.eptp == 0) return gpa;
+                if (gpa >= natHiBase && natFar != null && natHiH(gpa, 1) != 0) return gpa | HIBIT;      // memoria da placa (Vulkan em cadeia)
                 final Mem u = unsafe();
                 long t = c.eptp & 0x000FFFFFFFFFF000L, e;
                 int lv = 3;
@@ -75794,7 +77034,7 @@ class Vm{
                     boolean cfg = (e & 7) != 0 && (e & 3) == 2;                  // W sem R: configuracao invalida (o KVM marca MMIO assim)
                     boolean ok = acc == 0 ? (e & 1) != 0 : acc == 1 ? (e & 2) != 0 : (e & 4) != 0;
                     if (cfg || !ok) {
-                        if (!exit) return -1;
+                        if (!exit) return -1; c.mAcc = acc;
                         VxExit q = cfg ? new VxExit(49, 0) : new VxExit(48, (acc == 0 ? 1 : acc == 1 ? 2 : 4) | ((e & 7) << 3));
                         q.gpa = gpa;
                         throw q;
@@ -75806,26 +77046,39 @@ class Vm{
                 if (c.natOn) natMap(c.eptp, gpa);      // VT-x puro: pagina tocada pelo caminho lento entra no espelho
                 return (e & 0x000FFFFFFFFFF000L & ~m) | (gpa & m);
             }
-            boolean dry; int dryN, drySz;      // VT-x puro (natUndoWr): ensaio de 1 instrucao sem efeito fora da CPU; VxExit(-1) = quis escrever/usar dispositivo
+            // 01/01/2027 (YVM_VTXAPICD=0 desliga): registradores do APIC do L2 que nao tem efeito (o driver do L1 so devolve/guarda o valor: lapic.c __apic_read e
+            // APIC_ICR2) saem direto da pagina do APIC virtual (a mesma do TPR shadow), sem ida ao L1. So se a pagina e um APIC inteiro (versao e SVR preenchidos)
+            // e o L1 nao mapeou fee00000 como memoria. Ficam com o L1: PPR (a0), EOI (b0), ICR escrito (300), relogio (380 escrito, 390), LVT escritos.
+            long apicD(long a, int sz, boolean wr) {
+                if ((a & ~0xFFFL) != 0xFEE00000L || c.vapH == 0 || !vxApicD || dry || sz != 4 || (a & 15) != 0) return 0;
+                int o = (int) a & 0xFF0; final Mem u = unsafe();
+                boolean ok = wr ? o == 0x310 : o == 0x20 || o == 0x30 || o == 0xD0 || o == 0xE0 || o == 0xF0 || (o >= 0x100 && o <= 0x270) || o == 0x300 || o == 0x310 || (o >= 0x320 && o <= 0x380) || o == 0x3E0;
+                if (!ok || (u.getByte(c.vapH + 0x30) & 0xF0) != 0x10 || (u.getInt(c.vapH + 0xF0) & 0x100) == 0 || map(a, 0, false) >= 0) return 0;
+                if (wr) nApDW++; else nApDR++;
+                return c.vapH + o;
+            }
+            boolean dry, dryCk, dry49; long dryV, dryWant; int dryN, drySz;      // VT-x puro (natUndoWr): ensaio de 1 instrucao sem efeito fora da CPU; VxExit(-1) = quis escrever/usar dispositivo
             long rd(long a, int sz) {
                 if (((int) a & 0xFFF) + sz > 4096 || (sz != 1 && sz != 2 && sz != 4 && sz != 8)) { long r = 0; for (int i = sz - 1; i >= 0; i--) r = (r << 8) | (rd(a + i, 1) & 255); return r; }
-                long p = map(a, 0, true), h = hva(p, sz);
+                { long q = apicD(a, sz, false); if (q != 0) return unsafe().getInt(q) & 0xFFFFFFFFL; }
+                long p = map(a, 0, true), h = hvx(p, sz);
                 final Mem u = unsafe();
                 if (h == 0 && dry) throw new VxExit(-1, 0);
                 if (h == 0) { byte[] d = new byte[8]; mmio(p, d, sz, false); long r = le(d).getLong(0); return sz == 8 ? r : r & ((1L << (8 * sz)) - 1); }   // fora da RAM do L1: dispositivo do L1
                 return sz == 1 ? u.getByte(h) & 0xFFL : sz == 2 ? u.getShort(h) & 0xFFFFL : sz == 4 ? u.getInt(h) & 0xFFFFFFFFL : u.getLong(h);
             }
             void wr(long a, int sz, long v) {
-                if (dry && dryN++ == 0) drySz = sz;
+                if (dry && dryN++ == 0) { drySz = sz; dryV = v; }
                 if (((int) a & 0xFFF) + sz > 4096 || (sz != 1 && sz != 2 && sz != 4 && sz != 8)) { for (int i = 0; i < sz; i++) wr(a + i, 1, v >>> (8 * i)); return; }
-                long p = map(a, 1, true), h = hva(p, sz);
+                { long q = apicD(a, sz, true); if (q != 0) { unsafe().putInt(q, (int) v & 0xFF000000); return; } }
+                long p = map(a, 1, true), h = hvx(p, sz);
                 if (dry) throw new VxExit(-1, 0);
                 final Mem u = unsafe();
                 if (h == 0) { byte[] d = new byte[8]; le(d).putLong(0, v); mmio(p, d, sz, true); return; }
                 if (sz == 1) u.putByte(h, (byte) v); else if (sz == 2) u.putShort(h, (short) v); else if (sz == 4) u.putInt(h, (int) v); else u.putLong(h, v);
             }
-            long host(long pg) { if (dry || map(pg, 0, false) < 0) return 0; long p = map(pg, 1, false); return p < 0 ? 0 : hva(p, 4096); }
-            long hostX(long pg) { if (map(pg, 0, false) < 0) return 0; long p = map(pg, 2, false); return p < 0 ? 0 : hva(p, 4096); }
+            long host(long pg) { if (dry || map(pg, 0, false) < 0) return 0; long p = map(pg, 1, false); return p < 0 ? 0 : hvx(p, 4096); }
+            long hostX(long pg) { if (map(pg, 0, false) < 0) return 0; long p = map(pg, 2, false); return p < 0 ? 0 : hvx(p, 4096); }
             boolean ioExit(int p, int sz) {
                 if ((c.proc & (1 << 25)) != 0) {
                     for (int i = 0; i < sz; i++) {
@@ -75850,13 +77103,13 @@ class Vm{
             long eptp, cr0M, cr4M, tscOff, ioA, ioB, msrB;
             long vecInfo; int vecErr;        // evento em entrega (vira "IDT-vectoring" se a entrega causar uma saida)
             long pend; int pendErr, pendLen; // evento pedido na entrada
-            long f0, sp0;
+            long f0, sp0; long vapH; int tprT, mAcc;      // TPR shadow: pagina do APIC virtual (endereco no host; 0 = sem) e limite
             boolean inStep, inWr;
             boolean natOn; long fpuH; long[] natX; NVm natW;        // VT-x puro: rodando pela 2a maquina; vCPU do driver que guarda a FPU deste nucleo
             final long[] l1Msr = new long[5], fin = new long[5];
             VxL2(Vcpu v, Vx x) { this(v, x, new VxBus()); }
             VxL2(Vcpu v, Vx x, VxBus b) { super(b); this.v = v; this.x = x; b.c = this; fpuH = v.h; }
-            // nucleos do VT-x sem o codigo nativo do tradutor (nem a arena de 1 GB): so as camadas Java. O da rajada (VxL1) liga com YVM_VTXBJIT=1.
+            // nucleos do VT-x sem o codigo nativo do tradutor (nem a arena de 1 GB): so as camadas Java. O da rajada (VxL1) tem o nativo (YVM_VTXBJIT=0 desliga).
             // (chamados durante a construcao do Cpu86: nao podem usar campos destas classes)
             boolean jitInit() { return jitWant() && super.jitInit(); }
             boolean jitWant() { return false; }
@@ -75868,7 +77121,24 @@ class Vm{
             final long[] fst0 = new long[8]; final long[] fmm0 = new long[8]; final boolean[] fmk0 = new boolean[8];
             int ftop0;
             boolean fpuDirty;      // o estado do driver tem de ser regravado mesmo que o nucleo nao tenha mudado nada desde o fpuSet (fxrstor na rajada)
-            void fpuIn() { fpuSet(a.ioc(fpuH, 0x8c, null, new byte[416])); fpuDirty = false; }
+            // 31/12 (YVM_VTXFXLAZY=0 desliga): fpuDrv = imagem que o driver TEM (a do GET_FPU). O fpuOut so regrava se a imagem final for
+            // diferente dela: o par "fxrstor do L1 ... fxrstor do L2" do driver de dentro, feito inteiro na mesma rajada, volta ao mesmo
+            // estado e nao precisa de SET_FPU. Dentro de uma rajada (x.fpuC) a imagem do driver do L1 fica guardada em x.fpuK: a vCPU do
+            // L1 nao roda de verdade ali, entao o GET_FPU do load e o do vxRunNat nao sao precisos.
+            byte[] fpuDrv;
+            // 01/01/2027: o MXCSR NAO passa pelo driver: GET/SET_FPU o pulam e o GET/SET_XSAVE dele so copia 16 bytes (XSAVE_HDR_OFFSET = 0x10, aehd_types.h 751): a leitura dava
+            // sempre 0 e o fxsave/stmxcsr feito pelo nucleo gravava 0 = todas as excecoes de ponto flutuante LIGADAS (Java do nivel 2: EXCEPTION_FLT_INEXACT_RESULT,
+            // v53). Agora o nucleo usa o ultimo valor que viu (comeca no padrao 1F80). YVM_VTXMX=0 = como antes.
+            int mxT = 0x1F80;
+            boolean fpuForce;
+            void fpuIn() {
+                byte[] f = null;
+                boolean kc = x.fpuC && fpuH == v.h;
+                if (kc) f = x.fpuK;
+                if (f == null) { f = a.ioc(fpuH, 0x8c, null, new byte[416]); if (kc) x.fpuK = f; } else x.bFpuHit++;
+                fpuDrv = f;
+                fpuSet(f); fpuDirty = false; if (vxMxOn) mxcsr = mxT;
+            }
             void fpuSet(byte[] f) {
                 java.nio.ByteBuffer b = le(f);
                 fcw = b.getShort(128) & 0xFFFF; swSet(b.getShort(130) & 0xFFFF);
@@ -75887,8 +77157,16 @@ class Vm{
             void fpuOut() {
                 if (fpu0 == null) return;
                 byte[] f = fpuImg();
-                if (fpuDirty || !java.util.Arrays.equals(f, fpu0)) a.ioc(fpuH, 0x8d, f, null);
-                fpu0 = null; fpuDirty = false;
+                boolean kc = x.fpuC && fpuH == v.h;
+                boolean wr = fpuForce || (vxFxLazy && fpuDrv != null ? !fpuSame(f, fpuDrv) : fpuDirty || !java.util.Arrays.equals(f, fpu0));
+                if (wr) {
+                    if (kc) x.fpuK = null;
+                    a.ioc(fpuH, 0x8d, f, null);
+                    x.bFpuSet++;
+                    if (kc && fpuDrv != null) { byte[] k = f.clone(); System.arraycopy(fpuDrv, 408, k, 408, 8); x.fpuK = k; }      // 408.. = como o GET_FPU devolve (o MXCSR nao passa por aqui)
+                } else if (fpuDirty) x.bFpuSkip++;
+                if (vxMxOn && (mxcsr & 0x1F80) == 0x1F80) mxT = mxcsr;
+                fpu0 = null; fpuDirty = false; fpuDrv = null;
             }
             // FPU/SSE do nucleo no formato do driver (kvm_fpu), com os 80 bits originais nos registradores que nao mudaram
             byte[] fpuImg() {
@@ -76046,9 +77324,18 @@ class Vm{
                     uReg[ui] = g[0]; uReg[ui + 1] = g[1]; uReg[ui + 2] = g[2]; uReg[ui + 3] = g[3]; uReg[ui + 4] = g[4]; uReg[ui + 5] = g[6]; uReg[ui + 6] = g[7]; uReg[ui + 7] = g[8]; uReg[ui + 8] = g[9]; uReg[ui + 9] = rfl;
                     uRip[uRipN++ & 63] = rip;
                 }
+                // 02/01/2027 passo unico (TF) tambem no L2: sem isto o #DB so vinha quando a CPU de verdade voltava a rodar, ate 8 instrucoes depois. O PatchGuard do Windows faz
+                // "popfq; syscall" com TF e SFMASK 4600 e conta com o #DB ANTES do swapgs da entrada: atrasado, seguia com o GS trocado ate a falha tripla (v51, v172).
+                boolean tf = TFTRAP && (rfl & 0x100) != 0 && !(this instanceof VxL1); final long ne = nExcS, nl = nLkRetry;
                 inStep = true;
-                try { step0(); } catch (Exc e) { except(e, true); }
+                try { step0(); } catch (Exc e) { except(e, true); tf = false; }
                 inStep = false;
+                if (tf && (rfl & 0x100) != 0 && nExcS == ne && nLkRetry == nl && !triple
+                    && !(shadow && ((f0 & 0x200) != 0 || (rfl & 0x200) == 0))) {      // depois de MOV SS / POP SS a CPU segura o #DB por uma instrucao
+                    nTfL2++;
+                    if ((excBm & 2) != 0) { VxExit q = new VxExit(0, 0x4000); q.info = 0x80000000 | (3 << 8) | 1; q.len = 0; throw q; }
+                    dbg[6] |= 0x4000; pend = 0x80000000L | (3 << 8) | 1; pendErr = 0; pendLen = 0; vxPend(this);
+                }
             }
         }
 
@@ -76060,10 +77347,44 @@ class Vm{
         // YVM_VTXBURST=0 desliga; YVM_VTXBURSTN = instrucoes sem VT-x ate desistir (padrao 3000).
         final boolean vxBurstOn = !"0".equals(System.getenv("YVM_VTXBURST"));
         final boolean vxBurstIf = !"0".equals(System.getenv("YVM_VTXBURSTIF"));      // rajada confere interrupcao do L1 quando o IF liga (0 = como antes)
-        final int vxBurstIdle =System.getenv("YVM_VTXBURSTN") != null ? Integer.parseInt(System.getenv("YVM_VTXBURSTN").trim()) : 3000;
+        final int vxBurstIdle =System.getenv("YVM_VTXBURSTN") != null ? Integer.parseInt(System.getenv("YVM_VTXBURSTN").trim()) : "0".equals(System.getenv("YVM_VTXBVMN")) ? 3000 : 60000;      // com o vmread/vmwrite nativo a rajada nao ve mais as instrucoes de VT-x passarem (o contador nao zera): limite maior (12000 rodou limpo na vl16)
         final boolean vxBFx = !"0".equals(System.getenv("YVM_VTXBFX"));      // fxsave/fxrstor (0F AE) dentro da rajada (0 = com o driver, como antes)
         final boolean vxBKgs = !"0".equals(System.getenv("YVM_VTXBKGS"));      // rdmsr/wrmsr do KernelGSbase e rdmsr SYSENTER_* dentro da rajada (0 = com o driver, como antes)
         final boolean vxBDr = !"0".equals(System.getenv("YVM_VTXBDR"));      // mov de/para DR dentro da rajada (0 = com o driver, como antes)
+        final boolean vxBVmN = !"0".equals(System.getenv("YVM_VTXBVMN"));      // vmread/vmwrite dentro do bloco nativo da rajada
+        // 01/01/2027 (=0 desliga): dentro da rajada a volta do L2 nao grava o estado do L1 no driver (SET_SREGS + 4 MSRs, ~17 us); o finish grava uma vez, so quando o L1 vai rodar de verdade
+        final boolean vxL1Def = !"0".equals(System.getenv("YVM_VTXL1DEF"));
+        void vxL1Flush(Vcpu v, Vx x, byte[] sb) {
+            x.l1Pend = false; x.bL1Set++;
+            v.setSregs(sb);
+            if (!v.setMsrs(VXSC, x.l1Sc, 1)) for (int q = 1; q < 5; q++) v.setMsr(VXSC[q - 1], x.l1Sc[q]);      // o SET_SREGS zera estes no driver
+        }
+        final boolean vxBAc = !"0".equals(System.getenv("YVM_VTXBAC"));      // 01/01/2027: clac/stac dentro da rajada (so o bit AC do rflags; 0 = com o driver)
+        final boolean vxBGdt = !"0".equals(System.getenv("YVM_VTXBGDT"));      // 01/01/2027: sgdt/sidt/lgdt/lidt dentro da rajada (0 = com o driver)
+        final boolean vxBSg = !"0".equals(System.getenv("YVM_VTXBSG"));      // 01/01/2027: mov es/ds/fs, reg dentro da rajada (0 = com o driver)
+        final boolean vxSrLazy = !"0".equals(System.getenv("YVM_VTXSRLAZY"));      // 01/01/2027: no VMLAUNCH/VMRESUME, segmentos/CR2 mudados pela rajada ficam so no sb (o vxEnter le dele e a volta do L2 regrava tudo): sem SET_SREGS se o CR8 nao mudou
+        final boolean vxBGs = !"0".equals(System.getenv("YVM_VTXBGS"));      // trio "swapgs; mov gs, reg; swapgs" do driver de dentro dentro da rajada. 01/01/2027: LIGADO junto com o YVM_VTXBSG e o YVM_VTXSRLAZY (=0 desliga). Antes, sozinho: funciona (vl29) mas piora (56 s x 50): logo depois vem "mov fs, cx" que encerra a rajada igual, e gravar o GS custa um SET_SREGS
+        final int vxBMxM = "2".equals(System.getenv("YVM_VTXBMX")) ? 2 : "3".equals(System.getenv("YVM_VTXBMX")) ? 3 : 1;      // YVM_VTXBMX: 1 = ldmxcsr e stmxcsr na rajada, 2 = so stmxcsr, 3 = so ldmxcsr
+        final boolean vxBCx =!"0".equals(System.getenv("YVM_VTXBCX"));      // cmpxchg16b pelo bloco nativo dentro da rajada
+        final boolean vxScLazy =!"0".equals(System.getenv("YVM_VTXSCLAZY"));      // wrmsr STAR/LSTAR/CSTAR/SFMASK na rajada: gravados no driver so no finish e so se mudaram
+        final boolean vxBCrN =!"0".equals(System.getenv("YVM_VTXBCRN"));      // mov de/para CR0/CR2/CR3/CR4 dentro do bloco nativo da rajada
+        final java.util.concurrent.ConcurrentHashMap<Long, long[]> vxMsrAll = new java.util.concurrent.ConcurrentHashMap<>();      // todos os rdmsr/wrmsr feitos na rajada (diagnostico)
+        void vxMsrA(long idx, boolean wr) { if (vxLog) { long[] q = vxMsrAll.computeIfAbsent((idx & 0xFFFFFFFFL) | (wr ? 1L << 32 : 0), k -> new long[1]); q[0]++; } }
+        final boolean vxBVmT = vxBVmN && !"0".equals(System.getenv("YVM_VTXBVMT"));      // rajada tenta o bloco nativo antes de emular no Java uma instrucao de VT-x vista pelo peek
+        final boolean vxBVmP = vxBVmN && !"0".equals(System.getenv("YVM_VTXBVMP"));      // vmptrld/vmclear da VMCS conhecida dentro do bloco nativo
+        final boolean vxBMx = System.getenv("YVM_VTXBMX") == null ? !"0".equals(System.getenv("YVM_VTXMX")) : !"0".equals(System.getenv("YVM_VTXBMX"));      // ldmxcsr/stmxcsr dentro da rajada. 01/01/2027: LIGADO (=0 desliga): o que fechava o Vm de dentro (vl11..vl13) era o MXCSR lido como 0 (YVM_VTXMX)
+        final boolean vxBMxW = "1".equals(System.getenv("YVM_VTXBMXW"));      // ldmxcsr na rajada grava MXCSR diferente no driver (fecha o Vm de dentro: so para investigar)
+        final boolean vxMxForce =!"0".equals(System.getenv("YVM_VTXMXFORCE"));      // SET_FPU antes de trocar o MXCSR pelo GET/SET_XSAVE
+        final boolean vxBVex = !"0".equals(System.getenv("YVM_VTXBVEX"));      // BMI2 com VEX (registrador-registrador) dentro da rajada
+        final boolean vxNatLazy =!"0".equals(System.getenv("YVM_VTXNATLAZY"));      // natPush: nao regrava registradores/bloqueio iguais aos que a 2a maquina ja tem
+        long nLzR, nLzE, nLzS, nLzS2, nLzM;
+        final java.util.concurrent.atomic.LongAdder[] nIo = new java.util.concurrent.atomic.LongAdder[20]; { for (int i = 0; i < 20; i++) nIo[i] = new java.util.concurrent.atomic.LongAdder(); }      // tempo (ns) e vezes das chamadas da 2a maquina: 0 setSregs 1 setMsrs 2 setRegs 3 getRegs 4 getSregs 5 getMsrs 6 getEventos 7 FPU de saida 8 breakpoints 9 L1 setSregs+MSRs
+        long natIo(int k, long q) { long t = System.nanoTime(); nIo[k].add(t - q); nIo[10 + k].increment(); return t; }
+        // 01/01/2027: LIGADO (=0 desliga), mas so com o L2 em 64 bits com paginacao (em PAE de 32 bits o SET_SREGS rele as PDPTR: x86.c 5123) e com o SET_REGS sempre feito (os dois pedem
+        // AEHD_REQ_EVENT ao driver; pular os dois perdia o pedido). Fora do RUN cada campo da VMCS custa vmxon+vmptrld+vmclear+vmxoff (vmx.c 801-858).
+        final boolean vxNatSr = !"0".equals(System.getenv("YVM_VTXNATSR"));      // natPush: nao regrava sregs/MSRs iguais byte a byte aos que a 2a maquina tem. Antes, sem essas duas condicoes: na vl14 o Linux do nivel 2 parou depois do "Booting" (o SET_SREGS deve ter efeito proprio no driver)
+        final boolean vxFxLazy =!"0".equals(System.getenv("YVM_VTXFXLAZY"));      // FPU do L1: so regrava no driver o que mudou; imagem guardada dentro da rajada
+        final boolean vxBFast =!"0".equals(System.getenv("YVM_VTXBFAST"));      // rajada: depois de um bloco tenta o proximo bloco sem o peek
         final boolean vxBTb = !"0".equals(System.getenv("YVM_VTXBTB"));      // rajada roda blocos do tradutor (tbStep) em vez de 1 instrucao por vez (0 = so interpretador, como antes)
         final boolean vxBTr = !"0".equals(System.getenv("YVM_VTXBTR"));      // sldt/str/lldt/ltr (0F 00) dentro da rajada (0 = com o driver, como antes)
         final java.util.concurrent.ConcurrentHashMap<Long, long[]> vxMsrBail = new java.util.concurrent.ConcurrentHashMap<>();      // MSRs que encerram rajada (diagnostico)
@@ -76104,10 +77425,10 @@ class Vm{
             int why, tpr0, pkOp;
             boolean fpuOn;
             VxL1(Vcpu v, Vx x) { super(v, x, new L1Bus()); par = true; }
-            // rajada com codigo NATIVO do tradutor (30/12, em teste: so com YVM_VTXBJIT=1). O que o nativo faria sem passar pelos ganchos daqui
+            // rajada com codigo NATIVO do tradutor (YVM_VTXBJIT=0 desliga). O que o nativo faria sem passar pelos ganchos daqui
             // (swapgs, syscall, sti, ldmxcsr, cmpxchg16b, iret...) o veto do tbDec ja tira dos blocos; mov CR8 nativo = tprSoft do L1Bus (igual ao
             // interpretador); rdtsc nao e nativo (tscMul 0); SSE nativo roda com o MXCSR do java (mascarado). Erro aqui derruba o java.
-            boolean jitWant() { return "1".equals(System.getenv("YVM_VTXBJIT")); }
+            boolean jitWant() { return !"0".equals(System.getenv("YVM_VTXBJIT")); }      // 01/01/2027: padrao ligado
             long jitMb() { return 64L; }
             Exc bail(int w) { why = w; return BX; }
             int[] cpuid(int leaf, int sub) { throw bail(41); }
@@ -76115,6 +77436,7 @@ class Vm{
             // puro estado (chamada de sistema e KernelGSbase); o resto fica com o driver.
             long rdmsr(long idx) {
                 int i = (int) idx;
+                vxMsrA(idx, false);
                 Long q = vxMsr(x, i);
                 if (q != null) return q;
                 if (i == 0xC0000100) { msrSeen(i, sbase[4], "estado"); return sbase[4]; }
@@ -76130,7 +77452,7 @@ class Vm{
                     msrSeen(i, kgV, "GET_MSRS"); x.bKgs++;
                     return kgV;
                 }
-                if (vxBKgs && i >= 0x174 && i <= 0x176) { Long k0 = v.getMsr(i); if (k0 == null) { vxMsrB(idx, false); throw bail(42); } msrSeen(i, k0, "GET_MSRS"); x.bKgs++; return k0; }
+                if (vxBKgs && i >= 0x174 && i <= 0x176) { int j0 = i - 0x174; if (seOk[j0]) { x.bKgs++; return seV[j0]; } Long k0 = v.getMsr(i); if (k0 != null) { seV[j0] = k0; seOk[j0] = true; } if (k0 == null) { vxMsrB(idx, false); throw bail(42); } msrSeen(i, k0, "GET_MSRS"); x.bKgs++; return k0; }
                 // KernelGSbase (nota antiga, de antes da leitura acima): o convidado le/grava direto na CPU e o driver so guarda uma copia (vmx.c msr_guest_kernel_gs_base), que
                 // pode estar velha no GET_MSRS e nao vale no SET_MSRS: fica com o driver (deu BUG() 0x20001 no driver de dentro).
                 // 29/12: com TODOS os outros por GET_MSRS o driver de dentro deu BUG() mesmo sem o KernelGSbase (qual MSR, nao sei). Padrao
@@ -76138,13 +77460,16 @@ class Vm{
                 boolean sc = i >= 0xC0000081 && i <= 0xC0000084;
                 // 3 = so a LEITURA dos de chamada de sistema na rajada (escrita com o driver); 4 = so a ESCRITA (leitura com o driver).
                 if (vxBMsr == 0 || vxBMsr == 4 || i == 0x3A || i == 0xC0000102 || vxMce(idx) || ((vxBMsr == 1 || vxBMsr == 3) && !sc)) { msrSeen(i, 0, "driver"); vxMsrB(idx, false); throw bail(42); }
-                q = v.getMsr(i);
+                if (sc && vxScLazy && scOk[i - 0xC0000081]) return scV[i - 0xC0000081];
+                q = sc && x.l1Pend ? Long.valueOf(x.l1Sc[i - 0xC0000080]) : v.getMsr(i);
                 if (q == null) { vxMsrB(idx, false); throw bail(42); }
+                if (sc && vxScLazy) { int j = i - 0xC0000081; scV[j] = q; scOk[j] = true; if (x.fpuC) { x.scK[j] = q; x.scKOk[j] = true; } }
                 msrSeen(i, q, "GET_MSRS");
                 return q;
             }
             void wrmsr(long idx, long val) {
                 int i = (int) idx;
+                vxMsrA(idx, true);
                 // 29/12, causa do BUG() 0x20001 do driver de dentro: setup_msrs (vmx.c 1611) faz "rdmsr GS_BASE; wrmsr GS_BASE, mesmo valor" com
                 // interrupcao ligada. A rajada servia o rdmsr e acabava bem no wrmsr; a interrupcao do L1 acumulada entrava ali, o Windows
                 // trocava a thread de CPU e o wrmsr gravava o PCR da CPU antiga na nova. Gravar o valor que ja esta = nada a fazer: segue a rajada.
@@ -76152,9 +77477,20 @@ class Vm{
                 if (i == 0xC0000101 && val == sbase[5] && vxGsSame) { msrSeen(i, val, "wr igual"); return; }
                 if (vxBKgs && i == 0xC0000102) { long hi = val >> 47; if (hi != 0 && hi != -1) { vxMsrB(idx, true); throw bail(42); } kgV = val; kgOk = true; kgDirty = true; msrSeen(i, val, "wr guardado"); x.bKgs++; return; }
                 if (vxBMsr == 0 || vxBMsr == 3 || i < 0xC0000081 || i > 0xC0000084) { msrSeen(i, val, "wr driver"); vxMsrB(idx, true); throw bail(42); }
+                // 31/12 (YVM_VTXSCLAZY=0 desliga): STAR/LSTAR/CSTAR/SFMASK guardados aqui e gravados no driver so no finish, e so se diferem do
+                // que o driver tem (x.scK, sabido dentro da rajada). O setup_msrs do driver de dentro grava os do host e depois os do L2 a
+                // cada saida: eram ~7 SET_MSRS por saida do L2 (vl24); quando a rajada vai da saida ate a entrada seguinte, o valor final e
+                // o que o driver ja tinha.
+                int j = i - 0xC0000081;
+                long hi = val >> 47;
+                if (vxScLazy && ((j != 1 && j != 2) || hi == 0 || hi == -1)) { scV[j] = val; scOk[j] = true; scDirty[j] = true; msrSeen(i, val, "wr guardado"); return; }
                 msrSeen(i, val, "wr SET_MSRS");
+                x.scKOk[j] = false; scOk[j] = false; scDirty[j] = false;
+                if (x.l1Pend) throw bail(42);      // valor nao canonico: o driver grava, depois do finish
                 v.setMsr(i, val);
             }
+            final long[] seV = new long[3]; final boolean[] seOk = new boolean[3];
+            final long[] scV = new long[4]; final boolean[] scOk = new boolean[4], scDirty = new boolean[4];
             long kgV; boolean kgOk, kgDirty;      // KernelGSbase do L1 dentro da rajada (lido 1 vez, gravado no finish se mudou)
             long gsHold;      // ate este icount a rajada nao acaba por interrupcao/tempo: entre o rdmsr e o wrmsr do GS_BASE do setup_msrs do driver de dentro,
                               // uma interrupcao troca a thread de CPU e o wrmsr grava o PCR da CPU antiga (BUG 0x20001 / falha tripla do nivel 1)
@@ -76214,6 +77550,7 @@ class Vm{
                 } else {
                     long mx = rdm(eaSeg, ad + 24, 4);
                     if ((mx & ~0xFFFFL) != 0) throw bail(40);
+                    if (vxMxOn && (mx & 0x1F80) != 0x1F80) throw bail(40);      // programa que liga excecoes de verdade: so a CPU sabe carregar
                     byte[] f = fpu0.clone();
                     java.nio.ByteBuffer b = le(f);
                     b.putLong(128, rdm(eaSeg, ad, 8)); b.putLong(136, rdm(eaSeg, ad + 8, 8)); b.putLong(144, rdm(eaSeg, ad + 16, 8));
@@ -76223,18 +77560,170 @@ class Vm{
                     for (int k = 0; k < 32; k++) b.putLong(152 + 8 * k, rdm(eaSeg, ad + 160 + 8 * k, 8));
                     fpuSet(f);
                     fpuDirty = true;
-                    mxL1 = (int) mx; mxOk = true; mxSet = true;
+                    mxL1 = (int) mx; mxOk = true; mxSet = !vxMxOn;
+                    if (vxMxOn) x.mxV = mxL1;      // (o do hardware fica como esta: nao ha como grava-lo pelo driver)
                 }
                 x.bFx++;
             }
             // MXCSR do L1: o GET_FPU/SET_FPU do driver NAO o levam (x86.c 5239/5256); so o GET_XSAVE/SET_XSAVE (area legada, offset 24).
             // Sem isto o fxsave da rajada gravava MXCSR = 0 na imagem do L1 e o fxrstor seguinte tirava as mascaras de excecao do programa
             // do nivel 1 (vw18: o Vm do nivel 2 morreu no meio do firmware).
+            // 31/12 (YVM_VTXBMX=0 desliga): ldmxcsr/stmxcsr do L1 dentro da rajada, pelo mesmo caminho do fxsave/fxrstor (mxGet / mxSet no finish).
+            // Ficavam com o driver e quebravam a rajada entre o "fxrstor do L1" e o "fxrstor do L2" (0,36 por saida do L2 na vl8).
+            void ldmx(int val) {
+                if (!vxBMx || !fpuOn || fpu0 == null || (cr0 & 0xC) != 0 || (val & ~0xFFFF) != 0) throw bail(40);
+                // 31/12 14:35: gravar um MXCSR DIFERENTE no driver (GET/SET_XSAVE no finish) fecha o Vm de dentro (vl11..vl13, vl31; com
+                // SET_FPU antes fechou mais tarde, vl32): causa nao sabida. Entao: ldmxcsr com o MESMO valor que o L1 ja tem (o caso das
+                // voltas de interrupcao dentro do kernel) = nada a fazer, a rajada segue; valor diferente = a rajada acaba aqui e o driver
+                // faz a instrucao de verdade, como sempre fez. YVM_VTXBMXW=1 volta a gravar (para investigar).
+                if (vxMxOn && !vxBMxW) {      // 01/01/2027: so com o controle (mascaras, arredondamento, FTZ/DAZ) padrao antes e depois: mudam so os bits de aviso, que ficam no acompanhado (x.mxV)
+                    if ((val & 0xFFC0) != 0x1F80 || (mxGet() & 0xFFC0) != 0x1F80) { x.bMxNo++; throw bail(40); }
+                    mxcsr = val; mxL1 = val; mxOk = true; x.mxV = val; x.bMx++; return;
+                }
+                if (!vxBMxW) { if (val != mxGet()) throw bail(40); x.bMx++; return; }
+                mxcsr = val; mxL1 = val; mxOk = true; mxSet = !vxMxOn; if (vxMxOn) x.mxV = val; x.bMx++;
+            }
+            int stmx() {
+                if (!vxBMx || !fpuOn || fpu0 == null || (cr0 & 0xC) != 0) throw bail(40);
+                x.bMx++;
+                return mxGet();
+            }
+            // 31/12 (YVM_VTXBVEX=0 desliga): instrucoes BMI2 com prefixo VEX que o kernel do nivel 1 usa (SHLX/SARX/SHRX, PDEP/PEXT, MULX, RORX),
+            // so na forma registrador-registrador e sem mexer nas flags. O nucleo nao tem VEX: encerravam a rajada (0,25 por saida do L2).
+            boolean vexDo() {
+                try {
+                    long a = rip;
+                    if (((int) rdl(a, 1, 2) & 255) != 0xC4) return false;
+                    int b1 = (int) rdl(a + 1, 1, 2) & 255, b2 = (int) rdl(a + 2, 1, 2) & 255, op = (int) rdl(a + 3, 1, 2) & 255, m = (int) rdl(a + 4, 1, 2) & 255;
+                    if ((m >> 6) != 3 || (b2 & 4) != 0) return false;
+                    int map = b1 & 31, pp = b2 & 3, w = b2 >> 7, bits = w != 0 ? 64 : 32, len = 5;
+                    int rg = ((~b1 >> 7 & 1) << 3) | (m >> 3 & 7), rm = ((~b1 >> 5 & 1) << 3) | (m & 7), vv = (~b2 >> 3) & 15;
+                    long mk = w != 0 ? -1L : 0xFFFFFFFFL, s = g[rm] & mk, v = g[vv] & mk, r;
+                    if (map == 2 && op == 0xF7 && pp != 0) {
+                        int cnt = (int) v & (bits - 1);
+                        r = pp == 1 ? s << cnt : pp == 3 ? s >>> cnt : w != 0 ? s >> cnt : (long) ((int) s >> cnt);
+                    }
+                    else if (map == 2 && op == 0xF5 && pp == 3) r = Long.expand(v, s);
+                    else if (map == 2 && op == 0xF5 && pp == 2) r = Long.compress(v, s);
+                    else if (map == 2 && op == 0xF6 && pp == 3) {
+                        long d = g[2] & mk, lo, hi;
+                        if (w != 0) { lo = d * s; hi = Math.unsignedMultiplyHigh(d, s); } else { long p = d * s; lo = p & mk; hi = p >>> 32; }
+                        g[vv] = lo; g[rg] = hi;
+                        rip += 5; icount++;
+                        return true;
+                    }
+                    else if (map == 3 && op == 0xF0 && pp == 3 && vv == 0) {
+                        int cnt = (int) rdl(a + 5, 1, 2) & (bits - 1);
+                        r = w != 0 ? Long.rotateRight(s, cnt) : Integer.toUnsignedLong(Integer.rotateRight((int) s, cnt));
+                        len = 6;
+                    }
+                    else return false;
+                    g[rg] = r & mk;
+                    rip += len; icount++;
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            // 31/12 (YVM_VTXBGS=0 desliga): "swapgs; mov gs, reg16; swapgs" = o driver de dentro repondo o seletor GS depois de CADA saida do
+            // L2 (era 1 fim de rajada por saida: 0F 01 F8). Efeito do trio: seletor GS = reg; a base do GS fica a mesma; o KernelGSbase passa
+            // a ser a base do descritor carregado (0 com seletor nulo: Intel). So o caso comum (GDT, descritor presente, de dados ou codigo
+            // legivel, ja "acessado", DPL que deixa); o resto fica com o driver, como antes. O finish grava o GS novo no driver (gsSelDirty).
+            boolean gsSelDirty;
+            boolean gsDo() {
+                try {
+                    long a = rip;
+                    if (((int) rdl(a, 1, 2) & 255) != 0x0F || ((int) rdl(a + 1, 1, 2) & 255) != 0x01 || ((int) rdl(a + 2, 1, 2) & 255) != 0xF8) return false;
+                    a += 3;
+                    int b = (int) rdl(a, 1, 2) & 255;
+                    if (b == 0x66) b = (int) rdl(++a, 1, 2) & 255;
+                    int m = (int) rdl(a + 1, 1, 2) & 255;
+                    if (b != 0x8E || (m & 0xF8) != 0xE8) return false;
+                    a += 2;
+                    if (((int) rdl(a, 1, 2) & 255) != 0x0F || ((int) rdl(a + 1, 1, 2) & 255) != 0x01 || ((int) rdl(a + 2, 1, 2) & 255) != 0xF8) return false;
+                    a += 3;
+                    int s = (int) g[m & 7] & 0xFFFF, at = 0;
+                    long nb = 0, lim = 0;
+                    if ((s & 0xFFFC) != 0) {
+                        if ((s & 4) != 0 || (s | 7) > gdtL) return false;
+                        long d = rdl(gdtB + (s & ~7), 8, 0);
+                        int ty = (int) (d >>> 40) & 0xFF, fl = (int) (d >>> 52) & 0xF;
+                        if ((ty & 0x80) == 0 || (ty & 0x10) == 0 || (ty & 1) == 0) return false;
+                        if ((ty & 0x08) != 0 && (ty & 0x02) == 0) return false;
+                        if ((ty & 0x0C) != 0x0C && ((ty >> 5) & 3) < (s & 3)) return false;
+                        nb = ((d >>> 16) & 0xFFFFFFL) | (((d >>> 56) & 0xFFL) << 24);
+                        lim = (d & 0xFFFFL) | (((d >>> 48) & 0xFL) << 16);
+                        if ((fl & 8) != 0) lim = (lim << 12) | 0xFFF;
+                        at = ty | (fl << 12);
+                    }
+                    kgV = nb; kgOk = true; kgDirty = true;
+                    sel[5] = s; slim[5] = lim; sattr[5] = at; gsSelDirty = true;
+                    rip = a; icount += 3;
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            // 01/01/2027 (YVM_VTXBSG=0 desliga): "mov es/ds/fs, reg16" do driver de dentro (logo depois do trio do GS). Mesmas regras do gsDo.
+            int segDirty;      // bit i = sel[i] mudou e o finish tem de grava-lo (0 es, 3 ds, 4 fs)
+            boolean segDo() {
+                try {
+                    long a = rip;
+                    int b = (int) rdl(a, 1, 2) & 255, rex = 0;
+                    if (b == 0x66) b = (int) rdl(++a, 1, 2) & 255;
+                    if ((b & 0xF0) == 0x40) { rex = b; b = (int) rdl(++a, 1, 2) & 255; }
+                    int m = (int) rdl(a + 1, 1, 2) & 255, n = (m >> 3) & 7;
+                    if (b != 0x8E || (m >> 6) != 3 || (n != 0 && n != 3 && n != 4)) return false;
+                    int s = (int) g[(m & 7) | ((rex & 1) << 3)] & 0xFFFF, at = 0;
+                    long nb = 0, lim = 0;
+                    if ((s & 0xFFFC) != 0) {
+                        if ((s & 4) != 0 || (s | 7) > gdtL) return false;
+                        long d = rdl(gdtB + (s & ~7), 8, 0);
+                        int ty = (int) (d >>> 40) & 0xFF, fl = (int) (d >>> 52) & 0xF;
+                        if ((ty & 0x80) == 0 || (ty & 0x10) == 0 || (ty & 1) == 0) return false;
+                        if ((ty & 0x08) != 0 && (ty & 0x02) == 0) return false;
+                        if ((ty & 0x0C) != 0x0C && ((ty >> 5) & 3) < (s & 3)) return false;
+                        nb = ((d >>> 16) & 0xFFFFFFL) | (((d >>> 56) & 0xFFL) << 24);
+                        lim = (d & 0xFFFFL) | (((d >>> 48) & 0xFL) << 16);
+                        if ((fl & 8) != 0) lim = (lim << 12) | 0xFFF;
+                        at = ty | (fl << 12);
+                    }
+                    sel[n] = s; sbase[n] = nb; slim[n] = lim; sattr[n] = at; segDirty |= 1 << n;
+                    rip = a + 2; icount++;
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            // tzcnt/lzcnt (F3 0F BC/BD): o kernel do nivel 1 os usa (a CPU de verdade tem) e o nucleo os leria como bsf/bsr (resultado
+            // diferente com origem 0, e o lzcnt sempre). Com o VEX na rajada o nucleo passou a chegar neles (vl11/vl12: o Vm de dentro
+            // fechava sozinho). Forma registrador-registrador de 32/64 bits aqui; o resto fica com o driver (peekAt devolve -1).
+            boolean cntDo() {
+                try {
+                    long a = rip;
+                    if (((int) rdl(a++, 1, 2) & 255) != 0xF3) return false;
+                    int rex = 0, b = (int) rdl(a++, 1, 2) & 255;
+                    if ((b & 0xF0) == 0x40) { rex = b; b = (int) rdl(a++, 1, 2) & 255; }
+                    if (b != 0x0F) return false;
+                    int o = (int) rdl(a++, 1, 2) & 255, m = (int) rdl(a++, 1, 2) & 255;
+                    if ((o != 0xBC && o != 0xBD) || (m >> 6) != 3) return false;
+                    boolean w = (rex & 8) != 0;
+                    int bits = w ? 64 : 32, rg = ((rex & 4) << 1) | (m >> 3 & 7), rm = ((rex & 1) << 3) | (m & 7);
+                    long s = w ? g[rm] : g[rm] & 0xFFFFFFFFL, r;
+                    if (s == 0) r = bits;
+                    else if (o == 0xBC) r = Long.numberOfTrailingZeros(s);
+                    else r = Long.numberOfLeadingZeros(s) - (64 - bits);
+                    g[rg] = r;
+                    rfl = (rfl & ~0x8D5L) | (s == 0 ? 1 : 0) | (r == 0 ? 0x40 : 0);
+                    rip = a; icount++;
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
             int mxL1; boolean mxOk, mxSet;
             int mxGet() {
-                if (!mxOk) { mxL1 = le(a.ioc(v.h, 0xa4, null, new byte[4096])).getInt(24); mxOk = true; }
+                if (!mxOk) {
+                    if (vxMxOn) mxL1 = x.mxV;
+                    else if (x.fpuC && x.mxKOk) mxL1 = x.mxK;      // o MXCSR do driver ja e sabido nesta rajada
+                    else { mxL1 = le(a.ioc(v.h, 0xa4, null, new byte[4096])).getInt(24); if (x.fpuC) { x.mxK = mxL1; x.mxKOk = true; } }
+                    mxOk = true;
+                }
                 return mxL1;
             }
+            long gd0B, gd0L, id0B, id0L;      // GDTR/IDTR na carga (lgdt/lidt dentro da rajada)
             int tr0S, tr0A, ld0S; long tr0B, tr0L, ld0B, ld0L;      // TR/LDT na carga: ltr/lldt dentro da rajada voltam ao driver no finish
             void except(Exc e, boolean restore) {
                 if (restore) rip = ip0;
@@ -76255,8 +77744,11 @@ class Vm{
                 trSel = s.getShort(144 + 12) & 0xFFFF; trB = s.getLong(144); trL = s.getInt(144 + 8) & 0xFFFFFFFFL; trAttr = (sb[144 + 14] & 15) | 0x80;
                 ldtSel = s.getShort(168 + 12) & 0xFFFF; ldtB = s.getLong(168); ldtL = s.getInt(168 + 8) & 0xFFFFFFFFL;
                 gdtB = s.getLong(192); gdtL = s.getShort(200) & 0xFFFF; idtB = s.getLong(208); idtL = s.getShort(216) & 0xFFFF;
+                gd0B = gdtB; gd0L = gdtL; id0B = idtB; id0L = idtL;
                 tr0S = trSel; tr0B = trB; tr0L = trL; tr0A = trAttr; ld0S = ldtSel; ld0B = ldtB; ld0L = ldtL;
                 mxOk = false; mxSet = false; kgOk = false; kgDirty = false; drOk = false; drDirty = false;
+                for (int j = 0; j < 4; j++) { scOk[j] = false; scDirty[j] = false; }
+                gsSelDirty = false; segDirty = 0; srPend = false;
                 cr0 = s.getLong(224); cr2 = s.getLong(232); cr3 = s.getLong(240); cr4 = s.getLong(248); efer = ef;
                 cr20 = cr2;
                 tpr0 = (int) s.getLong(256) & 15; bus.tprSoft = tpr0;
@@ -76271,10 +77763,21 @@ class Vm{
             void store(java.nio.ByteBuffer r) { for (int i = 0; i < 16; i++) r.putLong(VXR[i], g[i]); r.putLong(128, rip); r.putLong(136, rfl); }
             // o que a rajada mudou fora dos registradores volta para o driver: FPU/SSE e o IRQL (CR8)
             long cr20;      // CR2 do L1 no comeco da rajada (ver vxCr2)
-            void finish(byte[] sb) {
+            boolean srPend;      // sb mudou e o driver ainda nao sabe (so entre o finish do VMLAUNCH e a volta do vxEmu2)
+            void finish(byte[] sb) { finish(sb, false); }
+            void finish(byte[] sb, boolean launch) {
                 boolean set0 = false;
                 if (vxCr2 && cr2 != cr20) { le(sb).putLong(232, cr2); cr20 = cr2; set0 = true; x.bCr2++; }      // "mov cr2" feito pelo nucleo: o driver (e o vxEnter) precisam saber
                 if (kgDirty) { v.setMsr(0xC0000102, kgV); kgDirty = false; kgOk = false; }
+                for (int j = 0; j < 4; j++) if (scDirty[j]) {
+                    scDirty[j] = false;
+                    if (x.l1Pend) { x.l1Sc[j + 1] = scV[j]; x.scK[j] = scV[j]; x.scKOk[j] = true; x.bScSkip++; continue; }
+                    if (x.fpuC && x.scKOk[j] && x.scK[j] == scV[j]) { x.bScSkip++; continue; }      // o driver ja tem este valor
+                    x.scKOk[j] = false;
+                    v.setMsr(0xC0000081 + j, scV[j]);
+                    x.bScSet++;
+                    if (x.fpuC) { x.scK[j] = scV[j]; x.scKOk[j] = true; }
+                }
                 if (drDirty) {
                     java.nio.ByteBuffer d = le(drB);
                     for (int i = 0; i < 4; i++) d.putLong(8 * i, drV[i]);
@@ -76282,29 +77785,199 @@ class Vm{
                     a.ioc(v.h, 0xa2, drB, null);
                     drDirty = false;
                 }
+                if (mxSet && x.fpuC && x.mxKOk && x.mxK == mxL1) { mxSet = false; x.bMxSkip++; }      // o driver ja tem este MXCSR
+                // vai mesmo trocar o MXCSR pelo GET/SET_XSAVE: antes regrava a FPU inteira (SET_FPU), como o caminho antigo do fxrstor sempre
+                // fez. So com o ldmxcsr (sem SET_FPU antes) o Vm de dentro fechava (vl11..vl13, vl31): suspeita = o GET_XSAVE devolve uma
+                // imagem que so fica certa depois de um SET_FPU.
+                if (mxSet && vxMxForce) fpuForce = true;
                 if (fpuOn) { fpuOut(); fpuOn = false; }
+                fpuForce = false;
                 if (mxSet) {      // depois do SET_FPU: le a area inteira, troca so o MXCSR e regrava (FP e SSE marcados como presentes)
+                    x.mxKOk = false;
                     byte[] xs = a.ioc(v.h, 0xa4, null, new byte[4096]);
                     java.nio.ByteBuffer xb = le(xs);
                     xb.putInt(24, mxL1); xb.putLong(512, xb.getLong(512) | 3);
                     a.ioc(v.h, 0xa5, xs, null);
+                    if (x.fpuC) { x.mxK = mxL1; x.mxKOk = true; }
                     mxSet = false;
                 }
                 boolean set = set0;
                 if (trSel != tr0S || trB != tr0B || trL != tr0L || trAttr != tr0A) { natSegPut(sb, 144, trB, trL, trSel, (trAttr & 0xF) | 0x80); tr0S = trSel; tr0B = trB; tr0L = trL; tr0A = trAttr; set = true; x.bTr++; }
                 if (ldtSel != ld0S || ldtB != ld0B || ldtL != ld0L) { natSegPut(sb, 168, ldtB, ldtL, ldtSel, ldtSel == 0 ? 0 : 0x82); ld0S = ldtSel; ld0B = ldtB; ld0L = ldtL; set = true; }
-                if (bus.tprSoft != tpr0) { le(sb).putLong(256, bus.tprSoft); tpr0 = bus.tprSoft; set = true; }
-                if (set) vxSetSregs(v, sb);
+                if (gsSelDirty) { natSegPut(sb, 96, sbase[5], slim[5], sel[5], sattr[5]); gsSelDirty = false; set = true; x.bGs2++; }
+                if (segDirty != 0) { for (int i = 0; i < 5; i++) if ((segDirty >> i & 1) != 0) natSegPut(sb, i == 0 ? 48 : i == 3 ? 24 : 72, sbase[i], slim[i], sel[i], sattr[i]); segDirty = 0; set = true; }
+                if (gdtB != gd0B || gdtL != gd0L || idtB != id0B || idtL != id0L) { java.nio.ByteBuffer sg = le(sb); sg.putLong(192, gdtB); sg.putShort(200, (short) gdtL); sg.putLong(208, idtB); sg.putShort(216, (short) idtL); gd0B = gdtB; gd0L = gdtL; id0B = idtB; id0L = idtL; set = true; x.bGdt++; }
+                boolean tp = bus.tprSoft != tpr0;      // o CR8 o driver precisa saber ja (o vxIrq olha o TPR do LAPIC dele)
+                if (tp) { le(sb).putLong(256, bus.tprSoft); tpr0 = bus.tprSoft; set = true; }
+                if (x.l1Pend) {      // o driver ainda tem o estado velho: grava tudo de uma vez, se o L1 (ou o CR8 dele) precisa
+                    if (launch && !tp) { x.bSrSkip++; return; }
+                    srPend = false; vxL1Flush(v, x, sb); return;
+                }
+                if (set && launch && vxSrLazy && !tp) { srPend = true; x.bSrSkip++; return; }
+                if (set || srPend) { srPend = false; x.bSrSet++; vxSetSregs(v, sb); }
             }
             // proxima instrucao: 0 = comum (roda no nucleo); 1 = de VT-x; 2 = VMLAUNCH/VMRESUME; -1 = so o driver faz (fim da rajada)
             int peek() { return peekAt(rip, false); }
             // rajada com blocos do tradutor (YVM_VTXBTB): o bloco acaba ANTES de tudo que o peek nao deixa o nucleo fazer sozinho (VT-x, o que
             // so o driver faz) e antes de sti/popf (o laco da rajada tem de ver o IF ligar na hora). O resto do bloco = instrucoes comuns.
             int tbDec(long ip, java.util.ArrayList<Object[]> cs) {
+                if (vxBGpa && JIT && gpaDec(ip, cs)) return 2;
                 int k, op = pkOp;
                 try { k = peekAt(ip, true); } catch (RuntimeException e) { k = -1; }
                 pkOp = op;
+                if (k == 1 && vxBVmN && JIT && vmDec(ip, cs)) return 1;
+                if (k == 0 && vxBCrN && JIT && crDec(ip, cs)) return 1;
+                if (k == 0 && vxBMsN && JIT && msDec(ip, cs)) return 1;
                 return k != 0 ? 0 : super.tbDec(ip, cs);
+            }
+            // 31/12 (YVM_VTXBCRN=0 desliga): "mov reg, CR0/CR2/CR3/CR4" e "mov CR0/CR4, reg" dentro do bloco nativo (hCrR/hCrW). O driver de
+            // dentro le o CR4, liga o VMXE, faz vmxon .. vmxoff e repoe o CR4 em volta de cada acesso a VMCS: ~20 leituras e ~6 escritas por
+            // saida do L2, todas no interpretador e cada uma partindo o bloco. Leitura = valor que o crGet daria (posto no estado pelo
+            // jitPre). Escrita = so os casos em que o crSet nao muda nada (CR0 igual; CR4 igual a menos do VMXE, que mora no Vm: [r9+824]
+            // avisa o jitPost); o resto sai do bloco antes da instrucao e o interpretador decide (bail 43), como antes.
+            // 01/01/2027 (YVM_VTXBGPA=0 desliga): o driver de dentro chama MmGetPhysicalAddress em volta de cada acesso a VMCS e ela anda as 4 tabelas de
+            // pagina (~80 instrucoes): era a maior parte das ~24 mil instrucoes por saida do L2. Reconhecida pelos bytes do comeco (so os 8 do
+            // endereco das tabelas mudam a cada partida); outra versao do Windows = nao reconhece e roda como antes.
+            final boolean vxBGpa = !"0".equals(System.getenv("YVM_VTXBGPA"));
+            final String GPAS = "48895c241048896c2418488974242057415641574883ec604c8bd149bb................49c1ea094533f648bff8ffffff7f000000488be94c23d7"
+                + "418bde498bc34c03d04d8bca4c8954242049c1e9094c23cf498bc34c03c84d8bc14c894c242849c1e8094c23c7498bc34c03c0498bd04c8944243048"
+                + "c1ea094823d7498bc34803d04c8954244041bb040000004889542438418bf34889542458458bd34c894c24484c89442450";
+            boolean gpaDec(long ip, java.util.ArrayList<Object[]> cs) {
+                try {
+                    if (ip >= 0 || cpl != 0 || (ip & 15) != 0 || rdl(ip, 8, 2) != 0x6C894810245C8948L) return false;
+                    for (int i = 0; i < GPAS.length() / 2; i++) { if (GPAS.charAt(2 * i) == '.') continue; if (((int) rdl(ip + i, 1, 2) & 255) != Integer.parseInt(GPAS.substring(2 * i, 2 * i + 2), 16)) return false; }
+                    gpaHva = ramHva; gpaLow = low; gpaHigh = high;
+                    tq = ip + 5; tReg = false; tRip = false; tB = 1; tI = -1; tS = 0; tD = 0; tSeg = 3;
+                    tm(cs, ip, "hGpa", "");
+                    tMark(cs);      // nas camadas Java = so a 1a instrucao de verdade (5 bytes) e a funcao segue normal
+                    if (vxLog && x.gpaN++ < 1) vxP("vcpu" + v.id + " rajada: MmGetPhysicalAddress do L1 reconhecida em " + Long.toHexString(ip));
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            // 01/01/2027 (YVM_VTXBMSN=0 desliga): rdmsr/wrmsr de STAR/LSTAR/CSTAR/SFMASK, FS_BASE, GS_BASE e KernelGSbase no bloco nativo (~19 por saida do L2, cada
+            // um partia o bloco). Mesmas regras do rdmsr/wrmsr acima: o jitPre poe os valores na tabela, o jitPost recolhe o que foi gravado.
+            final boolean vxBMsN = !"0".equals(System.getenv("YVM_VTXBMSN")) && vxScLazy && vxBKgs && vxGsSame && vxBMsr == 1;
+            long msTab;
+            boolean msDec(long ip, java.util.ArrayList<Object[]> cs) {
+                try {
+                    if (((int) rdl(ip, 1, 2) & 255) != 0x0F) return false;
+                    int o = (int) rdl(ip + 1, 1, 2) & 255;
+                    if (o != 0x30 && o != 0x32) return false;
+                    tq = ip + 2;
+                    tr(cs, ip, o == 0x32 ? "hMsrR" : "hMsrW", "");
+                    tMark(cs);
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            void msPre(long st) {
+                if (msTab == 0) { msTab = UU.allocateMemory(112); UU.setMemory(msTab, 112, (byte) 0); }
+                UU.putLong(st + 1040, msTab);
+                for (int j = 0; j < 4; j++) {
+                    if (!scOk[j] && x.l1Pend) { scV[j] = x.l1Sc[j + 1]; scOk[j] = true; }
+                    UU.putLong(msTab + 16 * j, scV[j]); UU.putLong(msTab + 16 * j + 8, (vxBMsN ? 2 : 0) | (vxBMsN && scOk[j] ? 1 : 0) | (j == 0 || j == 3 ? 8 : 0));
+                }
+                UU.putLong(msTab + 64, sbase[4]); UU.putLong(msTab + 72, 7);
+                UU.putLong(msTab + 80, sbase[5]); UU.putLong(msTab + 88, 7);
+                UU.putLong(msTab + 96, kgV); UU.putLong(msTab + 104, kgOk ? 3 : 2);
+            }
+            void msPost() {
+                for (int j = 0; j < 4; j++) if ((UU.getLong(msTab + 16 * j + 8) & 0x10) != 0) { scV[j] = UU.getLong(msTab + 16 * j); scOk[j] = true; scDirty[j] = true; x.bMsN++; }
+                long f = UU.getLong(msTab + 88);
+                if ((f & 0x20) != 0) gsHold = icount + jN + 96; else if ((f & 0x10) != 0) gsHold = 0;      // par "rdmsr GS; wrmsr GS": ver gsHold
+                if ((UU.getLong(msTab + 104) & 0x10) != 0) { kgV = UU.getLong(msTab + 96); kgOk = true; kgDirty = true; x.bMsN++; }
+            }
+            boolean crDec(long ip, java.util.ArrayList<Object[]> cs) {
+                try {
+                    long a = ip;
+                    int rex = 0, b = (int) rdl(a++, 1, 2) & 255;
+                    if ((b & 0xF0) == 0x40) { rex = b & 15; b = (int) rdl(a++, 1, 2) & 255; }
+                    if (b != 0x0F) return false;
+                    int o = (int) rdl(a++, 1, 2) & 255;
+                    if (o != 0x20 && o != 0x22) return false;
+                    int m = (int) rdl(a++, 1, 2) & 255;
+                    if ((m >> 6) != 3) return false;
+                    int n = ((m >> 3) & 7) | ((rex & 4) << 1), rm = (m & 7) | ((rex & 1) << 3);
+                    if (o == 0x20 ? n != 0 && n != 2 && n != 3 && n != 4 : n != 0 && n != 4) return false;
+                    tq = a;
+                    tr(cs, ip, o == 0x20 ? "hCrR" : "hCrW", "II", n, rm);
+                    tMark(cs);
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            // 31/12 (YVM_VTXBVMN=0 desliga): vmread/vmwrite entre registradores DENTRO do bloco nativo (hVmRd/hVmWr no jitGen). Eram ~50
+            // por saida do L2 e cada um acabava o bloco: volta ao Java, vxEmu2, entrada de novo no nativo. O nativo acha o campo por uma
+            // tabela (vmTab: 4 bytes por codigo de campo < 0x7000 = posicao na pagina da VMCS | 0x10000 campo de 16 bits | 0x20000 de 32
+            // | 0x40000 so leitura; 0 = nao existe ou acesso "alto") e sai do bloco ANTES da instrucao em tudo que nao e o caso comum
+            // (sem VMCS atual, campo invalido, vmwrite em campo so de leitura): ai o vxEmu2 faz, como antes. So com o nativo (YVM_VTXBJIT).
+            boolean vmDec(long ip, java.util.ArrayList<Object[]> cs) {
+                try {
+                    long a = ip;
+                    int rex = 0, b = (int) rdl(a++, 1, 2) & 255;
+                    boolean p66 = b == 0x66, pF3 = b == 0xF3;
+                    if (p66 || pF3) b = (int) rdl(a++, 1, 2) & 255;
+                    if ((b & 0xF0) == 0x40) { rex = b & 15; b = (int) rdl(a++, 1, 2) & 255; }
+                    if (b != 0x0F) return false;
+                    int o = (int) rdl(a++, 1, 2) & 255;
+                    if (o == 0xC7 && vxBVmP) {      // vmptrld m64 (sem prefixo) / vmclear m64 (66) / vmxon m64 (F3): o driver de dentro faz vmxon, vmptrld .. vmclear, vmxoff em volta de CADA acesso a VMCS
+                        tq = a;
+                        tModrm(rex, -1);
+                        if (tReg || (tRg & 7) != 6) return false;
+                        tm(cs, ip, pF3 ? "hVmOn" : p66 ? "hVmClr" : "hVmPtr", "");
+                        tMark(cs);
+                        return true;
+                    }
+                    if (o == 0x01 && vxBVmP && !p66 && !pF3 && rex == 0 && ((int) rdl(a, 1, 2) & 255) == 0xC4) {      // vmxoff
+                        tq = a + 1;
+                        tr(cs, ip, "hVmOff", "");
+                        tMark(cs);
+                        return true;
+                    }
+                    if (p66 || pF3 || (o != 0x78 && o != 0x79)) return false;
+                    tq = a;
+                    tModrm(rex, -1);      // forma com memoria (a mais usada pelo driver de dentro): hVmRdM / hVmWrM
+                    if (tReg) tr(cs, ip, o == 0x78 ? "hVmRd" : "hVmWr", "II", tRg, tRm);
+                    else tm(cs, ip, o == 0x78 ? "hVmRdM" : "hVmWrM", "I", tRg);
+                    tMark(cs);
+                    return true;
+                } catch (RuntimeException e) { return false; }
+            }
+            long vmTab, vmCur = -2, vmHva;
+            void jitPre(long st) {
+                if (vmTab == 0) {
+                    vmTab = UU.allocateMemory(0x7000 * 4); UU.setMemory(vmTab, 0x7000 * 4, (byte) 0);
+                    for (int e = 0; e < 0x7000; e += 2) {
+                        int o = vxOff(e), wd = (e >> 13) & 3;
+                        if (o >= 0) UU.putInt(vmTab + 4L * e, o | (wd == 0 ? 0x10000 : wd == 2 ? 0x20000 : 0) | (((e >> 10) & 3) == 1 ? 0x40000 : 0));
+                    }
+                }
+                boolean on = vxBVmN && x.vmxe && x.on;
+                long cur = on ? x.cur : -1;
+                if (cur != vmCur) { vmCur = cur; vmHva = cur < 0 ? 0 : hva(cur, 4096); }
+                // vmptrld/vmclear nativos: so da VMCS "conhecida" (a atual, ou a ultima que foi atual: ja conferida pelo vxEmu2). Outra = sai do bloco
+                // e a regiao de VMXON conhecida (a ultima que o vxEmu2 aceitou). As duas sobrevivem ao vmxoff; morrem se o CR4.VMXE sair.
+                if (!(vxBVmN && x.vmxe)) { vmKPtr = -1; vmKHva = 0; vmXPtr = -1; vmXHva = 0; }
+                else if (on) {
+                    if (x.vmxon != vmXPtr) { vmXPtr = x.vmxon; vmXHva = hva(x.vmxon, 4096); }
+                    if (cur >= 0 && vmHva != 0) { vmKPtr = cur; vmKHva = vmHva; }
+                    if (vmKPtr == vmXPtr) { vmKPtr = -1; vmKHva = 0; }
+                }
+                vmOn = on;
+                UU.putLong(st + 1000, vmTab); UU.putLong(st + 1008, vmHva); UU.putLong(st + 1016, vmKPtr); UU.putLong(st + 992, vmKHva);
+                UU.putLong(st + 984, on ? 1 : 0); UU.putLong(st + 976, vmXPtr); UU.putLong(st + 968, vmXHva);
+                UU.putLong(st + 936, cr0); UU.putLong(st + 944, cr2); UU.putLong(st + 952, cr3); UU.putLong(st + 960, cr4 & ~0x2000L); UU.putLong(st + 824, 0L);
+                msPre(st);
+            }
+            long vmKPtr = -1, vmKHva, vmXPtr = -1, vmXHva;
+            boolean vmOn;
+            void jitPost(long st) { msPost(); jitPost1(st); }
+            void jitPost1(long st) {      // o nativo ligou/desligou o VMX (vmxon da regiao conhecida, vmxoff) ou trocou a VMCS atual (vmptrld da conhecida, vmclear dela)?
+                if (UU.getLong(st + 824) != 0) x.vmxe = true;      // "mov cr4, reg" nativo com o VMXE ligado
+                boolean on = UU.getLong(st + 984) != 0;
+                long h = UU.getLong(st + 1008);
+                if (on == vmOn && h == vmHva) return;
+                if (on != vmOn) { x.on = on; if (on) x.vmxon = vmXPtr; vmOn = on; }
+                x.cur = h == 0 ? -1 : vmKPtr;
+                vmCur = on ? x.cur : -1; vmHva = h;
             }
             int peekAt(long a, boolean blk) {
                 int b, n = 0;
@@ -76328,10 +78001,10 @@ class Vm{
                 pkOp = 256 + o;
                 switch (o) {
                     case 0x78: case 0x79: return p66 || pF ? -1 : 1;
-                    case 0x01: { int m = (int) rdl(a, 1, 2) & 255; return m == 0xC2 || m == 0xC3 ? 2 : m == 0xC4 ? 1 : -1; }
+                    case 0x01: { int m = (int) rdl(a, 1, 2) & 255; return m == 0xC2 || m == 0xC3 ? 2 : m == 0xC4 ? 1 : (m == 0xCA || m == 0xCB) && vxBAc && !blk && !p66 && !pF && (cr4 & 0x200000) != 0 && cpl == 0 ? 0 : vxBGdt && !blk && !p66 && !pF && (m >> 6) != 3 && ((m >> 3) & 7) <= 3 ? 0 : -1; }      // sgdt/sidt/lgdt/lidt: o finish devolve GDTR/IDTR ao driver
                     case 0xC7: {     // /1 = cmpxchg8b (o de 16 bytes fica com o driver: atomicidade); /6 /7 com memoria = VT-x; o resto (xsaves, rdrand...) nao
                         int m = (int) rdl(a, 1, 2) & 255, rg = (m >> 3) & 7;
-                        if (rg == 1) return (rex & 8) != 0 ? -1 : 0;
+                        if (rg == 1) return (rex & 8) != 0 ? (blk && vxBCx && JIT && CX16N ? 0 : -1) : 0;      // cmpxchg16b: so dentro de bloco nativo (lock cmpxchg16b do host, atomico); a rajada tenta o bloco (cxTry)
                         return (rg == 6 || rg == 7) && (m >> 6) != 3 ? 1 : -1;
                     }
                     case 0x38: { if (!p66) return 0; int m = (int) rdl(a, 1, 2) & 255; return m == 0x80 || m == 0x81 ? 1 : 0; }
@@ -76340,19 +78013,22 @@ class Vm{
                         if ((m >> 6) == 3) return m >= 0xE8 ? 0 : -1;
                         if (blk || p66 || pF || !vxBFx) return -1;      // em bloco nunca: a resposta depende do estado (fpuOn, CR0)
                         if (rg == 7) return 0;
-                        return rg <= 1 && fpuOn && fpu0 != null && (cr0 & 0xC) == 0 ? 0 : -1;      // ldmxcsr/stmxcsr nao: o MXCSR do nucleo nao e o do L1
+                        if (rg == 2 && !(vxBMx && vxBMxM != 2)) return -1;
+                        if (rg == 3 && !(vxBMx && vxBMxM != 3)) return -1;
+                        return rg <= 3 && fpuOn && fpu0 != null && (cr0 & 0xC) == 0 ? 0 : -1;      // ldmxcsr/stmxcsr: pelo MXCSR do L1 (ldmx/stmx)
                     }
                     case 0x00: return vxBTr && (((int) rdl(a, 1, 2) >> 3) & 7) <= 3 ? 0 : -1;      // sldt/str/lldt/ltr: o finish devolve TR/LDT ao driver
                     case 0x21: case 0x23: return vxBDr && !blk && !drBad && ((int) rdl(a, 1, 2) & 0xC0) == 0xC0 ? 0 : -1;      // mov DR: so fora de bloco (passa pelo drHook)
                     case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0B: case 0x33: case 0x34: case 0x35:
                     case 0xA2: case 0xB2: case 0xB4: case 0xB5: return -1;
+                    case 0xBC: case 0xBD: return pF && vxBVex ? -1 : 0;      // tzcnt/lzcnt: nao sao o bsf/bsr do nucleo (cntDo na rajada, ou o driver)
                     default: return 0;
                 }
             }
         }
         String vxBurstTxt(Vx x) {
             if (x.bN == 0) return "";
-            StringBuilder sb = new StringBuilder(" rajadas=" + x.bN + " rInstr=" + x.bI + " rVmx=" + x.bV + " rSti=" + x.bIfChk + " rFx=" + x.bFx + " rTr=" + x.bTr + " rTb=" + x.bTb + " rKgs=" + x.bKgs + " rDr=" + x.bDr + (x.l1 != null && x.l1.JIT ? " rNat=" + x.l1.nJitRun + " rNatBlocos=" + x.l1.nJit + " rNatFlush=" + x.l1.nJitFlush : "") + " tempos(ms): emu=" + x.tEmu / 1000000 + " rajada=" + x.tBurst / 1000000 + " load=" + x.tLoad / 1000000 + " fin=" + x.tFin / 1000000 + " irq=" + x.tIrq / 1000000 + " nucleo=" + x.tCore / 1000000 + " vmx=" + x.tVmx / 1000000 + " l2=" + x.tL2 / 1000000 + " nat=" + x.tNat / 1000000 + " run=" + x.tRun / 1000000 + "/" + x.nRun + " rFim=");
+            StringBuilder sb = new StringBuilder(" rajadas=" + x.bN + " rInstr=" + x.bI + " rVmx=" + x.bV + " rSti=" + x.bIfChk + " rFx=" + x.bFx + " rFpu=" + x.bFpuSet + "/" + x.bFpuSkip + "/" + x.bFpuHit + "/" + x.bMxSkip + " rMx=" + x.bMx + "/" + x.bMxNo + " rVex=" + x.bVex + " rVk=" + x.bVk[0] + "/" + x.bVk[1] + "/" + x.bVk[2] + "/" + x.bVk[3] + "/" + x.bVk[4] + " rVop=" + x.bVop[0] + "/" + x.bVop[1] + "/" + x.bVop[2] + " rTr=" + x.bTr + " rTb=" + x.bTb + " rKgs=" + x.bKgs + " rDr=" + x.bDr + (x.l1 != null && x.l1.JIT ? " rNat=" + x.l1.nJitRun + " rNatBlocos=" + x.l1.nJit + " rNatFlush=" + x.l1.nJitFlush : "") + " tempos(ms): emu=" + x.tEmu / 1000000 + " rajada=" + x.tBurst / 1000000 + " load=" + x.tLoad / 1000000 + " fin=" + x.tFin / 1000000 + " irq=" + x.tIrq / 1000000 + " nucleo=" + x.tCore / 1000000 + " vmx=" + x.tVmx / 1000000 + " l2=" + x.tL2 / 1000000 + " nat=" + x.tNat / 1000000 + " run=" + x.tRun / 1000000 + "/" + x.nRun + " rFim=");
             for (int i = 0; i < 64; i++) if (x.bWhy[i] != 0) sb.append(i).append(':').append(x.bWhy[i]).append(',');
             sb.append(" rOp=");
             for (int k = 0; k < 4; k++) {       // as 4 instrucoes que mais encerram rajada
@@ -76363,15 +78039,36 @@ class Vm{
                 x.bOp[m] = -x.bOp[m];
             }
             for (int i = 0; i < 512; i++) if (x.bOp[i] < 0) x.bOp[i] = -x.bOp[i];
+            sb.append(" rGs=").append(x.bGsDo).append("/").append(x.bGs2).append(" rSeg=").append(x.bSeg).append("/").append(x.bSrSkip).append("/").append(x.bSrSet).append("/").append(x.bGdt).append(" rL1=").append(x.bL1Def).append("/").append(x.bL1Set).append(" rMsN=").append(x.bMsN).append(" rCx=").append(x.bCx).append(" rSc=").append(x.bScSet).append("/").append(x.bScSkip).append(" rDeNovo=").append(x.bAgain).append(" rInterp=");
+            boolean[] us = new boolean[512];
+            for (int k = 0; k < 10; k++) {       // as 10 instrucoes que o interpretador mais fez na rajada
+                int m = -1;
+                for (int i = 0; i < 512; i++) if (!us[i] && x.bSt[i] > 0 && (m < 0 || x.bSt[i] > x.bSt[m])) m = i;
+                if (m < 0) break;
+                us[m] = true;
+                sb.append(Integer.toHexString(m)).append(':').append(x.bSt[m]).append(',');
+            }
             return sb.toString();
         }
         // ng/sb = estado do L1 logo depois de uma instrucao de VT-x emulada. No fim grava os registradores no driver.
         // Fim da rajada (rFim): 0-31 excecao; 40 instrucao que so o driver faz; 41 cpuid; 42 msr; 43 CR; 44 DR; 45 porta; 46 memoria fora da
         // RAM; 48 muitas instrucoes sem VT-x; 49 tempo; 50 VT-x recusada; 51 modo nao tratado; 52 interrupcao do L1 pronta.
-        void vxBurst(Vcpu v, Vx x, byte[] ng, byte[] sb) { long tb0 = System.nanoTime(); try { vxBurst0(v, x, ng, sb); } finally { x.tBurst += System.nanoTime() - tb0; } }
+        void vxBurst(Vcpu v, Vx x, byte[] ng, byte[] sb) {
+            long tb0 = System.nanoTime();
+            x.fpuC = vxFxLazy; x.fpuK = null; x.mxKOk = false; java.util.Arrays.fill(x.scKOk, false);
+            try { vxBurst0(v, x, ng, sb); } finally { x.fpuC = false; x.fpuK = null; x.mxKOk = false; java.util.Arrays.fill(x.scKOk, false); x.tBurst += System.nanoTime() - tb0; }
+        }
+        // duas imagens kvm_fpu iguais no que o driver guarda (fora: enchimento 133, bytes 10..15 de cada registrador x87, 408.. = MXCSR que nao passa)
+        static boolean fpuSame(byte[] p, byte[] q) {
+            if (p == null || q == null || p.length < 408 || q.length < 408) return false;
+            for (int k = 0; k < 8; k++) for (int i = 16 * k; i < 16 * k + 10; i++) if (p[i] != q[i]) return false;
+            for (int i = 128; i < 408; i++) if (i != 133 && p[i] != q[i]) return false;
+            return true;
+        }
         boolean vxIrqT(Vcpu v, Vx x) { long q0 = System.nanoTime(); boolean b = vxIrq(v); x.tIrq += System.nanoTime() - q0; return b; }
         boolean vxLoadT(VxL1 c, Vx x, byte[] ng, byte[] sb) { long q0 = System.nanoTime(); boolean b = c.load(ng, sb); x.tLoad += System.nanoTime() - q0; return b; }
-        void vxFinT(VxL1 c, Vx x, byte[] sb) { long q0 = System.nanoTime(); c.finish(sb); x.tFin += System.nanoTime() - q0; }
+        void vxFinT(VxL1 c, Vx x, byte[] sb) { vxFinT(c, x, sb, false); }
+        void vxFinT(VxL1 c, Vx x, byte[] sb, boolean launch) { long q0 = System.nanoTime(); c.finish(sb, launch); x.tFin += System.nanoTime() - q0; }
         void vxSetT(Vcpu v, Vx x, byte[] ng) { long q0 = System.nanoTime(); v.setRegs(ng); x.tFin += System.nanoTime() - q0; }
         void vxBurst0(Vcpu v, Vx x, byte[] ng, byte[] sb) {
             VxL1 c = x.l1;
@@ -76379,12 +78076,13 @@ class Vm{
             java.nio.ByteBuffer r = le(ng), s = le(sb);
             int why;
             long ic = c.icount, rip0 = r.getLong(128);
+            java.util.Arrays.fill(c.seOk, false);
             x.bN++;
             try {
                 if (!vxLoadT(c, x, ng, sb)) { x.bWhy[51]++; vxSetT(v, x, ng); return; }
                 long t0 = System.nanoTime(), nextIrq = t0 + 200000L;
-                boolean irq = false, ifPrev = (c.rfl & 0x200) != 0;
-                int idle = 0;
+                boolean irq = false, ifPrev = (c.rfl & 0x200) != 0, lastRan = false;
+                int idle = 0, pv = 0;      // pv (diagnostico rVk): o que veio antes de uma instrucao de VT-x feita no Java: 0 comeco/volta do L2, 1 outra de VT-x, 2 nativo sem bloco aqui, 3 interpretador, 4 VEX/tzcnt
                 for (; ; ) {
                     // o L1 acabou de religar as interrupcoes (sti/popf) dentro da rajada: confere na hora se ha alguma esperando; sem isto a
                     // janela "sti ... cli" do driver de dentro passava inteira na rajada e o relogio do L1 nunca entrava (tela azul 0x101)
@@ -76393,18 +78091,55 @@ class Vm{
                     ifPrev = ifNow;
                     if (irq && ifNow && !c.shadow && c.icount >= c.gsHold) { why = 52; break; }
                     int k;
+                    // logo depois de um bloco do tradutor tenta outro bloco direto, sem decodificar a instrucao antes (peek): o bloco nunca
+                    // comeca nem passa por instrucao que o peek barra (veto do tbDec), entao se nao ha bloco aqui o tbStep devolve false e
+                    // so ai o peek decide. Eram ~110 peek por saida do L2. YVM_VTXBFAST=0 = como antes.
+                    boolean fast = vxBFast && lastRan && !c.smcOnce;
+                    if (fast) k = 0;
+                    else {
                     try { k = c.peek(); } catch (RuntimeException e) { why = 14; break; }
-                    if (k < 0) { why = 40; x.bOp[c.pkOp & 511]++; break; }
+                    }
+                    if (k < 0 && vxBGs && c.pkOp == 0x101 && c.gsDo()) { x.bGsDo++; pv = 4; lastRan = false; c.shadow = false; idle += 3; continue; }
+                    if (k < 0 && vxBSg && c.pkOp == 0x8E && c.segDo()) { x.bSeg++; pv = 4; lastRan = false; c.shadow = false; idle++; continue; }
+                    if (k < 0 && vxBVex && c.pkOp == 0xC4 && c.vexDo()) { x.bVex++; pv = 4; lastRan = false; c.shadow = false; idle++; continue; }
+                    if (k < 0 && vxBVex && (c.pkOp == 0x1BC || c.pkOp == 0x1BD) && c.cntDo()) { x.bVex++; pv = 4; lastRan = false; c.shadow = false; idle++; continue; }
+                    // cmpxchg16b (SLIST do Windows; 0,24 fim de rajada por saida do L2): so o bloco nativo o faz (atomico). Tenta o bloco; sem
+                    // bloco pronto, a rajada acaba como antes. YVM_VTXBCX=0 desliga.
+                    boolean cxTry = k < 0 && c.pkOp == 0x1C7 && vxBCx && vxBTb && c.JIT && !c.smcOnce && pv != 2;
+                    if (k < 0 && !cxTry) {
+                        why = 40; x.bOp[c.pkOp & 511]++;
+                        if (vxLog && x.opSeen.size() < 16 && x.opSeen.add(c.rip)) {      // diagnostico: quais instrucoes encerram rajada
+                            StringBuilder ob = new StringBuilder("vcpu" + v.id + " rajada: fim 40 em rip=" + Long.toHexString(c.rip) + " bytes=");
+                            try { for (int i = 0; i < 12; i++) ob.append(String.format("%02x ", c.rdl(c.rip + i, 1, 2) & 255)); } catch (RuntimeException e) { ob.append("?"); }
+                            vxP(ob.toString());
+                        }
+                        break;
+                    }
+                    // instrucao de VT-x vista pelo peek (veio do interpretador, do comeco da rajada ou de outra de VT-x): tenta antes o bloco nativo
+                    // que comeca nela (vmread/vmwrite/vmptrld/vmclear/vmxon/vmxoff nativos); sem bloco, ou saindo logo, segue para o vxEmu2
+                    boolean vmTry = cxTry || (k == 1 && vxBVmT && vxBTb && c.JIT && !c.smcOnce && pv != 2);
+                    if (vmTry) k = 0;
+                    long i0 = c.icount;
+                    int id0 = idle;
                     if (k == 0) {
-                        long i0 = c.icount;
-                        int id0 = idle;
                         long qc0 = System.nanoTime();
                         try {
                             boolean ran = false;
                             if (vxBTb) { if (c.smcOnce) c.smcOnce = false; else ran = c.tbStep(); }      // blocos do tradutor (camadas Java); false = este rip fica com o interpretador
-                            if (ran) x.bTb++; else c.step();
-                        } catch (VxBail e) { c.inStep = false; c.lkI = false; c.tbRun = false; c.inTb = false; c.tbStr = false; x.tCore += System.nanoTime() - qc0; why = c.why; if (why == 6) x.bOp[c.pkOp & 511]++; break; }
+                            lastRan = ran;
+                            if (ran) { x.bTb++; pv = 5; if (fast) x.bAgain++; }      // bAgain: o nativo voltou ao Java e havia bloco no destino (encadeamento que nao pegou, limite)
+                            else if (vmTry) { }
+                            else if (fast) { pv = 2; x.tCore += System.nanoTime() - qc0; continue; }      // sem bloco neste rip: volta e decide pelo peek
+                            else { x.bSt[c.pkOp & 511]++; c.step(); pv = 3; }      // bSt: instrucoes que o interpretador fez (sem bloco)
+                        } catch (VxBail e) { lastRan = false; c.inStep = false; c.lkI = false; c.tbRun = false; c.inTb = false; c.tbStr = false; x.tCore += System.nanoTime() - qc0; why = c.why; if (why == 6) x.bOp[c.pkOp & 511]++; break; }
                         x.tCore += System.nanoTime() - qc0;
+                        if (vmTry && !lastRan) {
+                            if (cxTry) { why = 40; x.bOp[0x1C7]++; break; }
+                            k = 1;
+                        }
+                        if (cxTry) x.bCx++;
+                    }
+                    if (k == 0) {
                         idle += (int) Math.max(1, c.icount - i0);
                         if (idle > vxBurstIdle && c.icount >= c.gsHold) { why = 48; break; }
                         if ((idle >> 8) != (id0 >> 8)) {
@@ -76414,16 +78149,30 @@ class Vm{
                         }
                         continue;
                     }
+                    lastRan = false;
+                    if (k == 1) {
+                        x.bVk[pv]++; x.bVop[c.pkOp == 0x178 ? 0 : c.pkOp == 0x179 ? 1 : 2]++;
+                        if (vxLog && pv == 2 && x.vkSeen.size() < 10 && x.vkSeen.add(c.rip)) {
+                            StringBuilder ob = new StringBuilder("vcpu" + v.id + " rajada: VT-x no Java depois do nativo em rip=" + Long.toHexString(c.rip) + " bytes=");
+                            try { for (int i = 0; i < 10; i++) ob.append(String.format("%02x ", c.rdl(c.rip + i, 1, 2) & 255)); } catch (RuntimeException e) { ob.append("?"); }
+                            vxP(ob.toString());
+                        }
+                    }
+                    pv = k == 2 ? 0 : 1;
                     c.store(r);
-                    if (k == 2) vxFinT(c, x, sb);
+                    if (k == 2) vxFinT(c, x, sb, true);
                     long qe0 = System.nanoTime();
-                    int q = vxEmu2(v, x, 6, ng, r, sb, s, c.rip, c.rfl, true);
+                    x.l1Def = k == 2 && vxL1Def;
+                    int q; try { q = vxEmu2(v, x, 6, ng, r, sb, s, c.rip, c.rfl, true); } finally { x.l1Def = false; }
+                    if (k == 2 && q != 2 && x.l1Pend) { c.srPend = false; vxL1Flush(v, x, sb); }      // VMLAUNCH que nao entrou
                     if (k == 2) x.tL2 += System.nanoTime() - qe0; else x.tVmx += System.nanoTime() - qe0;
+                    if (c.srPend) { if (q != 2) vxSetSregs(v, sb); c.srPend = false; }      // VMLAUNCH que nao entrou: o driver recebe agora o que ficou guardado
                     if (q == 0) { why = 50; if (k == 2) c.fpuOn = false; vxFinT(c, x, sb); vxSetT(v, x, ng); x.bWhy[why]++; x.bI += c.icount - ic; return; }
                     x.bV++;
                     idle = 0;
                     if (k == 2) {       // o L2 rodou e saiu: o L1 esta no estado "host" (sb ja gravado no driver)
-                        if (!vxLoadT(c, x, ng, sb)) { x.bWhy[51]++; vxSetT(v, x, ng); x.bI += c.icount - ic; return; }
+                        if (x.fpuC && x.l2 != null) for (int j = 0; j < 4; j++) { x.scK[j] = x.l2.fin[j + 1]; x.scKOk[j] = true; }      // o vxEmu2 acabou de gravar estes no driver (os que o L2 deixou)
+                        if (!vxLoadT(c, x, ng, sb)) { if (x.l1Pend) vxL1Flush(v, x, sb); x.bWhy[51]++; vxSetT(v, x, ng); x.bI += c.icount - ic; return; }
                         long now = System.nanoTime();
                         if (stopping || now - t0 > 50000000L) { why = 49; break; }
                         irq = vxIrqT(v, x); nextIrq = now + 200000L;
@@ -76466,7 +78215,15 @@ class Vm{
             c.ip0 = c.rip; c.dm = 0; c.f0 = c.rfl; c.sp0 = c.g[4];
             c.inStep = true;
             c.vecInfo = info & 0x80000FFFL; c.vecErr = c.pendErr;
+            int dCpl = c.cpl, dSel = c.sel[2], dAt = c.sattr[2]; long dBa = c.sbase[2], dLi = c.slim[2], dSp = c.g[4], dFl = c.rfl;
             try { c.deliver((int) info & 255, c.pendErr, (info & 0x800) != 0, soft, soft ? c.rip + c.pendLen : c.rip); c.vecInfo = 0; }
+            catch (VxExit q) {      // saida no meio da entrega do evento injetado: mesmo desfazer do VxL2.except (v34: smss.exe do L2 morria)
+                if (c.dlvFix && c.cpl != dCpl) {
+                    if (c.nDlvFix++ < 8) vxP("vcpu" + c.v.id + " puro: saida " + q.reason + " no meio da entrega do evento injetado " + Long.toHexString(info) + " ao L2: estado desfeito (cpl " + c.cpl + " -> " + dCpl + ") rip=" + Long.toHexString(c.ip0));
+                    c.cpl = dCpl; c.sel[2] = dSel; c.sattr[2] = dAt; c.sbase[2] = dBa; c.slim[2] = dLi; c.g[4] = dSp; c.rfl = dFl;
+                }
+                throw q;
+            }
             catch (Cpu86.Exc ex) { c.vecInfo = 0; c.except(ex, false); }
             c.inStep = false;
         }
@@ -76479,7 +78236,7 @@ class Vm{
                     if (c.halted) { try { Thread.sleep(0, 200000); } catch (InterruptedException ie) { throw new VxExit(1, 0); } }   // HLT sem saida: so uma interrupcao do L1 tira daqui
                     else {
                         c.step();
-                        if (c.triple) throw new VxExit(2, 0);
+                        if (c.triple) throw new VxExit(2, 0); if (c.vapH != 0 && (c.bus.tprSoft & 15) < c.tprT) { nTpr43++; VxExit q = new VxExit(43, 0); q.len = 0; throw q; }
                         if (c.halted && (c.proc & 0x80) != 0) { c.halted = false; c.rip = c.ip0; VxExit q = new VxExit(12, 0); q.len = 1; throw q; }
                         if ((n & 1023) != 0) continue;
                     }
@@ -76506,6 +78263,8 @@ class Vm{
             c.excBm = (int) c.fr(0x4004);
             c.eptp = (c.proc2 & 2) != 0 ? c.fr(0x201A) : 0;
             c.cr0M = c.fr(0x6000); c.cr4M = c.fr(0x6002); c.tscOff = c.fr(0x2010);
+            c.vapH = (c.proc & (1 << 21)) != 0 ? hva(c.fr(0x2012) & ~0xFFFL, 4096) : 0; c.tprT = c.vapH != 0 ? (int) c.fr(0x401C) & 15 : 0;
+            if (c.vapH != 0) c.bus.tprSoft = (u.getByte(c.vapH + 0x80) & 255) >> 4;
             c.ioA = c.fr(0x2000); c.ioB = c.fr(0x2002); c.msrB = c.fr(0x2004);
             int entry = (int) c.fr(0x4012), exitC = (int) c.fr(0x400C);
             for (int i = 0; i < 6; i++) {
@@ -76520,7 +78279,7 @@ class Vm{
             if (vxCr2) c.cr2 = s.getLong(232);      // o CR2 nao e trocado pelo VT-x: o L2 entra com o que o L1 deixou (endereco do #PF que ele injeta)
             c.efer = (entry & 0x8000) != 0 ? c.fr(0x2806) : (s.getLong(264) & ~0x500L) | ((entry & 0x200) != 0 ? 0x500 : 0);
             if ((entry & 0x4000) != 0) c.pat = c.fr(0x2804);
-            c.rip = c.fr(0x681E); c.g[4] = c.fr(0x681C); c.rfl = c.fr(0x6820) | 2; c.dbg[7] = c.fr(0x681A);
+            c.rip = c.fr(0x681E); c.g[4] = c.fr(0x681C); c.rfl = (c.fr(0x6820) & ~HOLDF) | 2; c.dbg[7] = c.fr(0x681A);
             c.sysCs = c.fr(0x482A); c.sysEsp = c.fr(0x6824); c.sysEip = c.fr(0x6826);
             c.cpl = (c.sattr[2] >> 5) & 3;
             for (int i = 0; i < 16; i++) if (i != 4) c.g[i] = r.getLong(VXR[i]);
@@ -76533,7 +78292,9 @@ class Vm{
             c.vecInfo = 0; c.inStep = false;
             // MSRs que nao moram na VMCS: valem os do L1 neste instante (o hipervisor de dentro os troca antes de entrar)
             final int[] MI = {0xC0000102, 0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084};
-            for (int i = 0; i < 5; i++) { Long q = v.getMsr(MI[i]); c.l1Msr[i] = q == null ? 0 : q; }
+            { long[] q5 = v.getMsrs(MI); if (q5 != null) System.arraycopy(q5, 0, c.l1Msr, 0, 5);
+            else for (int i = 0; i < 5; i++) { Long q = v.getMsr(MI[i]); c.l1Msr[i] = q == null ? 0 : q; } }
+            if (x.l1Pend) System.arraycopy(x.l1Sc, 1, c.l1Msr, 1, 4);
             c.kgs = c.l1Msr[0]; c.star = c.l1Msr[1]; c.lstar = c.l1Msr[2]; c.cstar = c.l1Msr[3]; c.sfmask = c.l1Msr[4];
             c.flushTlb();
             int nl = (int) c.fr(0x4014);
@@ -76568,8 +78329,8 @@ class Vm{
             VxExit e;
             // L2 entrando pelo vetor de partida = o hipervisor de dentro reiniciou a maquina dele. Esse comeco roda no nucleo (sem paginacao o puro
             // nao entra), entao o zerar do que o Vm guarda por VMCS (MTRR, CR8) tem de ser aqui e nao no vxRunNat
-            if (vxPure && c.rip == 0xFFF0L && (c.sbase[1] == 0xFFFF0000L || c.sel[1] == 0xF000)) synchronized (nLock) { NVm w0 = nVms.get(vmcs); if (w0 != null && !w0.hold) { java.util.Arrays.fill(w0.xm, 0); w0.cr8 = 0; w0.cr8K = 0; w0.runs = 0; nRst++; if (vxLog) { vxP("vcpu" + v.id + " puro: o L2 reiniciou (vetor de partida): MTRR e CR8 guardados zerados"); synchronized (vxRing) { StringBuilder rb = new StringBuilder("ultimas saidas do L2 antes do reinicio (motivo@rip qual gpa cr3 ms):"); for (int i = Math.max(0, vxRingI - 24); i < vxRingI; i++) { long[] q = vxRing[i & 63]; rb.append(" | ").append(q[0]).append("@").append(Long.toHexString(q[1])).append(" ").append(Long.toHexString(q[2])).append(" ").append(Long.toHexString(q[3])).append(" ").append(Long.toHexString(q[4])).append(" ").append(q[5]); } vxP(rb.toString()); } } } }
-            if (vxPure && (natUse(c) || natHeld(vmcs))) { long tn0 = System.nanoTime(); e = vxRunNat(v, x, c); x.tNat += System.nanoTime() - tn0; }      // VT-x puro: o L2 roda na CPU de verdade (2a maquina)
+            if (vxPure && c.rip == 0xFFF0L && (c.sbase[1] == 0xFFFF0000L || c.sel[1] == 0xF000)) synchronized (nLock) { NVm w0 = nVms.get(vmcs); if (w0 != null && !w0.hold) { java.util.Arrays.fill(w0.xm, 0); w0.cr8 = 0; w0.cr8K = 0; w0.apicOff = false; if (w0.m != null) synchronized (w0.m.io) { w0.m.io.reset(); } pmFReset(); w0.runs = 0; w0.hot = 0; w0.dr = null; nRst++; if (vxLog) { vxP("vcpu" + v.id + " puro: o L2 reiniciou (vetor de partida): MTRR e CR8 guardados zerados"); synchronized (vxRing) { StringBuilder rb = new StringBuilder("ultimas saidas do L2 antes do reinicio (motivo@rip qual gpa cr3 ms):"); for (int i = Math.max(0, vxRingI - 24); i < vxRingI; i++) { long[] q = vxRing[i & 63]; rb.append(" | ").append(q[0]).append("@").append(Long.toHexString(q[1])).append(" ").append(Long.toHexString(q[2])).append(" ").append(Long.toHexString(q[3])).append(" ").append(Long.toHexString(q[4])).append(" ").append(q[5]); } vxP(rb.toString()); } } } }
+            if (vxPure && (natUse(c) || natHeld(vmcs))) { long tn0 = System.nanoTime(); e = vxRunNat(v, x, c); final long tn1 = System.nanoTime(); x.tNat += tn1 - tn0; secAdd(c, e, tn0, tn1); }      // VT-x puro: o L2 roda na CPU de verdade (2a maquina)
             else {
                 if (!"0".equals(System.getenv("YVM_VTXFPU"))) c.fpuIn();
                 e = vxRun(v, c);
@@ -76580,13 +78341,13 @@ class Vm{
             return 0;
         }
 
-        // YVM_VTXL2TICK=MS (0/ausente = desligado): piso do periodo do relogio do L2. O L2 lento demais para o relogio que pede (Windows:
+        // YVM_VTXL2TICK=MS (padrao 15.6 desde 01/01/2027; 0 = desligado): piso do periodo do relogio do L2. O L2 lento demais para o relogio que pede (Windows:
         // ~1,7 ms periodico) so atende batidas e nao anda. O temporizador do APIC do L2 mora no hipervisor de dentro (LAPIC do driver: 1 ns
         // por contagem x divisor, lapic.c), que o Vm nao alcanca; mas a escrita do L2 em fee00380 passa por aqui (saida 49). Quando ela e
         // "mov [mem], edx" em modo periodico e pede menos que o piso, o L1 recebe um rdx maior e o L2 recebe o dele de volta na entrada seguinte.
         final long vxTickNs = vxTickEnv();
         long nTkLvt, nTkDiv = 2, nTkN, nTkAsk, nTkSkip; boolean nTkSaid;
-        long vxTickEnv() { try { String q = System.getenv("YVM_VTXL2TICK"); return q == null || q.isEmpty() ? 0 : (long) (Double.parseDouble(q.trim()) * 1000000); } catch (RuntimeException e) { return 0; } }
+        long vxTickEnv() { try { String q = System.getenv("YVM_VTXL2TICK"); return q == null || q.isEmpty() ? 15600000L : (long) (Double.parseDouble(q.trim()) * 1000000); } catch (RuntimeException e) { return 0; } }
         void vxTick(Vcpu v, Vx x, VxL2 c, long gpa) {
             int reg = (int) (gpa - 0xFEE00000L);
             if (reg != 0x320 && reg != 0x380 && reg != 0x3E0) return;
@@ -76612,9 +78373,10 @@ class Vm{
         final long[][] vxRing = new long[64][6]; int vxRingI;      // ultimas saidas do L2 (menos 1 e 7), para o diagnostico do reinicio do L2
         void vxLeave(Vcpu v, Vx x, VxL2 c, VxExit e, java.nio.ByteBuffer r, byte[] sb, int exitC) {
             final long vmcs = c.vmcs;
+            if (c.vapH != 0) { Mem um = unsafe(); int t8 = c.bus.tprSoft & 15; if ((um.getByte(c.vapH + 0x80) & 255) >> 4 != t8) um.putByte(c.vapH + 0x80, (byte) (t8 << 4)); }
             x.l2core = c.inStep; x.l2qual = e.qual; x.l2lin = e.lin;
             natEv(e.reason, c.inStep ? c.ip0 : c.rip, e.reason == 48 || e.reason == 49 ? e.gpa : e.qual, c);
-            if (e.reason == 49) { if ((e.gpa & ~0xFFFL) == 0xFEE00000L) nApicR[(int) (e.gpa >> 4) & 255]++; else { nDevN++; nDevLast = e.gpa; } }
+            if (e.reason == 49) { if ((e.gpa & ~0xFFFL) == 0xFEE00000L) { nApicR[(int) (e.gpa >> 4) & 255]++; if (c.mAcc == 1) nApicW[(int) (e.gpa >> 4) & 255]++; } else { if (e.gpa < 0xFFC00000L && nDevR.size() < 4000) nDevR.computeIfAbsent(e.gpa << 1 | (c.mAcc == 1 ? 1 : 0), k9 -> new long[1])[0]++; nDevN++; nDevLast = e.gpa; } }
             if (vxLog && e.reason != 1 && e.reason != 7) synchronized (vxRing) { long[] q = vxRing[vxRingI++ & 63]; q[0] = e.reason; q[1] = c.inStep ? c.ip0 : c.rip; q[2] = e.qual; q[3] = e.gpa; q[4] = c.cr3; q[5] = (System.nanoTime() - aT0) / 1000000; }
             if (c.inStep) {      // saida no meio de uma instrucao (ou de uma entrega de evento): o L2 volta ao comeco dela
                 c.inStep = false;
@@ -76626,6 +78388,10 @@ class Vm{
             }
             x.l2r = e.reason; x.l2rip = c.rip; x.l2cr0 = c.cr0; x.l2gpa = e.gpa; x.l2len = e.len;
             if (vxTickNs > 0 && e.reason == 49 && !x.tkPend) vxTick(v, x, c, e.gpa);
+            if (e.reason == 0 && e.info == 0x80000301 && c.cpl == 0 && "1".equals(System.getenv("YVM_VTXBUG"))) try {      // breakpoint do Vm de dentro no KeBugCheckEx do L2
+                java.nio.ByteBuffer b0 = le(bugRd2(c, c.rip, 16));
+                if (b0.getLong(0) == 0x54894808244C8948L && (b0.getLong(8) & 0xFFFFFFFFFFFFFFL) == 0x182444894C1024L) bugFull("L2 vcpu" + v.id, (va, len) -> bugRd2(c, va, len), c.g.clone(), c.rip, c.cr2, c.cr3, -1);
+            } catch (Throwable t) { System.err.println("[bug] L2 falhou: " + t); }
             if (vxLog && e.reason == 0) {       // diagnostico: 1a vez de cada excecao do L2 que vira saida (rip + vetor), com os bytes da instrucao
                 long key = c.rip * 31 + e.info;
                 boolean novo;
@@ -76646,7 +78412,7 @@ class Vm{
             vxFieldWr(vmcs, 0x80E, c.trSel); vxFieldWr(vmcs, 0x6814, c.trB); vxFieldWr(vmcs, 0x480E, c.trL);
             vxFieldWr(vmcs, 0x6816, c.gdtB); vxFieldWr(vmcs, 0x4810, c.gdtL); vxFieldWr(vmcs, 0x6818, c.idtB); vxFieldWr(vmcs, 0x4812, c.idtL);
             vxFieldWr(vmcs, 0x6800, c.cr0); vxFieldWr(vmcs, 0x6802, c.cr3); vxFieldWr(vmcs, 0x6804, c.cr4);
-            vxFieldWr(vmcs, 0x681E, c.rip); vxFieldWr(vmcs, 0x681C, c.g[4]); vxFieldWr(vmcs, 0x6820, c.rfl); vxFieldWr(vmcs, 0x681A, c.dbg[7]);
+            vxFieldWr(vmcs, 0x681E, c.rip); vxFieldWr(vmcs, 0x681C, c.g[4]); vxFieldWr(vmcs, 0x6820, vxPure && natHeld(vmcs) ? c.rfl | HOLDF : c.rfl); vxFieldWr(vmcs, 0x681A, c.dbg[7]);
             vxFieldWr(vmcs, 0x482A, c.sysCs); vxFieldWr(vmcs, 0x6824, c.sysEsp); vxFieldWr(vmcs, 0x6826, c.sysEip);
             if ((exitC & 0x100000) != 0) vxFieldWr(vmcs, 0x2806, c.efer);
             if ((exitC & 0x40000) != 0) vxFieldWr(vmcs, 0x2804, c.pat);
@@ -76719,12 +78485,91 @@ class Vm{
         //   entrada seguinte. CPUID: na 1a entrada de cada VMCS o Vm pergunta ao L1 folha por folha (saidas 10 inventadas) e carrega a
         //   tabela na 2a maquina (YVM_VTXPUREPROBE=0 desliga). So e fiel com hipervisor de dentro que atende essas saidas do jeito normal.
         // - Fora do caminho direto (seguem no nucleo em software): L2 sem EPT, excecoes pedidas pelo L1 alem de #DB/#UD/#AC/#MC, saida de
-        //   CR3 ou de RDTSC. Nao tratado ainda: registradores de depuracao do L2, MMIO acima do espelho (YVM_VTXPUREGB, padrao 4),
+        //   CR3 ou de RDTSC. Nao tratado ainda: registradores de depuracao do L2, MMIO acima do espelho (YVM_VTXPUREGB, padrao 7),
         //   VMCALL do L2 (o driver atende), CPUID diferente por vCPU do L2.
         final boolean vxPure = VTX && !"0".equals(System.getenv("YVM_VTXPURE"));      // padrao do -vtx; YVM_VTXPURE=0 volta ao L2 todo emulado
         final boolean natProbe = !"0".equals(System.getenv("YVM_VTXPUREPROBE"));
-        final long natHiBase = 0x800000000L, natHi = Math.max(0, Math.min(16, System.getenv("YVM_VTXPUREHI") != null ? Long.parseLong(System.getenv("YVM_VTXPUREHI").trim()) : 2)) << 30;
-        final long natCap = Math.max(1, Math.min(7, System.getenv("YVM_VTXPUREGB") != null ? Long.parseLong(System.getenv("YVM_VTXPUREGB").trim()) : 4)) << 30;
+        final long natHiBase = 0x800000000L, natHi = Math.max(0, Math.min(8, System.getenv("YVM_VTXPUREHI") != null ? Long.parseLong(System.getenv("YVM_VTXPUREHI").trim()) : 8)) << 30;
+        // Memoria da placa (blobs do Vulkan em cadeia) dentro da janela alta do L2: cada blob e UMA vista da secao do ajudante na reserva
+        // nHiV; a 2a maquina ja tem faixas de 1 GiB em cima dela. A EPT de dentro nao sabe disto: o L2 acessa direto, sem falta. Tirar um
+        // blob = apagar e refazer as faixas de 1 GiB atingidas (o driver so assim solta as paginas presas).
+        final long HIBIT = 1L << 62;                      // endereco "do L1" devolvido por VxBus.map para essa memoria
+        long nHiV;                                        // reserva da janela alta (endereco no host; 0 = nao ha)
+        final java.util.TreeMap<Long, Long> nHiFree = new java.util.TreeMap<>();      // pedacos sem vista: deslocamento -> tamanho
+        final java.util.HashMap<Long, Long> nHiUse = new java.util.HashMap<>();       // blobs no lugar: deslocamento -> tamanho
+        final java.util.concurrent.atomic.AtomicLongArray nHiPg = new java.util.concurrent.atomic.AtomicLongArray(vxPure ? (int) (natHi >> 18) : 0);      // 1 bit por pagina com memoria
+        long nHiN, nHiIo;
+        void natHiSlot(int k, boolean on) { nM0.nbMem(500 + k, natHiBase + ((long) k << 30), on ? 1L << 30 : 0, nHiV + ((long) k << 30), 0); }
+        void natHiMark(long off, long len, boolean on) {
+            for (long p = off >> 12, e = (off + len) >> 12; p < e; p++) { int i = (int) (p >> 6); long m = 1L << (p & 63); nHiPg.set(i, on ? nHiPg.get(i) | m : nHiPg.get(i) & ~m); }
+        }
+        // memoria de um blob do Vulkan: endereco no host, 0 = nao e
+        long natHiH(long gpa, int sz) {
+            long o = gpa - natHiBase;
+            if (o < 0 || o + sz > natHi || nHiV == 0 || (nHiPg.get((int) (o >> 18)) >>> (o >> 12 & 63) & 1) == 0) return 0;
+            return nHiV + o;
+        }
+        long hvx(long p, int sz) { return (p & HIBIT) != 0 ? natHiH(p & ~HIBIT, sz) : hva(p, sz); }
+        final FarMem natFar = !vxPure || natHi < 4L << 30 ? null : new FarMem() {
+            public int map(long sec, long size, long gpa) {
+                long o = gpa - natHiBase;
+                if (o < 0 || size <= 0 || o + size > natHi || ((o | size) & 4095) != 0) return -34;
+                synchronized (nLock) {
+                    if (nM0 == null || nHiV == 0) return -19;
+                    java.util.Map.Entry<Long, Long> f = nHiFree.floorEntry(o);
+                    if (f == null || f.getKey() + f.getValue() < o + size) return -17;
+                    long fo = f.getKey(), fl = f.getValue();
+                    int r = nMirMap(sec, nHiV + o, 0, size, 0);
+                    if (r != 0) return r;
+                    nHiFree.remove(fo);
+                    if (o > fo) nHiFree.put(fo, o - fo);
+                    if (fo + fl > o + size) nHiFree.put(o + size, fo + fl - o - size);
+                    nHiUse.put(o, size);
+                    natHiMark(o, size, true);
+                    if (nHiN++ < 6) vxP("puro: memoria da placa no L2: " + Long.toHexString(gpa) + " + " + Long.toHexString(size));
+                    return 0;
+                }
+            }
+            public void unmap(long size, long gpa) {
+                long o = gpa - natHiBase;
+                synchronized (nLock) {
+                    if (nM0 == null || nHiUse.remove(o) == null) return;
+                    int k0 = (int) (o >> 30), k1 = (int) ((o + size - 1) >> 30);
+                    for (int k = k0; k <= k1; k++) natHiSlot(k, false);
+                    natHiMark(o, size, false);
+                    int r = nMirUnmap(nHiV + o);
+                    if (r != 0) vxP("puro: vista da placa nao saiu, erro " + r);
+                    else {
+                        java.util.Map.Entry<Long, Long> a = nHiFree.lowerEntry(o), b = nHiFree.ceilingEntry(o);
+                        long s = o, e = o + size;
+                        if (a != null && a.getKey() + a.getValue() == o) s = a.getKey();
+                        if (b != null && b.getKey() == e) e = b.getKey() + b.getValue();
+                        if (s != o || e != o + size) {
+                            int j = nMirJoin(nHiV + s, e - s);
+                            if (j != 0) { vxP("puro: reserva da placa nao juntou, erro " + j); s = o; e = o + size; }
+                            else { if (s != o) nHiFree.remove(s); if (e != o + size) nHiFree.remove(b.getKey()); }
+                        }
+                        nHiFree.put(s, e - s);
+                    }
+                    for (int k = k0; k <= k1; k++) natHiSlot(k, true);
+                }
+            }
+        };
+        { if (natFar != null) farMem = natFar; }
+        // a 2a maquina devolveu um acesso a janela alta como se fosse dispositivo: a faixa estava sendo refeita naquele instante (outro
+        // blob saindo). Espera e faz o acesso aqui
+        void natHiMmio(long run) {
+            final Mem u = unsafe();
+            long g = u.getLong(run + 32); int n = Math.max(0, Math.min(8, u.getInt(run + 48))); boolean w = u.getByte(run + 52) != 0;
+            synchronized (nLock) {
+                nHiIo++;
+                for (int i = 0; i < n; i++) {
+                    long h = natHiH(g + i, 1);
+                    if (w) { if (h != 0) u.putByte(h, u.getByte(run + 40 + i)); } else u.putByte(run + 40 + i, h != 0 ? u.getByte(h) : (byte) 0xFF);
+                }
+            }
+        }
+        final long natCap = Math.max(1, Math.min(7, System.getenv("YVM_VTXPUREGB") != null ? Long.parseLong(System.getenv("YVM_VTXPUREGB").trim()) : 7)) << 30;
         final long NCH = 16L << 20;                       // tamanho de cada faixa da 2a maquina
         // os 8 primeiros moram no nucleo (natMsrOf); o resto (MTRR) o driver da 2a maquina responde sozinho, sem sair: o valor de verdade fica
         // por VMCS (NVm.xm), vai e volta da vCPU da 2a maquina a cada troca (a thread do L2 muda de vCPU) e o caminho lento le dali
@@ -76735,23 +78580,213 @@ class Vm{
         int natXi(long idx) { if (idx < 0x200 || idx > 0x2FF) return -1; for (int i = 8; i < NMSR.length; i++) if (NMSR[i] == (int) idx) return i - 8; return -1; }
         int nMsrWarn;
         final Object nLock = new Object();
-        Aehd nb;                                          // a 2a maquina
-        long nMir, nEptp;                                 // espelho (endereco no host) e a EPT de dentro que ele retrata
-        long[] nTab;                                      // por pagina do L2: pagina do L1 | R W X | 8 (0 = sem vista)
-        int[] nCnt;                                       // vistas por faixa
-        int[] nSubBase, nSubRo;                           // faixa trocada por 8 de 2 MiB (1a das 8; 0 = inteira) e quais delas sao "so leitura"
+        // 01/01/2027: UM ESPELHO POR MAQUINA DO L1 (NatM). Antes havia um so, refeito inteiro a cada troca de EPT: com VT-x dentro do L2 (nivel 3) o L1 alterna entre a maquina do
+        // L2 e as do nivel 3, e cada troca jogava fora centenas de milhares de vistas. A VMCS lembra a maquina dela (NVm.m); a raiz da EPT mudar (o L1 mexeu nas faixas) = refaz so
+        // o espelho dela. Ate natMax maquinas; passou disso, toma a que ha mais tempo nao roda. A janela alta (blobs do Vulkan) e so da primeira.
+        final int natMax = System.getenv("YVM_VTXMAPAS") != null ? Math.max(1, Integer.parseInt(System.getenv("YVM_VTXMAPAS").trim())) : 4; final java.util.ArrayList<NatM> nMs = new java.util.ArrayList<>(); volatile NatM nM0; long nMNew, nMRoot, nHoldW;
+        NatM natFind(long eptp) { for (int i = 0; i < nMs.size(); i++) { NatM m = nMs.get(i); if (m.nEptp == eptp && m.nb != null) return m; } return null; }      // com nLock
+        void natMap(long eptp, long gpa) { synchronized (nLock) { NatM m = natFind(eptp); if (m != null) m.natMap(eptp, gpa); } }
+        void natInvept() { synchronized (nLock) { nInv++; for (NatM m : nMs) m.natInvept(); } }
+        void natClose() { synchronized (nLock) { if (nMs.isEmpty()) return; for (NatM m : nMs) m.close(); nMs.clear(); nM0 = null; nVms.clear(); if (vxLog) vxP("fim. " + natStat()); } }
+        NatM natPick(NVm w, long eptp, Vcpu v) throws Exception {      // com nLock
+            NatM m = w.m != null && w.m.nb != null && w.m.nEptp == eptp ? w.m : natFind(eptp);
+            if (m == null && w.m != null && w.m.nb != null) { m = w.m; nMRoot++; for (int k = 0; k < m.nCnt.length; k++) m.natFlush(k); m.nEptp = eptp; }
+            if (m == null) {
+                if (nMs.size() < natMax) { m = new NatM(); m.open(v); nMs.add(m); if (nM0 == null) nM0 = m; nMNew++; }
+                else { for (NatM q : nMs) if ((q != nM0 || natMax == 1) && (m == null || q.used < m.used)) m = q; for (int k = 0; k < m.nCnt.length; k++) m.natFlush(k); synchronized (m.io) { m.io.reset(); } }
+                m.nEptp = eptp;
+            }
+            w.m = m; m.used = System.nanoTime();
+            return m;
+        }
+        // Pergunta inventada em andamento (NVm.hold): o L1 enxerga registradores que NAO sao os do L2 (rax/rcx/rdx, e no CPUID o rip 2 bytes adiante). Se o L1 e outro Vm e volta ao
+        // ring 3 nesse meio (relogio de 1 ms), ele lia esse lixo como verdade e o levava para outra vCPU (v54: nivel 3 em fffff76e, no meio do salto de fffff76c). O Vm de baixo marca
+        // o instante no bit 31 do RFLAGS do L2 (reservado, sempre 0 numa maquina de verdade); o de cima, vendo a marca, nao le: roda de novo ate a pergunta acabar.
+        final long HOLDF = 0x80000000L;
+        final class NatM {
+            final IoC io = new IoC();
+            Aehd nb, nbI; Vcpu nbIv; volatile NCpu[] nCpu, nCpuI; long nMir, nEptp, hiV, used;      // espelho (endereco no host) e a EPT de dentro que ele retrata
+            long[] nTab;                 // por pagina do L2: pagina do L1 | R W X | 8 (0 = sem vista)
+            int[] nCnt;                  // vistas por faixa
+            int[] nSubBase, nSubRo;      // faixa trocada por 8 de 2 MiB (1a das 8; 0 = inteira) e quais delas sao "so leitura"
+            int nPoolNext; final java.util.ArrayDeque<Integer> nPoolFree = new java.util.ArrayDeque<>();
+            void tick(NCpu[] nc) { if (nc != null) for (NCpu q : nc) if (q != null && q.running) { if (q.mute > 0) { q.mute--; continue; } unsafe().putByte(q.v.run + 1, (byte) 1); nIoctl(q.v.a.vm, ctl(0x49), i32(q.v.id), null); } }
+            void faixas(Aehd b) {
+                for (int k = 0; k < nCnt.length; k++) b.setMem(k, k * NCH, NCH, nMir + k * NCH, 0);
+                // janela PCI de 64 bits do L2 (registradores de dispositivo acima de 4 GiB): faixa sobre enderecos so reservados, sem vista -> o RUN volta 1359 sem rodar a
+                // instrucao e o caminho lento (nucleo) gera a saida 48 de verdade. Sem isto o Vm parava.
+                for (int k = 0; k < (int) (natHi >> 30); k++) b.setMem(500 + k, natHiBase + ((long) k << 30), 1L << 30, hiV + ((long) k << 30), 0);
+            }
+            void open(Vcpu v0) throws Exception {
+                if (nb != null) return;
+                Aehd b = new Aehd();
+                try {
+                    byte[] o = new byte[8];
+                    b.ioc(b.dev, 0x01, i32(0), o);
+                    b.vm = le(o).getLong(0);
+                    b.ioc(b.vm, 0x48, i64(natCap), null);      // tabela de identidade do driver: fora do espelho (so seria usada sem "unrestricted guest")
+                    nMir = nMirReserve(natCap);
+                    if (nMir == 0) throw new RuntimeException("puro: reserva do espelho falhou");
+                    nTab = new long[(int) (natCap >> 12)]; nCnt = new int[(int) (natCap / NCH)]; nSubBase = new int[nCnt.length]; nSubRo = new int[nCnt.length];
+                    nPoolNext = nCnt.length; nPoolFree.clear();
+                    if (natHi > 0) { hiV = nMirReserve(natHi); if (hiV == 0) throw new RuntimeException("puro: reserva da janela alta falhou"); }
+                    faixas(b);
+                } catch (Throwable t) { b.close(); throw t; }
+                if (nM0 == null && natHi > 0) { nHiV = hiV; nHiFree.clear(); nHiUse.clear(); nHiFree.put(0L, natHi); }
+                nCpu = new NCpu[ncpu];
+                nb = b;
+                if (natTwo && vxVtpr) {
+                    Aehd i = new Aehd();
+                    try {
+                        byte[] o = new byte[8];
+                        i.ioc(i.dev, 0x01, i32(0), o);
+                        i.vm = le(o).getLong(0);
+                        i.ioc(i.vm, 0x48, i64(natCap), null);
+                        i.ioc(i.vm, 0x60, null, null);
+                        nbIv = new Vcpu(i, v0.id);      // antes das faixas: o driver poe a pagina do APIC dele em fee00000 e recusaria se ja houvesse faixa ali
+                        faixas(i);
+                        nCpuI = new NCpu[ncpu]; nbI = i;
+                    } catch (Throwable t) { vxP("puro: maquina com chip de interrupcao nao criada (segue so com a outra): " + t); nbIv = null; try { i.close(); } catch (Throwable t2) { } }
+                }
+                if (vxLog) vxP("puro: 2a maquina criada (" + (nMs.size() + 1) + "), espelho de " + (natCap >> 30) + " GiB em " + Long.toHexString(nMir) + ", " + nCnt.length + " faixas");
+            }
+            void close() {
+                if (nb == null) return;
+                long pm = pinVcpu(0, false);
+                NCpu[] nc = nCpu, ni = nCpuI; nCpu = null; nCpuI = null;
+                if (nc != null) for (NCpu q : nc) if (q != null) nClose(q.v.h);
+                if (ni != null) { boolean us = false; for (NCpu q : ni) if (q != null) { if (q.v == nbIv) us = true; nClose(q.v.h); } if (!us && nbIv != null) nClose(nbIv.h); }
+                nbIv = null;
+                if (nbI != null) { nbI.close(); nbI = null; }
+                nb.close(); nb = null;
+                if (pm != 0) nPin(pm);
+                for (int i = 0; i < nTab.length; i++) if (nTab[i] != 0) nMirUnmap(nMir + ((long) i << 12));
+                if (this == nM0) {
+                    for (java.util.Map.Entry<Long, Long> e : nHiUse.entrySet()) { natHiMark(e.getKey(), e.getValue(), false); nMirUnmap(nHiV + e.getKey()); }
+                    nHiUse.clear(); nHiFree.clear(); nHiV = 0;
+                }
+                nTab = null;      // a reserva de enderecos fica (pedacos partidos nao saem de uma vez); nao gasta memoria
+            }
+        void nbMem(int slot, long gpa, long size, long hv, int fl) { nb.setMem(slot, gpa, size, hv, fl); if (nbI != null) nbI.setMem(slot, gpa, size, hv, fl); }
+        NCpu natCpuI(Vcpu v) {
+            NCpu n = nCpuI[v.id];
+            if (n != null) return n;
+            synchronized (nLock) {
+                n = new NCpu(); n.irq = true; n.m = nbI;
+                n.v = nbIv != null && nbIv.id == v.id ? nbIv : new Vcpu(nbI, v.id);
+                setCpuid(n.v);
+                a.ioc(n.v.h, 0x99, i32(0), null);      // pronta para rodar (as CPUs != 0 nascem esperando INIT/SIPI)
+                n.s0 = n.v.getSregs();
+                le(n.s0).putLong(272, le(n.s0).getLong(272) & ~0x800L);
+                nCpuI[v.id] = n;
+                if (vxLog) vxP("vcpu" + v.id + " puro: maquina com chip de interrupcao pronta para o L2 (CR8 na CPU)");
+                return n;
+            }
+        }
+        NCpu natCpu(Vcpu v) throws Exception {
+            synchronized (nLock) {
+                open(v);
+                NCpu n = nCpu[v.id];
+                if (n != null) return n;
+                n = new NCpu();
+                n.v = new Vcpu(nb, v.id);      // nasce (e so roda) na thread desta vCPU do L1, ja presa no nucleo dela
+                setCpuid(n.v);
+                n.s0 = n.v.getSregs();
+                nCpu[v.id] = n;
+                return n;
+            }
+        }
+        void natMap(long eptp, long gpa) {
+            if (gpa < 0 || gpa >= natCap) return;
+            long pg = gpa & ~0xFFFL;
+            int i = (int) (pg >> 12);
+            synchronized (nLock) {
+                if (nb == null || eptp != nEptp || nTab[i] != 0) return;
+                long e = natEpt(eptp, pg);
+                if (e < 0 || (e & 1) == 0) return;
+                if ((e & 2) == 0 && pg >= 0xC0000000L && pg < 0xFEC00000L) return;      // registradores so de leitura (Ahci.sh): escrita na faixa "so leitura" do driver seria adivinhada pelo natUndoWr
+                long h = hva(e & ~0xFFFL, 4096);
+                if (h < ramHva || h + 4096 > ramHva + ramSize) return;
+                int k = (int) (pg / NCH), j = (int) ((pg % NCH) / NSUB);
+                if ((e & 2) == 0 && (nSubRo[k] >> j & 1) == 0) {
+                    // Pagina so de leitura (ROM de dentro). O driver so prende pagina com direito de escrita, entao a vista e de escrita e quem
+                    // barra o L2 e a faixa "so leitura" do driver (escrita = saida 6 -> natUndoWr). Para nao pegar vizinhos, a faixa de 16 MiB
+                    // e trocada por 8 de 2 MiB e so o pedaco desta pagina fica "so leitura".
+                    if (nSubBase[k] == 0) {
+                        int base = !nPoolFree.isEmpty() ? nPoolFree.pop() : nPoolNext + 8 <= 500 ? (nPoolNext += 8) - 8 : 0;
+                        if (base == 0) return;      // sem faixas livres: esta pagina fica no caminho lento
+                        natChunkDel(k);
+                        nSubBase[k] = base; nSubRo[k] = 1 << j;
+                        natChunkAdd(k);
+                    } else {
+                        nbMem(nSubBase[k] + j, k * NCH + j * NSUB, 0, nMir + k * NCH + j * NSUB, 0);
+                        nSubRo[k] |= 1 << j;
+                        nbMem(nSubBase[k] + j, k * NCH + j * NSUB, NSUB, nMir + k * NCH + j * NSUB, 2);
+                    }
+                }
+                int r = nMirMap(vxRamSec, nMir + pg, h - ramHva, 4096, 0);
+                if (r != 0) { if (nErrN++ < 8) vxP("puro: vista falhou gpa=" + Long.toHexString(pg) + " erro " + -r); return; }
+                nTab[i] = (e & ~0xFFFL) | (e & 7) | 8;
+                nCnt[(int) (pg / NCH)]++;
+                nMapped++;
+                if ((eptp & 0x40) != 0) natAd(eptp, pg);
+            }
+        }
+        void natChunkDel(int k) {
+            if (nSubBase[k] == 0) nbMem(k, k * NCH, 0, nMir + k * NCH, 0);
+            else for (int j = 0; j < 8; j++) nbMem(nSubBase[k] + j, k * NCH + j * NSUB, 0, nMir + k * NCH + j * NSUB, 0);
+        }
+        void natChunkAdd(int k) {
+            if (nSubBase[k] == 0) nbMem(k, k * NCH, NCH, nMir + k * NCH, 0);
+            else for (int j = 0; j < 8; j++) nbMem(nSubBase[k] + j, k * NCH + j * NSUB, NSUB, nMir + k * NCH + j * NSUB, (nSubRo[k] >> j & 1) != 0 ? 2 : 0);
+        }
+        void natFlush(int k) {
+            if (nCnt[k] == 0 && nSubBase[k] == 0) return;
+            natChunkDel(k);
+            int i0 = (int) (k * NCH >> 12), n = (int) (NCH >> 12);
+            for (int i = i0; i < i0 + n; i++) if (nTab[i] != 0) { nMirUnmap(nMir + ((long) i << 12)); nTab[i] = 0; nMapped--; }
+            nCnt[k] = 0;
+            if (nSubBase[k] != 0) { nPoolFree.push(nSubBase[k]); nSubBase[k] = 0; nSubRo[k] = 0; }
+            natChunkAdd(k);
+            nInvFl++;
+        }
+        void natInvept() {
+            synchronized (nLock) {
+                if (nb == null || nEptp == 0) return;
+                for (int k = 0; k < nCnt.length; k++) {
+                    if (nCnt[k] == 0) continue;
+                    int i0 = (int) (k * NCH >> 12), n = (int) (NCH >> 12);
+                    boolean bad = false;
+                    for (int i = i0; i < i0 + n && !bad; i++) {
+                        if (nTab[i] == 0) continue;
+                        long e = natEpt(nEptp, (long) i << 12);
+                        bad = e < 0 || ((e & ~0xFFFL) | (e & 7) | 8) != nTab[i];
+                    }
+                    if (bad) natFlush(k);
+                }
+            }
+        }
+        }
+        // 01/01/2027 DUAS maquinas para o L2 (YVM_VTXDUAS=0 desliga). Sem chip de interrupcao (nb) o driver sai para o Vm a cada CR8 que baixa (~19 us x 14 milhoes ate a
+        // area de trabalho). nbI = a mesma coisa COM chip no driver: o CR8 fica na CPU (TPR shadow). Ela engole EOI, PIC e avisos de CR8, entao so roda quando o L1 nao
+        // tem interrupcao do L2 em servico (ISR da pagina do APIC virtual vazio) nem esperando (limite de TPR 0, sem janela) e depois de 20 mil CR8 (o Windows ja
+        // largou o PIC). O APIC dela fica desligado (apic_base): os acessos a fee00xxx saem como MMIO e sao desfeitos e entregues ao L1 como antes.
+        final boolean natTwo = !"0".equals(System.getenv("YVM_VTXDUAS")); long nIRun, nIUndo, nIHlt;
+        boolean natIsr0(long p) { final Mem u = unsafe(); int r = 0; for (int i = 0x100; i < 0x180; i += 16) r |= u.getInt(p + i); return r == 0; }
         final long NSUB = 2L << 20;
-        int nPoolNext;
-        final java.util.ArrayDeque<Integer> nPoolFree = new java.util.ArrayDeque<>();
         long nUndo, nE17;
-        volatile NCpu[] nCpu;
         long nMapped, nInv, nInvFl, nFault, nStepI, nRunN, nFake, nErrN;
         final long[] nWhy = new long[5], nWhyV = new long[5];      // por que nao foi direto: sem EPT, controles (proc), excecoes, CR0; [4] = foi
         String natStat() {
             return "puro: direto=" + nWhy[4] + " semEPT=" + nWhy[0] + " controles=" + nWhy[1] + "(" + Long.toHexString(nWhyV[1]) + ") excecoes=" + nWhy[2] + "(" + Long.toHexString(nWhyV[2]) + ") cr0=" + nWhy[3] + "(" + Long.toHexString(nWhyV[3])
-                + ") entradas=" + nRunN + " faltas=" + nFault + " instrNucleo=" + nStepI + " vistas=" + nMapped + " invept=" + nInv + " faixasRefeitas=" + nInvFl + " inventadas=" + nFake + " escritasDesfeitas=" + nUndo + " naoEmuladas=" + nE17 + natIoTxt();
+                + ") entradas=" + nRunN + " faltas=" + nFault + " instrNucleo=" + nStepI + " vistas=" + nMapped + " invept=" + nInv + " faixasRefeitas=" + nInvFl + " inventadas=" + nFake + " escritasDesfeitas=" + nUndo + " naoEmuladas=" + nE17 + natIoT() + " memPlaca=" + nHiN + "/" + nHiUse.size() + "/" + nHiIo + natIoTxt() + " passoL2=" + nTfL2 + secTxt();
         }
-        long nTpr, nRst, nCr8Old; int nRstDump;
+        long nTpr, nRst, nCr8Old, nCr8Ask, nCr8Fix; int nRstDump;
+        final boolean vxCr8Ask = !"0".equals(System.getenv("YVM_VTXCR8ASK"));
+        // 01/01/2027 (YVM_VTXTPRF=0 desliga): SET_TPR em que o L2 so voltou ao CR8 que o L1 ja conhece (sobe e desce o IRQL: 20,9 de ~24 milhoes
+        // na v39). Nao ha o que mostrar ao L1 e o driver ja terminou a instrucao: volta direto ao RUN, sem natPull + natPush.
+        final boolean vxTprF = !"0".equals(System.getenv("YVM_VTXTPRF"));
+        long nTprF; final long[] nFkK = new long[16], nFltR = new long[64];      // contagem: saidas inventadas por tipo (0/4/8 = CR, 9+ = MSR) e faltas pela saida que deram
         final long[] nInjV = new long[256], nApicR = new long[256]; long nDevN, nDevLast;
         // diagnostico: fita das ultimas 300 passagens L1 <-> L2 (saidas do L2, 1000+vetor = evento injetado, 2000 = SET_TPR da 2a maquina)
         final long[][] nEv = new long[300][9]; int nEvI;
@@ -76772,13 +78807,17 @@ class Vm{
         // dai em diante responde sozinho pelo relogio do PC, sempre igual ou a frente do ultimo valor que o L1 deu (nunca anda para tras).
         // So vale para "in eax, dx" simples na porta 0x608; um valor acima de 24 bits desliga o atalho de vez.
         final boolean vxL2Pm = !"0".equals(System.getenv("YVM_VTXL2PM"));
+        final boolean vxL2Pre = !"0".equals(System.getenv("YVM_VTXL2PRE"));
+        long nPre;
         volatile boolean pmFOn, pmFDead;
         volatile long pmFV0, pmFT0;
         long pmFTf; int pmFN, pmFRe;
         long nPmF, nPmS;
         int pmFNow() { return (int) ((pmFV0 + (long) ((System.nanoTime() - pmFT0) * 3.579545e-3)) & 0xFFFFFF); }
+        boolean pmPort(int port) { return port == 0x608 || (port == 0xB008 && vxL2Io); }      // b008 = o mesmo contador na base que o firmware de dentro usa (PIIX4)
+        synchronized void pmFReset() { pmFOn = false; pmFN = 0; }      // L2 reiniciou: aprende de novo
         synchronized void pmFSample(long v) {
-            if (pmFOn || pmFDead) return;
+            if (pmFOn || pmFDead || v == 0xFFFFFFFFL) return;
             nPmS++;
             if (v > 0xFFFFFFL) { pmFDead = true; vxP("puro: relogio PM do L2: valor " + Long.toHexString(v) + " acima de 24 bits, atalho desligado"); return; }
             long t = System.nanoTime();
@@ -76797,10 +78836,95 @@ class Vm{
             }
             pmFV0 = v; pmFT0 = t; pmFTf = t; pmFN = 1;
         }
+        // ---- configuracao PCI (cf8/cfc) e relogio CMOS (70/71) do L2 respondidos pelo Vm quando o dado e repetido (01/01/2027; YVM_VTXL2IO=0 desliga) ----
+        // Firmware e carregador do Windows do L2 faziam ~110 mil idas ao L1 por estas portas (~35 s em fila), quase tudo o mesmo dado de novo. O endereco (cf8, 70) fica guardado
+        // aqui e so vai ao L1 (saida 30 inventada, tamanho 0) quando um acesso ao dado tem de ir. Leitura do dado: o ultimo valor que o L1 deu, por 100 ms (PCI) ou 50 ms (CMOS);
+        // escrita no dado vai sempre ao L1 e apaga o que se sabia daquele dispositivo. Nunca guardados: comando/estado do PCI (04-07), registrador C do CMOS (le e limpa), A com UIP.
+        final boolean vxL2Io = !"0".equals(System.getenv("YVM_VTXL2IO"));
+        final java.util.concurrent.atomic.LongAdder nIoHit = new java.util.concurrent.atomic.LongAdder(), nIoHold = new java.util.concurrent.atomic.LongAdder(), nIoSync = new java.util.concurrent.atomic.LongAdder(), nIoGone = new java.util.concurrent.atomic.LongAdder();
+        final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder> nIoW = new java.util.concurrent.ConcurrentHashMap<>();      // diagnostico: acessos ao dado que foram ao L1 (w escrita, n nunca guardado, f 1a vez, v vencido)
+        void ioWhy(char r, int kind, int a) { nIoW.computeIfAbsent(r + (kind == 1 ? "p" : "c") + Integer.toHexString(a), q -> new java.util.concurrent.atomic.LongAdder()).increment(); }
+        String ioWhyT() { StringBuilder b = new StringBuilder(" l2ioPorque="); java.util.TreeMap<String, Long> t = new java.util.TreeMap<>(); nIoW.forEach((k, v) -> t.merge(k.substring(0, 2), v.sum(), Long::sum)); b.append(t).append(" mais="); nIoW.entrySet().stream().sorted((p, q) -> Long.compare(q.getValue().sum(), p.getValue().sum())).limit(60).forEach(q -> b.append(q.getKey()).append(":").append(q.getValue().sum()).append(",")); return b.toString(); }
+        final class IoC {      // uma por maquina do L2; chamar com synchronized
+            boolean k8, s8, k70, s70; int v8, v70, l8, l70; boolean t8, t70; long ep;      // k = sabido, v = o que o L2 escreveu, l = o que o L1 tem (t = sabido), s = iguais
+            final java.util.HashMap<Long, long[]> m = new java.util.HashMap<>();
+            // barramento 1..255: funcao que o L1 disse nao existir (fabricante FFFF) segue assim ate alguem escrever em 18-1B (numeros de barramento da ponte) ou 40-FF (capacidades,
+            // liga/desliga de encaixe) de qualquer dispositivo, e por 30 s no maximo. O firmware do L2 varre os 255 barramentos duas vezes (8 mil leituras cada).
+            final java.util.HashMap<Integer, Long> gone = new java.util.HashMap<>();
+            void reset() { k8 = s8 = k70 = s70 = t8 = t70 = false; ep++; m.clear(); gone.clear(); }
+            char why;
+            long key;      // leitura que vai ao L1 e deve ser aprendida (0 = nao)
+            // 0 = segue o caminho de sempre; 1 = atendida aqui; 2 = antes, entregar o cf8 ao L1; 3 = antes, entregar o 70
+            int go(int port, int dir, int sz, long p) {
+                final Mem u = unsafe(); key = 0;
+                if (port == 0xCF8 && sz == 4) {
+                    if (dir == 1) { v8 = u.getInt(p); k8 = true; s8 = t8 && l8 == v8; nIoHold.increment(); return 1; }
+                    if (!k8) return 0;
+                    u.putInt(p, v8); nIoHit.increment(); return 1;
+                }
+                if (port >= 0xCF8 && port < 0xCFC) return k8 && !s8 ? 2 : 0;
+                if (port >= 0xCFC && port <= 0xCFF) {
+                    if (!k8) return 0;
+                    if (dir == 1) { if (!s8) return 2; ioWhy('w', 1, v8 & 0xFFFFFF); ep++; if ((v8 & 0xFC) >= 0x40 || (v8 & 0xFC) == 0x18) gone.clear(); final long b = (v8 >>> 8) & 0xFFFFL; m.keySet().removeIf(q -> (q >>> 56) == 1 && ((q >>> 24) & 0xFFFFL) == b); return 0; }
+                    boolean c = v8 < 0 && (v8 & 0xFC) != 4;
+                    long q = 1L << 56 | (v8 & 0xFFFFFFFFL) << 16 | (port & 3) << 8 | sz;
+                    if (v8 < 0 && !gone.isEmpty()) {
+                        Long g = gone.get((v8 >>> 8) & 0xFFFF);
+                        if (g != null) {
+                            if (System.nanoTime() - g < 30000000000L) { if (sz == 1) u.putByte(p, (byte) -1); else if (sz == 2) u.putShort(p, (short) -1); else u.putInt(p, -1); nIoHit.increment(); nIoGone.increment(); return 1; }
+                            gone.remove((v8 >>> 8) & 0xFFFF);
+                        }
+                    }
+                    if (c && hit(q, 100000000L, sz, p)) return 1;
+                    if (!s8) return 2;
+                    if (c) key = q;
+                    ioWhy(c ? why : 'n', 1, v8 & 0xFFFFFF | port & 3);
+                    return 0;
+                }
+                if (sz != 1) return k70 && !s70 ? 3 : 0;
+                if (port == 0x70 && dir == 1) { v70 = u.getByte(p) & 255; k70 = true; s70 = t70 && l70 == v70; nIoHold.increment(); return 1; }
+                if (!k70) return 0;
+                int i = v70 & 0x7F;
+                if (port == 0x71 && dir == 1) { if (!s70) return 3; ioWhy('w', 2, i); ep++; m.keySet().removeIf(q -> (q >>> 56) == 2); return 0; }
+                boolean c = i != 0xC || port == 0x70;
+                long q = 2L << 56 | (long) port << 16 | v70;
+                if (c && hit(q, 50000000L, 1, p)) return 1;
+                if (c && why == 'v') m.keySet().removeIf(z -> (z >>> 56) == 2);      // venceu um, vencem todos: hora, minuto e segundo guardados sao sempre da mesma leva
+                if (!s70) return 3;
+                if (c) key = q;
+                ioWhy(c ? why : 'n', 2, i);
+                return 0;
+            }
+            boolean hit(long q, long ttl, int sz, long p) {
+                long[] r = m.get(q);
+                if (r == null || System.nanoTime() - r[1] > ttl) { why = r == null ? 'f' : 'v'; return false; }
+                final Mem u = unsafe();
+                if (sz == 1) u.putByte(p, (byte) r[0]); else if (sz == 2) u.putShort(p, (short) r[0]); else u.putInt(p, (int) r[0]);
+                nIoHit.increment(); return true;
+            }
+            void learn(long q, long v) {
+                if ((q >>> 56) == 2 && (q >>> 16 & 0xFFFF) == 0x71 && (q & 0x7F) == 0xA && (v & 0x80) != 0) return;
+                if ((q >>> 56) == 1) { int a = (int) (q >>> 16), bu = a >>> 16 & 255, sz = (int) (q & 255); long ff = sz == 1 ? 0xFFL : sz == 2 ? 0xFFFFL : 0xFFFFFFFFL; nIoW.computeIfAbsent("Lp" + (bu == 0 ? "bus0" : bu == 255 ? "bus255" : "busN") + ((a >>> 8 & 7) == 0 ? "f0" : "fN") + "r" + Integer.toHexString(a & 0xFC | (int) (q >>> 8 & 3)) + "s" + sz + (v == ff ? "-vazio" : ""), z -> new java.util.concurrent.atomic.LongAdder()).increment(); }
+                if ((q >>> 56) == 1 && (q >>> 16 & 0xFC) == 0 && (q >>> 8 & 3) == 0 && (q >>> 32 & 0xFF) != 0 && (q & 255) >= 2 && (v & 0xFFFF) == 0xFFFF) { gone.put((int) (q >>> 24 & 0xFFFF), System.nanoTime()); return; }
+                if (m.size() > 8192) m.clear();
+                m.put(q, new long[]{v, System.nanoTime()});
+            }
+        }
         final int[] nIoP = new int[65536];      // saidas de E/S do L2 por porta (diagnostico)
         final StringBuilder nSerL = new StringBuilder(); int nSerN;
+        String natCnt(long[] q) { StringBuilder sb = new StringBuilder(); for (int i = 0; i < q.length; i++) if (q[i] != 0) sb.append(i).append(":").append(q[i]).append(","); return sb.toString(); }
+        String natIoT() { StringBuilder b = new StringBuilder(" chamadas(us/vezes)="); String[] nm = {"setSregs", "setMsrs", "setRegs", "getRegs", "getSregs", "getMsrs", "getEv", "getFpu", "bp", "L1sregs"}; for (int i = 0; i < 10; i++) { long k = nIo[10 + i].sum(); b.append(nm[i]).append(":").append(k == 0 ? "0" : String.format(java.util.Locale.ROOT, "%.1f", nIo[i].sum() / 1000.0 / k)).append("/").append(k).append(","); } return b.toString(); }
+        // linha do tempo por segundo desde a 1a entrada do L2 (diagnostico; contagem sem trava, aproximada)
+        final int[][] nSec = new int[420][9]; volatile long nSecT0;
+        void secAdd(VxL2 c, VxExit e, long t0, long t1) {
+            if (nSecT0 == 0) nSecT0 = t0;
+            int s = (int) ((t1 - nSecT0) / 1000000000L); if (s < 0 || s >= nSec.length) return;
+            int[] q = nSec[s]; q[0]++; int r = e.reason & 0xFFFF; if (r == 30) q[1]++; else if (r == 12) q[2]++; else if (r == 48) q[3]++; else if (r == 49) q[4]++; else if (r == 1) q[8]++;
+            if (c.rip < 0) q[6]++; else if ((c.sel[1] & 3) == 3) q[7]++;
+        }
+        String secTxt() { StringBuilder b = new StringBuilder("\n[vtx] linha do tempo: s idas es hlt falta48 apic49 pmDireto nucleo cpl3 int\n"); for (int i = 0; i < nSec.length; i++) { int[] q = nSec[i]; if (q[0] == 0 && q[5] == 0) continue; b.append("[seg] ").append(i); for (int k : q) b.append(" ").append(k); b.append("\n"); } return b.toString(); }
         String natIoTxt() {
-            StringBuilder sb = new StringBuilder(" cr8=" + nTpr + " cr8Velho=" + nCr8Old + " partidasL2=" + nRst + " pmDireto=" + nPmF + "(amostras=" + nPmS + (pmFOn ? ",ligado" : pmFDead ? ",morto" : ",aprendendo") + ") portas=");
+            StringBuilder sb = new StringBuilder(" l2io=" + nIoHit.sum() + "/" + nIoHold.sum() + "/" + nIoSync.sum() + "/vazios" + nIoGone.sum() + ioWhyT() + " cr8=" + nTpr + " cr8Direto=" + nTprF + " tpr43=" + nTpr43 + " dr=" + nDrSet + " maquinas=" + nMNew + "/" + nMRoot + " espera=" + nHoldW + " comChip=" + nIRun + "/" + nIUndo + "/" + nIHlt + " inventadasPor=" + natCnt(nFkK) + " faltasPor=" + natCnt(nFltR) + " cr8Velho=" + nCr8Old + " cr8Perg=" + nCr8Ask + "/" + nCr8Fix + " natLazy=" + nLzR + "/" + nLzE + "/" + nLzS + "/" + nLzS2 + "/" + nLzM + " partidasL2=" + nRst + " vistasNaVolta=" + nPre + " vizinhas=" + nAdV + "/" + nAd8 + " pmDireto=" + nPmF + "(amostras=" + nPmS + (pmFOn ? ",ligado" : pmFDead ? ",morto" : ",aprendendo") + ") portas=");
             int[] best = new int[4];
             java.util.Arrays.fill(best, -1);
             for (int p = 0; p < 65536; p++) { int c = nIoP[p]; if (c == 0) continue; for (int k = 0; k < 4; k++) if (best[k] < 0 || c > nIoP[best[k]]) { for (int j = 3; j > k; j--) best[j] = best[j - 1]; best[k] = p; break; } }
@@ -76810,20 +78934,39 @@ class Vm{
             for (int i = 0; i < 256; i++) if (nInjV[i] != 0) sb.append(Integer.toHexString(i)).append(":").append(nInjV[i]).append(",");
             sb.append(" apic=");
             for (int i = 0; i < 256; i++) if (nApicR[i] != 0) sb.append(Integer.toHexString(i << 4)).append(":").append(nApicR[i]).append(",");
+            sb.append(" apicEscritas="); for (int i = 0; i < 256; i++) if (nApicW[i] != 0) sb.append(Integer.toHexString(i << 4)).append(":").append(nApicW[i]).append(",");
+            sb.append(" apicDireto=").append(nApDR).append("/").append(nApDW).append(" disp49=").append(natDevTop());
             sb.append(" outros49=").append(nDevN).append("(").append(Long.toHexString(nDevLast)).append(")");
             { long q = 0; for (Vx vq : vx) if (vq != null) q += vq.bCr2; sb.append(" cr2DaRajada=").append(q); }
             sb.append(" bpL2=").append(nBpArm).append("/").append(nBpHit).append(" relogioL2=").append(nTkN).append("(").append(nTkAsk / 1000).append("us,fora=").append(nTkSkip).append(")");
+            sb.append(" msrNaRajada=");
+            vxMsrAll.entrySet().stream().sorted((p, q) -> Long.compare(q.getValue()[0], p.getValue()[0])).limit(14).forEach(en -> sb.append((en.getKey() >>> 32) != 0 ? "w" : "").append(Long.toHexString(en.getKey() & 0xFFFFFFFFL)).append(":").append(en.getValue()[0]).append(","));
             sb.append(" msrFimRajada(w=escrita)=");
             vxMsrBail.entrySet().stream().sorted((p, q) -> Long.compare(q.getValue()[0], p.getValue()[0])).limit(8).forEach(en -> sb.append((en.getKey() >>> 32) != 0 ? "w" : "").append(Long.toHexString(en.getKey() & 0xFFFFFFFFL)).append(":").append(en.getValue()[0]).append(","));
             return sb.toString();
         }
         final java.util.HashMap<Long, NVm> nVms = new java.util.HashMap<>();
+        // O Vm de dentro nao consegue igualar o relogio das CPUs dele (cada gravacao passa por aqui e demora: sobravam ~76 mil ciclos); com 2 CPUs
+        // o Linux/Android do nivel 2 largava o TSC pelo relogio PM (1 saida por leitura). CPUs da mesma maquina (mesma EPT) com diferenca
+        // pequena ficam com o relogio da primeira. So com YVM_VTXTSC1=1: congelou o nivel 2 (v33); padrao desligado desde 01/01/2027
+        final boolean natTsc1 = "1".equals(System.getenv("YVM_VTXTSC1"));
+        long natTscEpt, natTscRef; boolean natTscHas;
+        synchronized long natTscSame(long eptp, long want) {
+            if (!natTsc1) return want;
+            if (natTscHas && natTscEpt == eptp && Math.abs(want - natTscRef) < 400000) {
+                if (want != natTscRef && vxLog) vxP("puro: relogio de outra CPU do L2 igualado (diferia " + (want - natTscRef) + " ciclos)");
+                return natTscRef;
+            }
+            natTscHas = true; natTscEpt = eptp; natTscRef = want;
+            return want;
+        }
         final class NCpu {
-            Vcpu v;
+            Vcpu v; Aehd m; boolean irq; volatile int mute;      // mute: batidas do relogio a pular (ver HOLDF)
             volatile boolean running;
-            byte[] s0, sLast, fLast, fIn;
-            long[] mLast, dbgSet;      // dbgSet: breakpoints do hipervisor de dentro armados nesta vCPU da 2a maquina (null = nenhum)
-            boolean tscOk; long tscWant;
+            byte[] s0, sLast, fLast, fIn, rDrv, sDrv; boolean evOk, evSh; byte[] dr;      // dr: registradores de depuracao que esta vCPU tem
+            long[] mDrv;
+            long[] mLast, dbgSet;     // dbgSet: breakpoints do hipervisor de dentro armados nesta vCPU da 2a maquina (null = nenhum)
+            boolean tscOk; long tscWant, tscRaw;
             long cpVmcs = -1, ripPushed = -1, rip1 = -1;
             int same1;
             long[] xHave = new long[NMSR.length - 8];      // MTRR que esta vCPU da 2a maquina tem agora
@@ -76831,11 +78974,14 @@ class Vm{
         }
         final StringBuilder nDbgL = new StringBuilder(); final java.util.ArrayDeque<String> nDbgQ = new java.util.ArrayDeque<>();      // porta 0x402 do L2 (texto de depuracao do firmware de dentro): ultimas linhas
         final class NVm {                                 // por VMCS: estado de verdade do L2 durante as saidas inventadas + tabela de CPUID
-            boolean hold, shadow;
+            NatM m; boolean hold, shadow, apicOff, apicSaid; byte[] dr; int hot;      // hot: quantos CR8 o L2 ja baixou (ver nbI)
+            boolean eptPend; long eptGpa, eptGrp = -1;    // saida 48 entregue ao L1: na volta a vista dessa pagina e posta antes do RUN
+            long ioKey, ioRip, ioEp; IoC ioC; int ioSz;      // leitura de dado (cfc, 71) entregue ao L1: na volta o rax e o valor a guardar (IoC)
             boolean pmPend; long pmRip;      // leitura da porta 608 entregue ao L1: na volta o rax e uma amostra do relogio PM (pmFSample)
             byte[] regs, sregs;
             long[] msr;
             int runs;
+            boolean cr8Ask, cr8Wait;      // depois de um #DB entregue ao L1 o CR8 pode ter mudado la (ver vxRunNat)
             int cr8, cr8K;      // CR8 do L2: o valor de verdade (o driver da 2a maquina responde as leituras sozinho) e o que o hipervisor de dentro ja sabe
             final long[] xm = new long[NMSR.length - 8];      // MTRR do L2 (estado de partida: tudo zero)
             long pend; int pendErr, pendLen;
@@ -76845,61 +78991,8 @@ class Vm{
             byte[] cpTab;
         }
 
-        void natOpen() throws Exception {
-            if (nb != null) return;
-            Aehd b = new Aehd();
-            try {
-                byte[] o = new byte[8];
-                b.ioc(b.dev, 0x01, i32(0), o);
-                b.vm = le(o).getLong(0);
-                b.ioc(b.vm, 0x48, i64(natCap), null);      // tabela de identidade do driver: fora do espelho (so seria usada sem "unrestricted guest")
-                long m = nMirReserve(natCap);
-                if (m == 0) throw new RuntimeException("puro: reserva do espelho falhou");
-                nMir = m;
-                nTab = new long[(int) (natCap >> 12)];
-                nCnt = new int[(int) (natCap / NCH)];
-                nSubBase = new int[nCnt.length]; nSubRo = new int[nCnt.length];
-                nPoolNext = nCnt.length; nPoolFree.clear();
-                for (int k = 0; k < nCnt.length; k++) b.setMem(k, k * NCH, NCH, nMir + k * NCH, 0);
-                // janela PCI de 64 bits do L2 (registradores de dispositivo acima de 4 GiB): faixa sobre enderecos so reservados, NUNCA com vista
-                // -> o RUN volta 1359 sem rodar a instrucao e o caminho lento (nucleo) gera a saida 48 de verdade. Sem isto o Vm parava.
-                if (natHi > 0) { long hv = nMirReserve(natHi); if (hv == 0) throw new RuntimeException("puro: reserva da janela alta falhou"); b.setMem(500, natHiBase, natHi, hv, 0); }
-            } catch (Throwable t) { b.close(); throw t; }
-            nCpu = new NCpu[ncpu];
-            nb = b;
-            if (vxLog) vxP("puro: 2a maquina criada, espelho de " + (natCap >> 30) + " GiB em " + Long.toHexString(nMir) + ", " + nCnt.length + " faixas");
-        }
 
-        void natClose() {
-            synchronized (nLock) {
-                if (nb == null) return;
-                long pm = pinVcpu(0, false);
-                NCpu[] nc = nCpu;
-                nCpu = null;
-                if (nc != null) for (NCpu q : nc) if (q != null) nClose(q.v.h);
-                nb.close();
-                nb = null;
-                if (pm != 0) nPin(pm);
-                for (int i = 0; i < nTab.length; i++) if (nTab[i] != 0) nMirUnmap(nMir + ((long) i << 12));
-                nTab = null;      // a reserva de enderecos fica (pedacos partidos nao saem de uma vez); nao gasta memoria
-                nVms.clear();
-                if (vxLog) vxP("fim. " + natStat());
-            }
-        }
 
-        NCpu natCpu(Vcpu v) throws Exception {
-            synchronized (nLock) {
-                natOpen();
-                NCpu n = nCpu[v.id];
-                if (n != null) return n;
-                n = new NCpu();
-                n.v = new Vcpu(nb, v.id);      // nasce (e so roda) na thread desta vCPU do L1, ja presa no nucleo dela
-                setCpuid(n.v);
-                n.s0 = n.v.getSregs();
-                nCpu[v.id] = n;
-                return n;
-            }
-        }
 
         // EPT do hipervisor de dentro: endereco do L2 -> pagina do L1 | R(1) W(2) X(4); -1 = sem mapa ou configuracao invalida
         long natEpt(long eptp, long gpa) {
@@ -76920,81 +79013,26 @@ class Vm{
 
         // poe no espelho a pagina de 4K do L2 que contem gpa, se a EPT de dentro a manda para RAM comum do L1 (ROM, video e dispositivos
         // ficam sem vista = caminho lento, pelo nucleo em software)
-        void natMap(long eptp, long gpa) {
-            if (gpa < 0 || gpa >= natCap) return;
-            long pg = gpa & ~0xFFFL;
-            int i = (int) (pg >> 12);
-            synchronized (nLock) {
-                if (nb == null || eptp != nEptp || nTab[i] != 0) return;
-                long e = natEpt(eptp, pg);
-                if (e < 0 || (e & 1) == 0) return;
-                long h = hva(e & ~0xFFFL, 4096);
-                if (h < ramHva || h + 4096 > ramHva + ramSize) return;
-                int k = (int) (pg / NCH), j = (int) ((pg % NCH) / NSUB);
-                if ((e & 2) == 0 && (nSubRo[k] >> j & 1) == 0) {
-                    // Pagina so de leitura (ROM de dentro). O driver so prende pagina com direito de escrita, entao a vista e de escrita e quem
-                    // barra o L2 e a faixa "so leitura" do driver (escrita = saida 6 -> natUndoWr). Para nao pegar vizinhos, a faixa de 16 MiB
-                    // e trocada por 8 de 2 MiB e so o pedaco desta pagina fica "so leitura".
-                    if (nSubBase[k] == 0) {
-                        int base = !nPoolFree.isEmpty() ? nPoolFree.pop() : nPoolNext + 8 <= 500 ? (nPoolNext += 8) - 8 : 0;
-                        if (base == 0) return;      // sem faixas livres: esta pagina fica no caminho lento
-                        natChunkDel(k);
-                        nSubBase[k] = base; nSubRo[k] = 1 << j;
-                        natChunkAdd(k);
-                    } else {
-                        nb.setMem(nSubBase[k] + j, k * NCH + j * NSUB, 0, nMir + k * NCH + j * NSUB, 0);
-                        nSubRo[k] |= 1 << j;
-                        nb.setMem(nSubBase[k] + j, k * NCH + j * NSUB, NSUB, nMir + k * NCH + j * NSUB, 2);
-                    }
+        void natAd(long eptp, long gpa) {
+            final Mem u = unsafe(); long t = eptp & 0x000FFFFFFFFFF000L;
+            for (int lv = 3; lv >= 0; lv--) {
+                long h = hva(t + (((gpa >>> (12 + 9 * lv)) & 511) << 3), 8);
+                if (h == 0) return;
+                for (; ; ) {
+                    long e = u.getLong(h);
+                    if ((e & 7) == 0 || (e & 3) == 2) return;
+                    boolean leaf = lv == 0 || (e & 0x80) != 0;
+                    long w = e | 0x100 | (leaf && (e & 2) != 0 ? 0x200 : 0);
+                    if (w == e || u.compareAndSwapLong(null, h, e, w)) { if (leaf) return; t = e & 0x000FFFFFFFFFF000L; break; }
                 }
-                int r = nMirMap(vxRamSec, nMir + pg, h - ramHva, 4096, 0);
-                if (r != 0) { if (nErrN++ < 8) vxP("puro: vista falhou gpa=" + Long.toHexString(pg) + " erro " + -r); return; }
-                nTab[i] = (e & ~0xFFFL) | (e & 7) | 8;
-                nCnt[(int) (pg / NCH)]++;
-                nMapped++;
             }
         }
 
         // tira as vistas da faixa k e refaz a faixa no driver (so assim ele solta as paginas que prendeu). Chamar com nLock
-        void natChunkDel(int k) {
-            if (nSubBase[k] == 0) nb.setMem(k, k * NCH, 0, nMir + k * NCH, 0);
-            else for (int j = 0; j < 8; j++) nb.setMem(nSubBase[k] + j, k * NCH + j * NSUB, 0, nMir + k * NCH + j * NSUB, 0);
-        }
-        void natChunkAdd(int k) {
-            if (nSubBase[k] == 0) nb.setMem(k, k * NCH, NCH, nMir + k * NCH, 0);
-            else for (int j = 0; j < 8; j++) nb.setMem(nSubBase[k] + j, k * NCH + j * NSUB, NSUB, nMir + k * NCH + j * NSUB, (nSubRo[k] >> j & 1) != 0 ? 2 : 0);
-        }
-        void natFlush(int k) {
-            if (nCnt[k] == 0 && nSubBase[k] == 0) return;
-            natChunkDel(k);
-            int i0 = (int) (k * NCH >> 12), n = (int) (NCH >> 12);
-            for (int i = i0; i < i0 + n; i++) if (nTab[i] != 0) { nMirUnmap(nMir + ((long) i << 12)); nTab[i] = 0; nMapped--; }
-            nCnt[k] = 0;
-            if (nSubBase[k] != 0) { nPoolFree.push(nSubBase[k]); nSubBase[k] = 0; nSubRo[k] = 0; }
-            natChunkAdd(k);
-            nInvFl++;
-        }
 
         // INVEPT do hipervisor de dentro: ele pode ter mudado mapeamentos. Confere cada vista contra a EPT e refaz as faixas que mudaram
-        void natInvept() {
-            synchronized (nLock) {
-                if (nb == null || nEptp == 0) return;
-                nInv++;
-                for (int k = 0; k < nCnt.length; k++) {
-                    if (nCnt[k] == 0) continue;
-                    int i0 = (int) (k * NCH >> 12), n = (int) (NCH >> 12);
-                    boolean bad = false;
-                    for (int i = i0; i < i0 + n && !bad; i++) {
-                        if (nTab[i] == 0) continue;
-                        long e = natEpt(nEptp, (long) i << 12);
-                        bad = e < 0 || ((e & ~0xFFFL) | (e & 7) | 8) != nTab[i];
-                    }
-                    if (bad) natFlush(k);
-                }
-            }
-        }
 
-        // YVM_VTXL2BP=1 (padrao desligado ate uma partida provar): breakpoints de hardware que o hipervisor de dentro armou para o L2 valem
+        // YVM_VTXL2BP (padrao ligado desde 01/01/2027; 0 desliga): breakpoints de hardware que o hipervisor de dentro armou para o L2 valem
         // tambem no caminho puro. Sem isso o L2 nunca para neles: o Vm de dentro arma o MSRBP (breakpoint no rdmsr do kernel do Windows) para
         // responder os MSRs de machine check, que o driver "responde" com LIXO da pilha (x86.c kvm_get_msr_common, default com #if 0: volta 0
         // sem preencher o dado). Visto na vw33: o Windows do L2 le 179 e recebe ffffaa0a756b8c20, cria registros 'Whea' ate acabar a RAM dele
@@ -77006,7 +79044,7 @@ class Vm{
         // outro (e o "mov cr2" feito pelo nucleo da rajada se perdia no finish): o #PF injetado chegava ao Windows do L2 com um CR2 velho.
         // Visto na vw38: #PF erro 4 injetado em smss.exe (cpl 3) e em seguida tela azul ef (processo critico morreu).
         final boolean vxCr2 = !"0".equals(System.getenv("YVM_VTXCR2"));
-        final boolean vxL2Bp = "1".equals(System.getenv("YVM_VTXL2BP"));
+        final boolean vxL2Bp = !"0".equals(System.getenv("YVM_VTXL2BP"));
         long nBpArm, nBpHit, nCoreExc, nBpCore;
         final boolean vxL2BpN = !"0".equals(System.getenv("YVM_VTXL2BPN"));
         // diagnostico: ultimas 64 excecoes que chegaram ao L2 por caminho do Vm (1 = entregue pelo nucleo em software, 2 = virou saida para o
@@ -77018,6 +79056,15 @@ class Vm{
         void natUxDump(String who) {
             StringBuilder sb = new StringBuilder(who + " ultimas excecoes do L2 pelo Vm (como[1 nucleo,2 saida p/ L1,3 injetada pelo L1] vetor erro rip cr2 cpl cr3 rsp ms):");
             synchronized (nUx) { for (int i = Math.max(0, nUxI - 64); i < nUxI; i++) { long[] q = nUx[i & 63]; sb.append("\n  ").append(q[0]).append(" ").append(Long.toHexString(q[1])).append(" ").append(Long.toHexString(q[2])).append(" ").append(Long.toHexString(q[3])).append(" ").append(Long.toHexString(q[4])).append(" ").append(q[5]).append(" ").append(Long.toHexString(q[6])).append(" ").append(Long.toHexString(q[7])).append(" ").append(q[8]); } }
+            vxP(sb.toString());
+        }
+        final boolean vxMxOn = !"0".equals(System.getenv("YVM_VTXMX")), vxDrOn = !"0".equals(System.getenv("YVM_VTXDRL2")); long nDrSet;      // DR0-7 do L2 vao junto quando ele muda de vCPU do L1 ou de maquina
+        volatile int nTfL2;      // #DB de passo unico dados ao L2 pelo nucleo
+        int nDiag; void natDiag(String q, NCpu n, Vcpu v, VxL2 c) {      // diagnostico da v51 (passo unico + falha tripla do L2)
+            if (nDiag++ > 60) return;
+            StringBuilder sb = new StringBuilder("vcpu" + v.id + " diag " + q + ": maquina=" + (n.irq ? "com chip" : "sem chip") + " rip=" + Long.toHexString(c.rip) + " rfl=" + Long.toHexString(c.rfl) + " cs=" + Integer.toHexString(c.sel[1]) + " ss=" + Integer.toHexString(c.sel[2]) + " rsp=" + Long.toHexString(c.g[4]) + " cpl=" + c.cpl + " cr2=" + Long.toHexString(c.cr2) + " cr3=" + Long.toHexString(c.cr3) + " cr8=" + c.bus.tprSoft + " idt=" + Long.toHexString(c.idtB) + "/" + Long.toHexString(c.idtL) + " gs=" + Long.toHexString(c.sbase[5]) + " kgs=" + Long.toHexString(c.kgs) + " lstar=" + Long.toHexString(c.lstar) + " sfmask=" + Long.toHexString(c.sfmask) + " pend=" + Long.toHexString(c.pend) + " idt1=");
+            try { sb.append(Long.toHexString(c.rdl(c.idtB + 16, 8, 0))).append(",").append(Long.toHexString(c.rdl(c.idtB + 24, 8, 0))); } catch (RuntimeException e) { sb.append("?"); }
+            sb.append(" codigo="); try { for (int i = -16; i < 16; i++) sb.append(String.format("%02x", c.rdl(c.sbase[1] + c.rip + i, 1, 0) & 255)).append(i == -1 ? "|" : ""); } catch (RuntimeException e) { sb.append("?"); }
             vxP(sb.toString());
         }
         final int vxSlow0 = vxSlowEnv();
@@ -77073,6 +79120,10 @@ class Vm{
         final int[] NSO = {48, 0, 120, 24, 72, 96};      // ES CS SS DS FS GS (ordem do Cpu86) -> posicao em kvm_sregs
         long natVis0(VxL2 c) { return (c.cr0 & ~c.cr0M) | (c.fr(0x6004) & c.cr0M); }      // CR0/CR4 como o L2 os enxerga
         long natVis4(VxL2 c) { return ((c.cr4 & ~c.cr4M) | (c.fr(0x6006) & c.cr4M)) & ~0x2000L; }
+        // 01/01/2027 (YVM_VTXAPICB=0 desliga): MSR 1B (APIC_BASE) lido pelo L2 = o que o driver tem no apic_base da maquina em que ele esta. A com chip precisa do APIC desligado (sem o
+        // bit 800h), a sem chip dizia fee00900: o Windows do L2 (PatchGuard) confere esse MSR de tempos em tempos e dava tela azul 109 (arg4=7, arg3=1b; v74) quando a conferencia
+        // caia na outra maquina. Agora, desde a 1a entrada com o nucleo do Windows (fffff8..), antes da copia de referencia dele, as duas dizem fee00100.
+        final boolean vxApicB = !"0".equals(System.getenv("YVM_VTXAPICB"));
         byte[] natSregs(VxL2 c, byte[] tmpl) {
             byte[] s = tmpl.clone();
             java.nio.ByteBuffer b = le(s);
@@ -77083,6 +79134,7 @@ class Vm{
             b.putLong(224, natVis0(c)); b.putLong(232, c.cr2); b.putLong(240, c.cr3); b.putLong(248, natVis4(c)); b.putLong(256, c.bus.tprSoft & 15);
             b.putLong(264, c.efer);
             for (int i = 280; i < 312; i++) s[i] = 0;
+            if (c.natW != null && c.natW.apicOff) b.putLong(272, 0xFEE00100L);
             return s;
         }
         // regs/sregs da 2a maquina -> nucleo. CR0/CR4/EFER/CR8 e os MSRs ficam de fora (natDiff)
@@ -77126,38 +79178,57 @@ class Vm{
         void natPush(NCpu n, VxL2 c, NVm w) {
             byte[] sr = natSregs(c, n.s0);
             boolean ms = false;
-            if (!java.util.Arrays.equals(sr, n.sLast)) { n.v.setSregs(sr); n.sLast = sr; ms = true; }      // o SET_SREGS zera STAR/LSTAR.. no driver
+            // 31/12 (YVM_VTXNATSR=0 desliga): sDrv/mDrv = sregs e MSRs que a 2a maquina TEM (lidos no natPull; o RUN apaga). Iguais byte a
+            // byte ao que seria gravado (44% das vezes na vl10): o SET_SREGS e o SET_MSRS nao mudariam nada.
+            boolean sk = false; long q = System.nanoTime();
+            if (vxNatSr && n.sLast == null && n.sDrv != null && (c.efer & 0x400) != 0 && (c.cr0 & 0x80000001L) == 0x80000001L && java.util.Arrays.equals(sr, n.sDrv)) { n.sLast = sr; nLzS2++; sk = true; }
+            if (!java.util.Arrays.equals(sr, n.sLast)) { n.v.setSregs(sr); n.sLast = sr; ms = true; q = natIo(0, q); }      // o SET_SREGS zera STAR/LSTAR.. no driver
             long[] m = java.util.Arrays.copyOf(natMsrOf(c), NMSR.length);
             System.arraycopy(w.xm, 0, m, 8, w.xm.length);
+            if (sk && n.mLast == null && n.mDrv != null && java.util.Arrays.equals(m, n.mDrv)) { n.mLast = m; nLzM++; }
             boolean xs = !java.util.Arrays.equals(w.xm, n.xHave);      // MTRR: so grava quando a vCPU da 2a maquina tem outro valor (gravar custa caro no driver)
-            if (ms || xs || !java.util.Arrays.equals(m, n.mLast)) { natMsrSet(n.v.h, m, xs ? NMSR.length : 8); n.mLast = m; if (xs) n.xHave = w.xm.clone(); }
-            n.v.setRegs(natRegs(c));
+            if (ms || xs || !java.util.Arrays.equals(m, n.mLast)) { q = System.nanoTime(); natMsrSet(n.v.h, m, xs ? NMSR.length : 8); n.mLast = m; if (xs) n.xHave = w.xm.clone(); natIo(1, q); }
+            // 31/12 (YVM_VTXNATLAZY=0 desliga): rDrv = registradores que a 2a maquina TEM (lidos no natPull ou gravados aqui; o RUN apaga).
+            // Na volta de uma falta de pagina o L1 nao mexe nos registradores do L2: o SET_REGS seria igual byte a byte. Idem o bloqueio.
+            byte[] rg = natRegs(c);
+            if (vxNatLazy && !sk && java.util.Arrays.equals(rg, n.rDrv)) nLzR++; else { n.rDrv = null; q = System.nanoTime(); n.v.setRegs(rg); n.rDrv = rg; natIo(2, q); }
+            if (vxLog && n.sDrv != null && java.util.Arrays.equals(sr, n.sDrv)) nLzS++;      // so contagem: quantas vezes o SET_SREGS seria igual ao que o driver tem
             // o driver, sem chip de interrupcao, REPOE o CR8 a cada RUN com o campo cr8 da pagina do RUN (x86.c kvm_arch_vcpu_ioctl_run), que e
             // o valor da ultima saida DESTA vCPU da 2a maquina: velho quando a thread do L2 troca de vCPU do L1 ou o nucleo mexeu no CR8
             { final Mem um = unsafe(); long c8 = c.bus.tprSoft & 15; if (um.getLong(n.v.run + 16) != c8) { nCr8Old++; um.putLong(n.v.run + 16, c8); } }
             n.ripPushed = c.rip;
+            if (vxNatLazy && n.evOk && n.evSh == c.shadow) { nLzE++; return; }      // sem evento na fila e o bloqueio ja e este
             byte[] ev = new byte[64];
             ev[11] = (byte) (c.shadow ? 1 : 0); le(ev).putInt(20, 4);      // so o bloqueio de interrupcao (STI / MOV SS)
+            n.evOk = false;
             a.ioc(n.v.h, 0xa0, ev, null);
+            n.evOk = true; n.evSh = c.shadow;
         }
 
         // 2a maquina -> nucleo, guardando em w o estado de verdade. rb != null: usa esses registradores (lidos antes)
         void natPull(NCpu n, VxL2 c, NVm w, byte[] rb) {
+            n.rDrv = null; n.evOk = false; n.sDrv = null;
+            long q = System.nanoTime();
             w.regs = rb != null ? rb : n.v.getRegs();
-            w.sregs = n.v.getSregs();
-            w.msr = natMsrGet(n.v.h);
+            if (rb == null) { n.rDrv = w.regs; q = natIo(3, q); }
+            w.sregs = n.v.getSregs(); q = natIo(4, q);
+            n.sDrv = w.sregs;
+            n.mDrv = null;
+            w.msr = natMsrGet(n.v.h); natIo(5, q);
+            n.mDrv = w.msr.clone();
             System.arraycopy(w.msr, 8, w.xm, 0, w.xm.length);
             n.xHave = w.xm.clone();
             n.sLast = null; n.mLast = null;
             natLoad(c, w.regs, w.sregs);
             c.halted = false;
-            byte[] ev = a.ioc(n.v.h, 0x9f, null, new byte[64]);
+            q = System.nanoTime(); byte[] ev = a.ioc(n.v.h, 0x9f, null, new byte[64]); natIo(6, q);
             c.shadow = ev[11] != 0;
             c.pend = 0;
             if (ev[0] != 0) { c.pend = 0x80000000L | (3 << 8) | (ev[2] != 0 ? 0x800 : 0) | (ev[1] & 255); c.pendErr = le(ev).getInt(4); c.pendLen = 0; }       // excecao que o driver ia entregar
             else if (ev[8] != 0 && ev[10] == 0) { c.pend = 0x80000000L | (ev[9] & 255); c.pendErr = 0; c.pendLen = 0; }
             else if (ev[12] != 0) { c.pend = 0x80000000L | (2 << 8) | 2; c.pendErr = 0; c.pendLen = 0; }
             if (ev[0] != 0 || ev[8] != 0 || ev[12] != 0) a.ioc(n.v.h, 0xa0, new byte[64], null);
+            n.evSh = ev[11] != 0; n.evOk = true;
         }
 
         // diagnostico: anda as tabelas de pagina do L2 para va; em cada nivel mostra a entrada lida pela EPT de dentro ("real") e pelo espelho
@@ -77172,8 +79243,8 @@ class Vm{
                     long e1 = natEpt(c.eptp, gpa);
                     long h = e1 < 0 ? 0 : hva((e1 & ~0xFFFL) | (gpa & 0xFFF), 8);
                     long real = h == 0 ? -1 : u.getLong(h);
-                    long tab = gpa >= 0 && gpa < natCap && nTab != null ? nTab[(int) (gpa >> 12)] : 0;
-                    long mir = tab == 0 ? -2 : u.getLong(nMir + gpa);
+                    NatM mw = natFind(c.eptp); long tab = gpa >= 0 && gpa < natCap && mw != null && mw.nTab != null ? mw.nTab[(int) (gpa >> 12)] : 0;
+                    long mir = tab == 0 ? -2 : u.getLong(mw.nMir + gpa);
                     sb.append(" | n").append(lv).append(" gpa=").append(Long.toHexString(gpa)).append(" ept=").append(Long.toHexString(e1)).append(" tab=").append(Long.toHexString(tab)).append(" real=").append(Long.toHexString(real)).append(" espelho=").append(Long.toHexString(mir));
                     if (lv < 0 || real == -1 || (real & 1) == 0) break;
                     long m = lv > 0 && (real & 0x80) != 0 ? (1L << (12 + 9 * lv)) - 1 : 0xFFF;
@@ -77187,6 +79258,7 @@ class Vm{
         // o L2 mudou, direto na CPU, algo que o hipervisor de dentro quer ver? Devolve a saida inventada (ou null) e atualiza o que e do L2
         VxExit natDiff(Vx x, VxL2 c, NVm w) {
             final int[] MI = {0xC0000102, 0xC0000081, 0xC0000082, 0xC0000083, 0xC0000084};
+            if (c.vapH != 0) { w.cr8 = (int) le(w.sregs).getLong(256) & 15; w.cr8K = w.cr8; c.bus.tprSoft = w.cr8; }      // TPR shadow: nada a mostrar; a saida leva o valor para a pagina
             for (int guard = 0; guard < 16; guard++) {
                 java.nio.ByteBuffer s = le(w.sregs);
                 int k = -1; long val = 0, know = 0;
@@ -77220,7 +79292,7 @@ class Vm{
                 }
                 w.hold = true; w.shadow = c.shadow;
                 if (k == 8) { w.cr8 = (int) v8; w.cr8K = (int) v8; c.bus.tprSoft = (int) v8; }      // CR8 nao mora na VMCS: depois de avisado, o L1 sabe
-                nFake++;
+                nFake++; nFkK[k < 0x100 ? k & 15 : Math.min(15, 9 + k - 0x100)]++;
                 VxExit e;
                 if (k < 0x100) {
                     c.g[0] = val;
@@ -77268,7 +79340,7 @@ class Vm{
                 int[] q = i < n ? w.cpRes.get(i) : new int[]{0xD, 0, 0, 0, 0, 0};
                 long ea = q[2] & 0xFFFFFFFFL, eb = q[3] & 0xFFFFFFFFL, ec = q[4] & 0xFFFFFFFFL, ed = q[5] & 0xFFFFFFFFL;
                 switch (q[0]) {      // o que o nucleo em software (caminho lento) nao faz, e o que precisaria de saida que o driver nao da
-                    case 1: ec &= 0x00982201L | (RDRAND ? 1L << 30 : 0) | (1L << 31); ed &= 0x0789FBFDL | (1L << 28); break;      // sem x2APIC nem TSC-deadline (seriam MSRs)
+                    case 1: ec &= 0x00982201L | (1L << 5) | (RDRAND ? 1L << 30 : 0) | (1L << 31); ed &= 0x0789FBFDL | (1L << 28); break;      // sem x2APIC nem TSC-deadline (seriam MSRs); bit 5 (VT-x) so vem se o Vm de dentro foi ligado com -vtx = nivel 3
                     case 7: if (q[1] == 0) { eb &= (RDRAND ? 1L << 18 : 0) | (1L << 9); ec = 0; ed = 0; } else { ea = 0; eb = 0; ec = 0; ed = 0; } break;
                     case 0x80000001: ec &= 1; ed &= 0x20100800L | (1L << 27); break;
                     case 0x40000001: ea = 0; break;
@@ -77319,6 +79391,15 @@ class Vm{
         // O L2 escreveu em pagina que a EPT de dentro nao deixa escrever (faixa "so leitura"): o driver ja emulou a instrucao (so a escrita
         // nao aconteceu) e saiu. O hipervisor de dentro tem de ver a falta ANTES da instrucao. Acha o comeco dela ensaiando no nucleo
         // (sem efeito) cada comeco possivel: vale o que tenta escrever exatamente naquele endereco. Deixa o nucleo no estado de antes.
+        // 01/01/2027: a faixa "so leitura" tem 2 MiB e pode conter tambem registradores de OUTRO dispositivo (Alpine do nivel 2: virtio em 81000000 e a pagina do AHCI em
+        // 81009000): a escrita ali tambem sai por aqui, mas na EPT de dentro e dispositivo (saida 49). Vale igual; o valor escrito (run+40) confere o comeco achado.
+        boolean natUndoWr(VxL2 c, NVm w, long addr, int len, long val) {
+            VxBus b = (VxBus) c.bus;
+            b.dryCk = true; b.dryWant = val;
+            try { if (natUndoWr(c, w, addr, len)) return true; } finally { b.dryCk = false; }
+            b.dry49 = true;
+            try { return natUndoWr(c, w, addr, len); } finally { b.dry49 = false; }      // memoria que mudou no meio, ou escrita repartida: sem conferir o valor
+        }
         boolean natUndoWr(VxL2 c, NVm w, long addr, int len) {
             VxBus b = (VxBus) c.bus;
             long post = le(w.regs).getLong(128);
@@ -77333,7 +79414,7 @@ class Vm{
                 b.dry = true; b.dryN = 0; b.drySz = 0;
                 VxExit q = null;
                 try { c.step(); } catch (VxExit e) { q = e; } catch (RuntimeException e) { } finally { b.dry = false; }
-                if (q != null && q.reason == 48 && q.gpa == addr && b.drySz >= len) {
+                if (q != null && (q.reason == 48 || q.reason == 49 && (b.dryCk || b.dry49)) && q.gpa == addr && b.drySz >= len && (!b.dryCk || (b.drySz == len && ((b.dryV ^ b.dryWant) & (len >= 8 ? -1L : (1L << (8 * len)) - 1)) == 0))) {
                     w.regs = pre;
                     natLoad(c, w.regs, w.sregs);
                     c.halted = false;
@@ -77383,31 +79464,53 @@ class Vm{
             final Mem u = unsafe();
             final long t0 = System.nanoTime();
             NCpu n;
-            NVm w;
-            try { n = natCpu(v); } catch (Exception ex) { stop("puro: 2a maquina nao criada: " + ex.getMessage()); return new VxExit(1, 0); }
+            NVm w; NatM mm;
             synchronized (nLock) {
-                if (nEptp != c.eptp) { for (int k = 0; k < nCnt.length; k++) natFlush(k); nEptp = c.eptp; }
                 w = nVms.get(c.vmcs);
                 if (w == null) nVms.put(c.vmcs, w = new NVm());
+                try { mm = natPick(w, c.eptp, v); n = mm.natCpu(v); } catch (Exception ex) { stop("puro: 2a maquina nao criada: " + ex.getMessage()); return new VxExit(1, 0); }
             }
             boolean fpu = false;
+            if (vxApicB && !w.apicOff && c.cpl == 0 && (c.efer & 0x400) != 0 && (c.rip >>> 40) == 0xFFFFF8L) { w.apicOff = true; if (vxLog) vxP("vcpu" + v.id + " puro: nucleo do Windows no L2: APIC_BASE igual nas duas maquinas, rip=" + Long.toHexString(c.rip)); }
+            if (mm.nbI != null && (w.apicOff || !vxApicB) && w.hot >= 20000 && c.vapH != 0 && c.tprT == 0 && (c.proc & 4) == 0 && natIsr0(c.vapH)) { n = mm.natCpuI(v); nIRun++; }
             final long run = n.v.run;
             // L2 no vetor de partida (CS base ffff0000, rip fff0, sem modo protegido) = o hipervisor de dentro reiniciou a maquina dele: o que o Vm
             // guarda por VMCS e nao mora na VMCS (MTRR, CR8) volta ao estado de partida (senao o firmware de dentro acusa ASSERT do MtrrDefType)
-            if (!w.hold && c.rip == 0xFFF0L && (c.sbase[1] == 0xFFFF0000L || c.sel[1] == 0xF000)) { java.util.Arrays.fill(w.xm, 0); w.cr8 = 0; w.cr8K = 0; nRst++; }
+            if (!w.hold && c.rip == 0xFFF0L && (c.sbase[1] == 0xFFFF0000L || c.sel[1] == 0xF000)) { java.util.Arrays.fill(w.xm, 0); w.cr8 = 0; w.cr8K = 0; w.apicOff = false; synchronized (mm.io) { mm.io.reset(); } nRst++; }
             if (vxLog && w.runs++ < 3) vxP("vcpu" + v.id + " puro: entrada " + w.runs + " desta VMCS: rip=" + Long.toHexString(c.rip) + " cs=" + Integer.toHexString(c.sel[1]) + "/" + Long.toHexString(c.sbase[1]) + " cr0=" + Long.toHexString(c.cr0) + " rfl=" + Long.toHexString(c.rfl) + " mtrrDef=" + Long.toHexString(w.xm[0]));
-            c.natOn = true; c.fpuH = n.v.h; c.natX = natXOn ? w.xm : null; c.natW = w; c.bus.tprSoft = w.cr8;
+            c.natOn = true; c.fpuH = n.v.h; c.natX = natXOn ? w.xm : null; c.natW = w; if (c.vapH != 0) { w.cr8 = c.bus.tprSoft & 15; w.cr8K = w.cr8; if (w.hold && w.sregs != null) le(w.sregs).putLong(256, w.cr8); } c.bus.tprSoft = w.cr8;
             nRunN++;
             try {
                 if (w.hold) {      // volta de uma saida inventada: o estado de verdade do L2 e o guardado
                     w.hold = false;
                     if (w.cpCur != null) natProbeGot(w, c);
+                    if (w.cr8Wait) {      // resposta do L1: o CR8 que ele tem para o L2
+                        w.cr8Wait = false;
+                        int q8 = (int) c.g[0] & 15;
+                        nCr8Ask++;
+                        if (q8 != w.cr8) { if (nCr8Fix++ < 40) vxP("vcpu" + v.id + " puro: CR8 do L2 mudado pelo L1: " + w.cr8 + " -> " + q8 + " rip=" + Long.toHexString(le(w.regs).getLong(128)) + " (perguntas=" + nCr8Ask + ")"); }
+                        w.cr8 = q8; w.cr8K = q8; c.bus.tprSoft = q8; le(w.sregs).putLong(256, q8);
+                    }
                     natLoad(c, w.regs, w.sregs);
                     c.shadow = w.shadow; c.halted = false;
                     if (c.pend == 0 && w.pend != 0) { c.pend = w.pend; c.pendErr = w.pendErr; c.pendLen = w.pendLen; }
                     w.pend = 0;
                     VxExit f = natOut(x, c, w);
                     if (f != null) return f;
+                    if (c.vapH != 0 && (c.bus.tprSoft & 15) < c.tprT) { nTpr43++; VxExit q = new VxExit(43, 0); q.len = 0; return q; }
+                }
+                // CR8 nao mora na VMCS. Quando o L1 recebe um #DB e imita um trecho do L2 (VT-x do nivel 3: o driver sobe e baixa o IRQL), ele muda o CR8
+                // so no driver dele e o L2 voltava com o valor velho (tela azul 4a, v38). Pergunta com um "mov rax,cr8" inventado. YVM_VTXCR8ASK=0 = como antes
+                if (w.cr8Ask) {
+                    w.cr8Ask = false;
+                    if (vxCr8Ask && (c.proc & (1 << 20)) != 0) {
+                        w.regs = natRegs(c); w.sregs = natSregs(c, n.s0); w.msr = natMsrOf(c); w.shadow = c.shadow; w.hold = true; w.cr8Wait = true;
+                        w.pend = c.pend; w.pendErr = c.pendErr; w.pendLen = c.pendLen; c.pend = 0;
+                        nFake++;
+                        VxExit e = new VxExit(28, 8 | (1 << 4));
+                        e.len = 0;
+                        return e;
+                    }
                 }
                 if (natProbe && w.cpTab == null) {
                     if (w.cpQ == null) { w.cpQ = new java.util.ArrayDeque<>(); w.cpQ.add(new int[]{0, 0}); w.cpQ.add(new int[]{0x80000000, 0}); w.cpQ.add(new int[]{0x40000000, 0}); }
@@ -77425,15 +79528,27 @@ class Vm{
                     if (vxLog) vxP("vcpu" + v.id + " puro: CPUID do L2 aprendido com o hipervisor de dentro, " + w.cpRes.size() + " folhas");
                 }
                 if (w.cpTab != null && n.cpVmcs != c.vmcs) { a.ioc(n.v.h, 0x90, w.cpTab, null); n.cpVmcs = c.vmcs; }
+                if (w.ioKey != 0) { long q = w.ioKey; w.ioKey = 0; if (c.rip == w.ioRip) synchronized (w.ioC) { if (w.ioC.ep == w.ioEp) w.ioC.learn(q, c.g[0] & (w.ioSz == 1 ? 0xFFL : w.ioSz == 2 ? 0xFFFFL : 0xFFFFFFFFL)); } }
                 if (w.pmPend) { w.pmPend = false; if (c.rip == w.pmRip) pmFSample(c.g[0] & 0xFFFFFFFFL); }
-                if (c.pend != 0) vxPend(c);
+                // volta de uma saida 48 (pagina que faltava na EPT de dentro): o L1 acabou de mapear; poe a vista ja, senao o RUN falhava de
+                // novo (1359) e a pagina custava mais uma volta pelo caminho lento (natPull + passos + natPush). YVM_VTXL2PRE=0 = como antes.
+                if (w.eptPend) { w.eptPend = false; long m0 = nMapped; natMap(c.eptp, w.eptGpa); if (nMapped != m0) nPre++;
+                    if ((c.eptp & 0x40) != 0) { long m1 = nMapped; for (long q = w.eptGpa & ~0x7FFFL, k = 0; k < 8; k++) natMap(c.eptp, q + (k << 12)); nAdV += nMapped - m1; } }
+                if (c.pend != 0) { boolean d1 = (c.pend & 0x800007FFL) == 0x80000301L; if (d1) natDiag("L1 injeta #DB", n, v, c); vxPend(c); if (d1) natDiag("depois da entrega do #DB", n, v, c); }
                 long want = x.tscD + ((c.proc & 8) != 0 ? c.tscOff : 0);
-                if (!n.tscOk || n.tscWant != want) { n.v.tscSet(want); n.tscOk = true; n.tscWant = want; }
-                n.fIn = a.ioc(v.h, 0x8c, null, new byte[416]);      // FPU/SSE: o L2 comeca com o que o L1 deixou carregado
-                if (!java.util.Arrays.equals(n.fIn, n.fLast)) a.ioc(n.v.h, 0x8d, n.fIn, null);
+                if (!n.tscOk || n.tscRaw != want) {
+                    n.tscRaw = want;
+                    want = natTscSame(c.eptp, want);
+                    if (!n.tscOk || n.tscWant != want) { n.v.tscSet(want); n.tscOk = true; n.tscWant = want; }
+                }
+                if (x.fpuC && x.fpuK != null) { n.fIn = x.fpuK; x.bFpuHit++; }      // dentro da rajada: a imagem do driver do L1 ja e sabida
+                else { n.fIn = a.ioc(v.h, 0x8c, null, new byte[416]); if (x.fpuC) x.fpuK = n.fIn; }      // FPU/SSE: o L2 comeca com o que o L1 deixou carregado
+                if (!(vxFxLazy ? fpuSame(n.fIn, n.fLast) : java.util.Arrays.equals(n.fIn, n.fLast))) a.ioc(n.v.h, 0x8d, n.fIn, null);
                 fpu = true;
+                if (vxDrOn && w.dr != null && !java.util.Arrays.equals(w.dr, n.dr)) { a.ioc(n.v.h, 0xa2, w.dr, null); n.dr = w.dr; nDrSet++; }
                 natPush(n, c, w);
-                if (vxL2Bp || n.dbgSet != null) natDbg(n, v, c);
+                if (vxLog && n.irq && !w.apicSaid) { w.apicSaid = true; NCpu n9 = mm.nCpu[v.id]; vxP("vcpu" + v.id + " puro: APIC_BASE: com chip=" + Long.toHexString(le(n.v.getSregs()).getLong(272)) + " sem chip=" + Long.toHexString(le(n9.v.getSregs()).getLong(272))); }
+                if (vxL2Bp || n.dbgSet != null) { long q9 = System.nanoTime(); natDbg(n, v, c); natIo(8, q9); }
                 boolean fresh = true;      // o nucleo (c) esta igual a 2a maquina?
                 for (; ; ) {
                     if (fresh && (c.proc & 4) != 0 && (c.rfl & 0x200) != 0 && !c.shadow) return new VxExit(7, 0);      // janela de interrupcao
@@ -77444,16 +79559,32 @@ class Vm{
                     }
                     u.putByte(run, (byte) ((c.proc & 4) != 0 ? 1 : 0));
                     n.running = true;
+                    n.rDrv = null; n.evOk = false; n.sDrv = null; n.mDrv = null;      // o RUN muda o estado da 2a maquina
                     long tr0 = System.nanoTime();
                     int r = nIoctl(n.v.h, ctl(0x80), null, null);
-                    x.tRun += System.nanoTime() - tr0; x.nRun++;
+                    long trd = System.nanoTime() - tr0; x.tRun += trd; x.nRun++;
+                    { int ke = r < 0 ? 0 : Math.max(0, Math.min(18, u.getInt(run + 8))); x.rnN[ke]++; x.rnT[ke] += trd; if (ke == 11) x.rnH[Math.min(39, (int) (trd / 1000))]++; }
                     n.running = false;
                     fresh = false;
                     int er = r < 0 ? -1 : u.getInt(run + 8);
                     if (r < 0 && -r != 1359) { stop("puro: RUN da 2a maquina falhou, win32=" + (-r)); natPull(n, c, w, null); return new VxExit(1, 0); }
                     boolean undo = false;
-                    if (er == 6 && u.getByte(run + 52) != 0 && u.getLong(run + 32) >= 0 && u.getLong(run + 32) < natCap) {      // escrita do L2 em faixa "so leitura"
-                        long ad = u.getLong(run + 32); int ln = u.getInt(run + 48), e2 = 6;
+                    if (n.irq && er == 6 && (u.getLong(run + 32) & ~0xFFFL) == 0xFEE00000L) {
+                        long ad = u.getLong(run + 32), dv = u.getLong(run + 40); int ln = u.getInt(run + 48), e2 = 6; boolean wr = u.getByte(run + 52) != 0;
+                        byte[] rb = wr ? null : n.v.getRegs();      // leitura: o driver parou antes de terminar a instrucao
+                        for (int k = 0; k < 16 && e2 == 6; k++) { if (!wr) u.putLong(run + 40, 0L); u.putByte(run + 1, (byte) 1); int r2 = nIoctl(n.v.h, ctl(0x80), null, null); e2 = r2 < 0 ? -1 : u.getInt(run + 8); }
+                        if (e2 != 10) { stop("puro: acesso ao APIC pendente nao terminou (" + e2 + ")"); natPull(n, c, w, null); return new VxExit(1, 0); }
+                        natPull(n, c, w, rb);
+                        if (wr) { ((VxBus) c.bus).dryCk = true; ((VxBus) c.bus).dryWant = dv; boolean ok; try { ok = natUndoWr(c, w, ad, ln); } finally { ((VxBus) c.bus).dryCk = false; } if (!ok) { stop("puro: escrita do L2 no APIC nao reconhecida, endereco " + Long.toHexString(ad) + " rip=" + Long.toHexString(c.rip)); return new VxExit(1, 0); } }
+                        nIUndo++;
+                        undo = true;
+                    }
+                    else if (n.irq && er == 10 && le(a.ioc(n.v.h, 0x98, null, new byte[4])).getInt(0) == 3) {      // HLT: com o chip no driver ele espera la dentro; o relogio de 1 ms tira e aqui vira o HLT de sempre
+                        a.ioc(n.v.h, 0x99, i32(0), null); er = 5; nIHlt++;
+                    }
+                    if (!undo && er == 6 && nHiV != 0 && u.getLong(run + 32) >= natHiBase && u.getLong(run + 32) < natHiBase + natHi) { natHiMmio(run); continue; }
+                    if (!undo && er == 6 && u.getByte(run + 52) != 0 && u.getLong(run + 32) >= 0 && u.getLong(run + 32) < natCap) {      // escrita do L2 em faixa "so leitura"
+                        long ad = u.getLong(run + 32), dv = u.getLong(run + 40); int ln = u.getInt(run + 48), e2 = 6;
                         for (int k = 0; k < 16 && e2 == 6; k++) {      // deixa o driver fechar a escrita pendente (nao muda o estado)
                             u.putByte(run + 1, (byte) 1);
                             int r2 = nIoctl(n.v.h, ctl(0x80), null, null);
@@ -77461,7 +79592,7 @@ class Vm{
                         }
                         if (e2 != 10) { stop("puro: escrita pendente nao terminou (" + e2 + ")"); natPull(n, c, w, null); return new VxExit(1, 0); }
                         natPull(n, c, w, null);
-                        if (!natUndoWr(c, w, ad, ln)) { stop("puro: escrita do L2 em pagina protegida nao reconhecida, endereco " + Long.toHexString(ad) + " rip=" + Long.toHexString(c.rip)); return new VxExit(1, 0); }
+                        if (!natUndoWr(c, w, ad, ln, dv)) { stop("puro: escrita do L2 em pagina protegida nao reconhecida, endereco " + Long.toHexString(ad) + " rip=" + Long.toHexString(c.rip)); return new VxExit(1, 0); }
                         undo = true;
                     }
                     if (r < 0 || er == 17 || undo) {      // pagina sem vista no espelho (ou instrucao que o driver nao soube emular): caminho lento
@@ -77492,7 +79623,7 @@ class Vm{
                                     }
                                 }
                                 c.step();
-                                if (c.triple) throw new VxExit(2, 0);
+                                if (c.triple) throw new VxExit(2, 0); if (c.vapH != 0 && (c.bus.tprSoft & 15) < c.tprT) { nTpr43++; VxExit q = new VxExit(43, 0); q.len = 0; throw q; }
                                 if (c.halted) { if ((c.proc & 0x80) != 0) { c.halted = false; c.rip = c.ip0; VxExit q = new VxExit(12, 0); q.len = 1; throw q; } break; }
                             }
                         } finally { c.fpuOut(); nStepI += c.icount - ic; x.l2i += c.icount - ic; }
@@ -77504,7 +79635,13 @@ class Vm{
                             int dir = u.getByte(run + 32), sz = u.getByte(run + 33), port = u.getShort(run + 34) & 0xFFFF, cnt = u.getInt(run + 36);
                             long p = run + u.getLong(run + 40);
                             nIoP[port]++;
-                            if (pmFOn && port == 0x608 && dir == 0 && sz == 4 && cnt == 1) { u.putInt(p, pmFNow()); nPmF++; continue; }      // relogio PM do L2: o Vm responde (ver pmFSample)
+                            int ioS = 0; long ioK = 0, ioE = 0;
+                            if (vxL2Io && cnt == 1 && (port >= 0xCF8 && port <= 0xCFF || port == 0x70 || port == 0x71)) synchronized (mm.io) {
+                                int g = mm.io.go(port, dir, sz, p);
+                                if (g == 1) continue;
+                                ioS = g; ioK = mm.io.key; ioE = mm.io.ep;
+                            }
+                            if (pmFOn && pmPort(port) && dir == 0 && sz == 4 && cnt == 1) { u.putInt(p, pmFNow()); nPmF++; if (nSecT0 != 0) { int s = (int) ((System.nanoTime() - nSecT0) / 1000000000L); if (s < nSec.length) nSec[s][5]++; } continue; }      // relogio PM do L2: o Vm responde (ver pmFSample)
                             if (vxLog && port == 0x3F8 && dir == 1 && sz == 1 && nSerN < 600) {      // console serial do L2: copia no registro
                                 for (int i = 0; i < cnt && i < 4096; i++) {
                                     char ch = (char) (u.getByte(p + i) & 255);
@@ -77642,9 +79779,20 @@ class Vm{
                             }
                             VxExit f = natOut(x, c, w);
                             if (f != null) return f;
+                            if (ioS != 0) {      // o L1 ainda nao tem o endereco que o L2 escreveu: entrega agora, com o L2 parado antes desta instrucao, que roda de novo depois
+                                int val;
+                                synchronized (mm.io) { if (ioS == 2) { val = mm.io.v8; mm.io.l8 = val; mm.io.t8 = true; mm.io.s8 = true; } else { val = mm.io.v70; mm.io.l70 = val; mm.io.t70 = true; mm.io.s70 = true; } }
+                                w.regs = natRegs(c); w.sregs = natSregs(c, n.s0); w.msr = natMsrOf(c); w.shadow = c.shadow; w.hold = true;
+                                w.pend = c.pend; w.pendErr = c.pendErr; w.pendLen = c.pendLen; c.pend = 0;
+                                c.g[0] = val & 0xFFFFFFFFL; c.g[2] = ioS == 2 ? 0xCF8 : 0x70;
+                                nFake++; nIoSync.increment();
+                                VxExit q = new VxExit(30, (ioS == 2 ? 3 : 0) | (long) (ioS == 2 ? 0xCF8 : 0x70) << 16); q.len = 0;
+                                return q;
+                            }
                             VxExit e = new VxExit(30, (sz - 1) | (dir == 0 ? 8 : 0) | (d[2] == 1 ? 16 : 0) | (d[3] == 1 ? 32 : 0) | (d[5] >= 0 ? 64 : 0) | ((long) port << 16));
                             e.len = d[0];
-                            if (vxL2Pm && !pmFOn && !pmFDead && port == 0x608 && dir == 0 && sz == 4 && cnt == 1 && d[2] != 1) { w.pmPend = true; w.pmRip = c.rip + d[0]; }
+                            if (ioK != 0 && d[2] != 1) { w.ioKey = ioK; w.ioEp = ioE; w.ioC = mm.io; w.ioSz = sz; w.ioRip = c.rip + d[0]; }
+                            if (vxL2Pm && !pmFOn && !pmFDead && pmPort(port) && dir == 0 && sz == 4 && cnt == 1 && d[2] != 1) { w.pmPend = true; w.pmRip = c.rip + d[0]; }
                             return e;
                         }
                         case 5: {      // HLT (o driver ja passou da instrucao)
@@ -77659,16 +79807,20 @@ class Vm{
                         case 7: case 10: case 8: {      // janela de interrupcao aberta / acordada pelo Vm (vxThread) / falha tripla
                             boolean slice = er == 10 && System.nanoTime() - t0 > vxSliceNs;
                             if (er == 10 && !stopping && !slice && !vxIrq(v)) continue;
+                            if (er != 8 && !stopping && (le(n.v.getRegs()).getLong(136) & HOLDF) != 0) { n.mute = 3; nHoldW++; continue; }      // o Vm de baixo esta no meio de uma pergunta: nao ler agora
                             natPull(n, c, w, null);
                             VxExit f = natOut(x, c, w);
                             if (f != null) return f;
+                            if (er == 8) natDiag("FALHA TRIPLA", n, v, c);
                             if (er == 10) natSame(n, v, c, (slice ? "fatia de tempo" : "interrupcao do L1 pronta") + ", " + (System.nanoTime() - t0) / 1000 + " us");
                             return new VxExit(er == 7 ? 7 : er == 8 ? 2 : 1, 0);
                         }
                         case 11: {      // SET_TPR: o L2 baixou o CR8 (o Windows faz isso o tempo todo); a instrucao ja rodou. Mostra ao L1 se ele pediu (natDiff)
+                            { int q8 = (int) u.getLong(run + 16) & 15; if (vxTprF && (c.vapH != 0 ? q8 >= c.tprT : q8 == (w.cr8K & 15))) { w.cr8 = q8; if (c.vapH != 0) w.cr8K = q8; c.bus.tprSoft = q8; nTprF++; w.hot++; continue; } }
                             natPull(n, c, w, null);
                             VxExit f = natOut(x, c, w);
                             if (f != null) return f;
+                            if (c.vapH != 0 && (c.bus.tprSoft & 15) < c.tprT) { nTpr43++; VxExit q = new VxExit(43, 0); q.len = 0; return q; }
                             natPush(n, c, w);
                             natEv(2000, c.rip, w.cr8, c);
                             nTpr++;
@@ -77680,8 +79832,10 @@ class Vm{
                             VxExit f = natOut(x, c, w);
                             if (f != null) return f;
                             if (nBpHit++ < 6) vxP("vcpu" + v.id + " puro: #DB do L2 entregue ao hipervisor de dentro: rip=" + Long.toHexString(c.rip) + " rcx=" + Long.toHexString(c.g[1]) + " dr6=" + Long.toHexString(d6));
+                            if ((d6 & 0x4000) != 0) natDiag("passo unico dr6=" + Long.toHexString(d6), n, v, c);
                             VxExit e = new VxExit(0, d6 & 0x600FL);
                             e.info = 0x80000000 | (3 << 8) | 1; e.len = 0;
+                            w.cr8Ask = true;
                             return e;
                         }
                         case 9: n.v.failDump(); stop("puro: fail_entry da 2a maquina 0x" + Long.toHexString(u.getLong(run + 32))); natPull(n, c, w, null); return new VxExit(1, 0);
@@ -77690,12 +79844,30 @@ class Vm{
                     }
                 }
             } catch (VxExit q) {
+                nFltR[q.reason & 63]++;
+                if (q.reason == 48 && vxL2Pre) {
+                    w.eptPend = true; w.eptGpa = q.gpa;
+                    // O driver do L1 so busca as vizinhas ANTES da pagina da falta (mmu.c __direct_pte_prefetch nao fecha a ultima faixa) e o Windows varre para a
+                    // frente: a falta e contada na ultima pagina do grupo de 8 e ele traz as 8. So em RAM comum (fora do 1o MB e do vao 3G-4G); se a pagina de verdade
+                    // faltar de novo no mesmo grupo, vai o endereco verdadeiro. YVM_VTXAD8=0 desliga.
+                    long grp = q.gpa >>> 15;
+                    if (vxAd8 && (c.eptp & 0x40) != 0 && q.gpa >= 0x100000L && (q.gpa < 0xC0000000L || q.gpa >= 0x100000000L) && grp != w.eptGrp) {
+                        long g7 = q.gpa | 0x7000L;
+                        if (g7 != q.gpa && natEpt(c.eptp, g7 & ~0xFFFL) < 0) { q.gpa = g7; nAd8++; }
+                    }
+                    w.eptGrp = grp;
+                }
+                if (q.reason == 0) w.cr8Ask = true;
                 return q;
             } finally {
                 n.running = false;
                 c.natOn = false; c.fpuH = v.h; c.natX = null; c.natW = null;
                 if (fpu) {      // o que o L2 deixou na FPU/SSE passa a valer no L1
-                    try { byte[] g = a.ioc(n.v.h, 0x8c, null, new byte[416]); n.fLast = g; if (!java.util.Arrays.equals(g, n.fIn)) a.ioc(v.h, 0x8d, g, null); } catch (RuntimeException ex) { }
+                    try {
+                        long q9 = System.nanoTime(); byte[] g = a.ioc(n.v.h, 0x8c, null, new byte[416]); n.fLast = g; natIo(7, q9);
+                        if (vxDrOn) w.dr = n.dr = a.ioc(n.v.h, 0xa1, null, new byte[128]);
+                        if (!(vxFxLazy ? fpuSame(g, n.fIn) : java.util.Arrays.equals(g, n.fIn))) { x.fpuK = null; a.ioc(v.h, 0x8d, g, null); if (x.fpuC) x.fpuK = g; }
+                    } catch (RuntimeException ex) { x.fpuK = null; }
                 }
             }
         }
@@ -77729,7 +79901,7 @@ class Vm{
                     if (MSRBP) {
                         if (er == 4) { mbDebug(v, run, u); continue; }
                         // com VTX segue procurando (ate 60 s) enquanto os rdmsr 48x em linha nao aparecerem, mesmo com a rotina ja achada
-                        if ((mbN == 0 || (VTX && vxSite.length == 0 && System.nanoTime() - mbT0 < 60000000000L)) && v.id == 0 && !mbOff) mbScan(v);
+                        if ((mbN == 0 || mbSiteOn()) && v.id == 0 && !mbOff) mbScan(v);
                     }
                     switch (er) {
                         case 2: {   // IO
@@ -79482,7 +81654,9 @@ class Vm{
         netModel = strArg(a, "-net", "virtio"); if (netModel.equals("pv")) netModel = "virtio";
         if (!netModel.equals("virtio") && !netModel.equals("e1000") && !netModel.equals("none")) throw new RuntimeException("-net deve ser pv, e1000 ou none");
         adguard = hasArg(a, "-adguard");
-        boolean two0 = ("ubuntu".equals(profile) || "alpine".equals(profile)) && !"0".equals(System.getenv("YVM_TAPNAT"));
+        // -tap: SEMPRE duas placas, em qualquer perfil ou sem perfil (pedido do usuario, 31/12): a da internet (NAT) primeiro e a do TAP depois.
+        // So com -bridge (que ja da internet) a do NAT continua apenas no -ubuntu e no -alpine. YVM_TAPNAT=0 = sem a do NAT.
+        final boolean two0 = (tn != null || "ubuntu".equals(profile) || "alpine".equals(profile)) && !"0".equals(System.getenv("YVM_TAPNAT"));
         if (adguard && (netModel.equals("none") || ((tn != null || bn != null) && !two0))) throw new RuntimeException("-adguard so vale na rede NAT (sem -tap, sem -bridge e com placa de rede)");
         if (nat != null) { nat.close(); nat = null; }
         if (tap != null) { tap.close(); tap = null; }
@@ -79494,8 +81668,8 @@ class Vm{
             return;
         }
         if (ext) {
-            // Linux: NAT + TAP e/ou bridge, uma placa para cada (YVM_TAPNAT=0 = sem a do NAT). Windows e Android: sem a do NAT
-            boolean two = ("ubuntu".equals(profile) || "alpine".equals(profile)) && !"0".equals(System.getenv("YVM_TAPNAT"));
+            // NAT + TAP e/ou bridge, uma placa para cada
+            final boolean two = two0;
             if (!two && (hasArg(a, "-fwd") || hasArg(a, "-nat-v"))) throw new RuntimeException("-fwd e -nat-v so valem na rede NAT (sem -tap e sem -bridge)");
             if (tn != null) {
                 tap = new Tap(tn, hasArg(a, "-v"));
@@ -79804,7 +81978,10 @@ class Vm{
                     String[] sg = ln.substring(7).trim().split("\\|");
                     int ja = sg.length > 1 ? Integer.parseInt(sg[1]) : 0;
                     java.io.File sf = new java.io.File(sg[0]);
-                    java.util.List<String> nv = sf.isFile() ? java.nio.file.Files.readAllLines(sf.toPath()) : new java.util.ArrayList<>();
+                    java.util.List<String> nv;
+                    // arquivo ocupado por quem esta acrescentando linhas (ou linha pela metade): nao derruba o roteiro, tenta de novo na proxima volta
+                    try { nv = sf.isFile() ? java.nio.file.Files.readAllLines(sf.toPath()) : new java.util.ArrayList<>(); }
+                    catch (java.io.IOException ex) { Thread.sleep(200); fila.add(ln); continue; }
                     boolean fim = false;
                     for (int i = ja; i < nv.size(); i++) { if (nv.get(i).trim().equals("fim")) { fim = true; break; } fila.add(nv.get(i)); }
                     if (nv.size() <= ja) Thread.sleep(200);
@@ -80289,7 +82466,7 @@ class Vm{
                 for (String d : m.containsKey("usa") ? m.get("usa").split("\\|") : m.getOrDefault("disco", "").split(";")) if (!d.isEmpty() && k.equals(diskKey(d))) { hit.add(p); break; }
             } catch (Throwable e) { /* VM que nao responde: segue */ }
         }
-        if (hit.isEmpty()) throw new RuntimeException("nenhuma VM ligada usa o disco " + path + " (nem e um PID; ver: y vm list)");
+        if (hit.isEmpty()) return 0;      // quem chama diz "[yvm] sem uso"
         if (hit.size() > 1) throw new RuntimeException("mais de uma VM usa o disco " + path + ": PIDs " + hit + " (use o PID)");
         return hit.get(0);
     }
@@ -80297,7 +82474,7 @@ class Vm{
     // y vm gui PID / nogui PID   (no lugar do PID vale o caminho de um disco da VM)
     void guiCmd(String cmd, String spid) throws Exception {
         long pid;
-        try { pid = Long.parseLong(spid.trim()); } catch (NumberFormatException e) { pid = pidOfDisk(spid.trim()); }
+        try { pid = Long.parseLong(spid.trim()); } catch (NumberFormatException e) { pid = pidOfDisk(spid.trim()); if (pid == 0) { System.out.println("[yvm] sem uso"); return; } }
         String vis = System.getenv("YVM_VISOR");
         if (cmd.equals("gui") && vis != null && !vis.equals("0")) { telaRun(pid, vis); return; }   // processo aberto pelo telaSpawn
         // gui: na sessao da VM ela mostra a janela dela; em outra sessao a janela abre aqui. VM de versao antiga nao conhece o "tela"
@@ -80574,6 +82751,269 @@ class Vm{
         return false;
     }
 
+    // ================= -test: a maquina que o Vm entrega e plena? =================
+    // Regra (dita pelo usuario em 31/12/2026): pleno = o nivel de dentro recebe exatamente o que o nivel de fora recebe, e tudo que e
+    // anunciado funciona. A lista NAO mora aqui: sai da propria maquina (todo bit de CPUID e de capacidade do VT-x que ela mostra), entao uma
+    // capacidade nova entra sozinha na conta; sem prova escrita em tools/test/pleno.S ela sai SEM PROVA e reprova.
+    // y vm -test [-cpu N] [-timeout S] [-v] [-bruto ARQ (so julga uma saida ja gravada)]
+    final String PLENO_B64 = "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";
+    final String[] PL_1D = {"FPU", "VME", "DE", "PSE", "TSC", "MSR", "PAE", "MCE", "CX8", "APIC", "", "SEP", "MTRR", "PGE", "MCA", "CMOV", "PAT", "PSE36", "PSN", "CLFLUSH", "", "DS", "ACPI", "MMX", "FXSR", "SSE", "SSE2", "SS", "HTT", "TM", "", "PBE"};
+    final String[] PL_1C = {"SSE3", "PCLMUL", "DTES64", "MONITOR", "DS-CPL", "VMX", "SMX", "EST", "TM2", "SSSE3", "CNXT", "SDBG", "FMA", "CX16", "xTPR", "PDCM", "", "PCID", "DCA", "SSE4.1", "SSE4.2", "x2APIC", "MOVBE", "POPCNT", "TSC-DEADLINE", "AES", "XSAVE", "OSXSAVE", "AVX", "F16C", "RDRAND", "HIPERVISOR"};
+    final String[] PL_7B = {"FSGSBASE", "TSC_ADJUST", "SGX", "BMI1", "HLE", "AVX2", "FDP_EXCPTN", "SMEP", "BMI2", "ERMS", "INVPCID", "RTM", "RDT-M", "FPU-CS-DS", "MPX", "RDT-A", "", "", "RDSEED", "ADX", "SMAP", "", "", "CLFLUSHOPT", "CLWB", "PT", "", "", "", "SHA", "", ""};
+    final String[] PL_7C = {"", "", "UMIP", "PKU", "OSPKE", "WAITPKG", "", "CET_SS", "GFNI", "VAES", "VPCLMUL", "", "", "", "", "", "", "", "", "", "", "", "RDPID", "KL", "", "", "", "MOVDIRI", "MOVDIR64B", "", "", "PKS"};
+    final String[] PL_8C = {"LAHF64", "", "", "", "", "LZCNT", "", "", "PREFETCHW", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""};
+    final String[] PL_8D = {"", "", "", "", "", "", "", "", "", "", "", "SYSCALL", "", "", "", "", "", "", "", "", "NX", "", "", "", "", "", "PAGINA-1G", "RDTSCP", "", "LM", "", ""};
+    final String[] PL_CT = {"pinos", "processador", "saida", "entrada", "secundario", "EPT/VPID"};
+    final String[][] PL_CN = {
+        {"INT-EXTERNA", "", "", "NMI", "", "NMI-VIRTUAL", "TEMPORIZADOR", "INT-POSTADA"},
+        {"", "", "JANELA-INT", "TSC-OFFSET", "", "", "", "HLT", "", "INVLPG", "MWAIT", "RDPMC", "RDTSC", "", "", "CR3-LOAD", "CR3-STORE", "", "", "CR8-LOAD", "CR8-STORE", "TPR-SHADOW", "JANELA-NMI", "MOV-DR", "E/S-TUDO", "E/S-MAPA", "", "MTF", "MSR-MAPA", "MONITOR", "PAUSE", "SECUNDARIOS"},
+        {"", "", "GUARDA-DEBUG", "", "", "", "", "", "", "HOST-64", "", "", "PERF-GLOBAL", "", "", "ACK-INT", "", "", "GUARDA-PAT", "CARREGA-PAT", "GUARDA-EFER", "CARREGA-EFER", "GUARDA-TEMPORIZADOR", "BNDCFGS"},
+        {"", "", "CARREGA-DEBUG", "", "", "", "", "", "", "IA-32E", "SMM", "MONITOR-DUPLO", "", "PERF-GLOBAL", "PAT", "EFER", "BNDCFGS"},
+        {"APIC-ACCESS", "EPT", "DESCRITORES", "RDTSCP", "X2APIC", "VPID", "WBINVD", "CONVIDADO-IRRESTRITO", "APIC-REG", "INT-VIRTUAL", "PAUSE-LOOP", "RDRAND", "INVPCID", "VMFUNC", "VMCS-SHADOW", "", "RDSEED", "PML", "VE", "", "XSAVES"},
+        {"SO-EXECUCAO", "", "", "", "", "", "4-NIVEIS", "5-NIVEIS", "UC", "", "", "", "", "", "WB", "", "PAGINA-2M", "PAGINA-1G", "", "", "INVEPT", "ACESSADO/SUJO", "", "", "", "INVEPT-UM", "INVEPT-TUDO", "", "", "", "", "", "INVVPID", "", "", "", "", "", "", "", "INVVPID-ENDERECO", "INVVPID-UM", "INVVPID-TUDO", "INVVPID-GLOBAIS"}};
+    final String[] PL_G = {"CPUID sai para o hipervisor", "VMCALL sai", "INVD sai", "VMREAD no de dentro sai", "falta na EPT com o endereco certo", "CR2 entra", "CR2 volta", "DR7 entra", "DR7 volta",
+        "estado invalido e recusado na entrada", "interrupcao injetada chega", "#PF injetado chega com erro e CR2", "falha tripla sai", "EPT mal configurada sai", "EPT so leitura barra a escrita", "KernelGSbase volta",
+        "XMM entra", "XMM volta", "controle invalido e recusado", "MSR inexistente da #GP no de dentro"};
+    final String[] PL_Q = {"CR4.VMXE ligado se le de volta", "MSR inexistente da #GP"};
+
+    // Criticidade (regra do usuario, 31/12/2026): do que o Vm recebe, o que se leva para o proximo nivel?
+    // 1 = com certeza preciso levar ; 2 = talvez (e tudo que ninguem classificou, inclusive capacidade nova). Os dois reprovam. 3 = dificilmente: so informa, sem prova
+    // Classes pela necessidade do nivel 2 (aprovadas pelo usuario em 31/12/2026). Fontes: o que o AEHD exige para ligar o VT-x (setup_vmcs_config)
+    // e o que o Windows pediu no nivel 2 (v31: controles b699edfa; processador = o que natCpuidTab entrega e com que ele abriu).
+    final java.util.Set<String> PL_CRI1 = new java.util.HashSet<>(java.util.Arrays.asList(("FPU DE PSE TSC MSR PAE MCE CX8 APIC SEP MTRR PGE MCA CMOV PAT CLFLUSH MMX FXSR SSE SSE2 HTT"
+        + " SSE3 VMX SSSE3 CX16 SSE4.1 SSE4.2 POPCNT RDRAND ERMS RDSEED LAHF64 SYSCALL NX LM"
+        + " V:INT-EXTERNA V:NMI V:ACK-INT V:JANELA-INT V:TSC-OFFSET V:HLT V:CR3-LOAD V:CR3-STORE V:CR8-LOAD V:E/S-MAPA V:SECUNDARIOS V:HOST-64 V:IA-32E"
+        + " V:GUARDA-EFER V:CARREGA-EFER V:EFER V:EPT V:VPID V:4-NIVEIS V:WB V:PAGINA-2M V:INVEPT V:INVEPT-UM V:INVEPT-TUDO"
+        + " V:INVVPID V:INVVPID-ENDERECO V:INVVPID-UM V:INVVPID-TUDO V:INVVPID-GLOBAIS"
+        + " G0 G4 G5 G6 G10 G11 G12 G13 G14 G15 G16 G17").split(" ")));
+    final java.util.Set<String> PL_CRI3 = new java.util.HashSet<>(java.util.Arrays.asList(("AVX XSAVE AVX2 FMA F16C VAES VPCLMUL TSC-DEADLINE MONITOR PT"
+        + " DTES64 DS DS-CPL SMX EST TM TM2 ACPI PBE xTPR PDCM SDBG V:MWAIT V:MONITOR V:CR8-STORE V:MSR-MAPA V:RDTSC V:INVLPG V:PAUSE V:E/S-TUDO G1 G2 G3 G9 G18").split(" ")));
+    final String[] PL_CRIT = {"com certeza preciso levar: o nivel 2 exige ou usa", "talvez: o nivel 2 pede, mas abre sem", "dificilmente"};
+    int plCri(String k) { return PL_CRI1.contains(k) ? 1 : PL_CRI3.contains(k) ? 3 : 2; }
+    // o que o Vm RECEBE: o CPUID da maquina onde ele roda (no PC, o do PC; dentro de uma VM, o dela), no formato das linhas da prova, nivel 0
+    String plRecebe() throws Exception {
+        loadNative();
+        long m = nExecAlloc(4096);
+        byte[] code = {0x53, 0x49, (byte) 0x89, (byte) 0xC8, 0x41, (byte) 0x8B, 0, 0x41, (byte) 0x8B, 0x48, 4, 0x0F, (byte) 0xA2, 0x41, (byte) 0x89, 0, 0x41, (byte) 0x89, 0x58, 4, 0x41, (byte) 0x89, 0x48, 8, 0x41, (byte) 0x89, 0x50, 12, 0x5B, (byte) 0xC3};
+        nPoke(m, code, 0, code.length);
+        StringBuilder sb = new StringBuilder();
+        byte[] q = new byte[16];
+        for (int[] l : new int[][]{{1, 0}, {7, 0}, {7, 1}, {0x80000001, 0}, {0x80000007, 0}}) {
+            le(q).putInt(0, l[0]); le(q).putInt(4, l[1]);
+            nPoke(m + 2048, q, 0, 16);
+            nCall(m, m + 2048);
+            nPeek(m + 2048, q, 0, 16);
+            sb.append(String.format("C 0 %X %X %X %X %X %X\n", l[0], l[1], le(q).getInt(0), le(q).getInt(4), le(q).getInt(8), le(q).getInt(12)));
+        }
+        return sb.toString();
+    }
+
+    String plNome(long leaf, long sub, int reg, int bit) {
+        String[] t = leaf == 0x80000007L && reg == 3 && bit == 8 ? null : sub != 0 ? null : leaf == 1 ? (reg == 3 ? PL_1D : reg == 2 ? PL_1C : null) : leaf == 7 ? (reg == 1 ? PL_7B : reg == 2 ? PL_7C : null) : leaf == 0x80000001L ? (reg == 2 ? PL_8C : reg == 3 ? PL_8D : null) : null;
+        return (t != null && !t[bit].isEmpty() ? t[bit] + " " : "") + "[cpuid " + Long.toHexString(leaf) + (sub != 0 ? "." + sub : "") + " " + "e" + "abcd".charAt(reg) + "x bit " + bit + "]";
+    }
+    // registradores de CPUID que sao valor (identificacao, topologia, tamanho, frequencia) e nao lista de recursos: so se compara
+    boolean plValor(long leaf, int reg) {      // (7.1 eax tambem lista recursos novos, que dependem de AVX: fora)
+        if (leaf == 1) return reg < 2;
+        if (leaf == 7) return reg == 0;
+        if (leaf == 0x80000007L) return reg != 3;
+        if (leaf == 0x80000001L) return reg < 2;
+        return true;
+    }
+    void plenoTest(String[] a) throws Exception {
+        String log, why = "arquivo";
+        String arq = strArg(a, "-bruto", null);
+        if (arq != null) log = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(arq)), java.nio.charset.StandardCharsets.ISO_8859_1);
+        else {
+            int n = parseIntArg(a, "-cpu", 2);
+            if (n < 2 && accel.equals("aehd")) throw new RuntimeException("-test precisa de 2 CPUs ou mais");
+            byte[] bin;
+            try (java.util.zip.GZIPInputStream z = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(java.util.Base64.getDecoder().decode(PLENO_B64)))) { bin = z.readAllBytes(); }
+            vtxArg = accel.equals("aehd");      // a maquina inteira: com o VT-x
+            System.out.println("[yvm] -test: conferindo a maquina que o Vm entrega...");
+            final java.io.PrintStream so = System.out;
+            if (!hasArg(a, "-v")) System.setOut(new java.io.PrintStream(java.io.OutputStream.nullOutputStream()));      // as linhas brutas da prova so com -v
+            // prova que trava (ou derruba a maquina) nao esconde as outras: marca (linha X) e liga de novo a partir da seguinte
+            StringBuilder all = new StringBuilder();
+            long fim = System.nanoTime() + parseIntArg(a, "-timeout", 60) * 1000000000L;
+            int pula = 0;
+            try {
+                while (true) {
+                    le(bin).putInt(4, pula);
+                    String l;
+                    try (Pc pc = new Pc(n, 256L * MiB, hasArg(a, "-v"))) {
+                        pc.startRaw(bin, 0x7c00);
+                        Thread w = new Thread(() -> {
+                            int len = 0;
+                            long t = System.nanoTime();
+                            while (!pc.stopping) {
+                                try { Thread.sleep(50); } catch (InterruptedException e) { return; }
+                                int k = pc.serialLog.length();
+                                if (k != len) { len = k; t = System.nanoTime(); }
+                                else if (System.nanoTime() - t > (len == 0 ? 10 : 3) * 1000000000L) pc.stop("travou");
+                            }
+                        }, "pleno");
+                        w.setDaemon(true);
+                        w.start();
+                        why = pc.runAll((int) Math.max(1, (fim - System.nanoTime()) / 1000000000L));
+                        l = pc.serialLog.toString();
+                    }
+                    all.append(l).append('\n');
+                    if (l.contains("\nfim") || l.contains("\nsemvmx")) break;
+                    int i = l.lastIndexOf("\nT ");
+                    if (i < 0 || l.indexOf('\n', i + 1) < 0) break;
+                    String[] x = l.substring(i + 1, l.indexOf('\n', i + 1)).trim().split(" +");
+                    boolean tempo = System.nanoTime() > fim;
+                    if (!tempo) { String xl = "X " + x[2] + " " + why.replace(' ', '_') + "\n"; all.append(xl); if (hasArg(a, "-v")) so.print(xl); }
+                    if (tempo) { why = "acabou o tempo"; break; }
+                    pula = Integer.parseInt(x[1], 16) + 1;
+                }
+                log = all.toString();            } finally { System.setOut(so); }
+        }
+        if (!("\n" + log).contains("\nC 0 ")) { String r0 = plRecebe(); if (hasArg(a, "-v")) System.out.print(r0); log = r0 + log; }
+        boolean ok = plenoJulga(log, why);
+        System.out.flush();
+        if (!ok) System.exit(1);
+    }
+    boolean plenoJulga(String log, String why) {
+        java.util.TreeMap<String, long[]> c0 = new java.util.TreeMap<>(), c1 = new java.util.TreeMap<>(), c2 = new java.util.TreeMap<>();
+        java.util.HashMap<Long, Integer> f1 = new java.util.HashMap<>(), f2 = new java.util.HashMap<>(), p = new java.util.HashMap<>();     // 1 = passou em todas, 0 = falhou em alguma
+        java.util.HashMap<Long, String> pd = new java.util.HashMap<>();
+        java.util.HashMap<Integer, Long> m = new java.util.HashMap<>();
+        java.util.HashMap<Integer, Boolean> q = new java.util.HashMap<>();
+        boolean fim = false, semvmx = false;
+        for (String ln : log.split("\n")) {
+            String[] w = ln.trim().split(" +");
+            try {
+                if (w[0].equals("C") && w.length == 8) { long[] r = new long[6]; for (int i = 0; i < 6; i++) r[i] = Long.parseUnsignedLong(w[2 + i], 16); (w[1].equals("0") ? c0 : w[1].equals("1") ? c1 : c2).put(String.format("%08x.%x", r[0], r[1]), r); }
+                else if (w[0].equals("F") && w.length == 5) (w[1].equals("1") ? f1 : f2).merge(Long.parseUnsignedLong(w[2], 16), w[3].equals("1") ? 1 : 0, Math::min);
+                else if (w[0].equals("M") && w.length == 3) m.put(Integer.parseInt(w[1], 16), Long.parseUnsignedLong(w[2], 16));
+                else if (w[0].equals("Q") && w.length == 3) q.put(Integer.parseInt(w[1], 16), w[2].equals("1"));
+                else if (w[0].equals("P") && w.length == 7) {
+                    long id = Long.parseUnsignedLong(w[1], 16);
+                    long[] v = new long[5];
+                    for (int i = 0; i < 5; i++) v[i] = Long.parseUnsignedLong(w[2 + i], 16);
+                    boolean certo = v[0] == v[1] && (v[3] == -1 || v[2] == v[3]) && v[4] == 1;
+                    if (certo) p.merge(id, 1, Math::min);
+                    else {
+                        p.put(id, 0);
+                        pd.merge(id, v[0] == 0x100 && v[1] != 0x100 ? "nao saiu" : v[0] == 0x101 ? "deu excecao la dentro" : v[0] == 0x102 ? "valor errado la dentro" : v[0] == v[1] && v[4] != 1 ? "valor nao voltou" : "veio " + Long.toHexString(v[0]) + "/" + Long.toHexString(v[2]) + ", certo " + Long.toHexString(v[1]) + (v[3] == -1 ? "" : "/" + Long.toHexString(v[3])), (x, y) -> x + "; " + y);
+                    }
+                }
+                else if (w[0].equals("X")) { long id = Long.parseUnsignedLong(w[1], 16); p.put(id, 0); pd.merge(id, "nao respondeu (" + (w.length > 2 ? w[2] : "") + ")", (x, y) -> x + "; " + y); }
+                else if (w[0].equals("fim")) fim = true;
+                else if (w[0].equals("semvmx")) semvmx = true;
+            } catch (NumberFormatException e) { }
+        }
+        final String NE = "NAO ENTREGUE: ", FA = "NAO FUNCIONA: ", SP = "SEM PROVA: ";
+        java.util.List<java.util.TreeSet<String>> out = new java.util.ArrayList<>();
+        for (int i = 0; i < 3; i++) out.add(new java.util.TreeSet<>());
+        int[] ok = new int[3];
+        int seg = 0;
+        // ---- processador: recebido (nivel 0 = onde o Vm roda) x entregue (a maquina criada)
+        java.util.TreeSet<String> ks = new java.util.TreeSet<>(c1.keySet());
+        ks.addAll(c0.keySet());
+        for (String key : ks) {
+            long[] r0 = c0.get(key), r = c1.get(key), d = c2.get(key), q0 = r0 != null ? r0 : r;
+            long leaf = q0[0], sub = q0[1];
+            for (int g = 0; g < 4; g++) {
+                if (plValor(leaf, g)) continue;      // identificacao, topologia, tamanhos: cada maquina tem os seus
+                for (int b = 0; b < 32; b++) {
+                    if (leaf == 1 && g == 2 && b == 27 || leaf == 7 && g == 2 && b == 4) continue;      // OSXSAVE / OSPKE: espelho do CR4
+                    boolean a0 = r0 != null && (r0[2 + g] >> b & 1) != 0, a1 = r != null && (r[2 + g] >> b & 1) != 0;
+                    if (!a0 && !a1) continue;
+                    String nm = leaf == 0x80000007L && g == 3 && b == 8 ? "INVARIANT-TSC [cpuid 80000007 edx bit 8]" : plNome(leaf, sub, g, b);
+                    String k = nm.substring(0, nm.indexOf('[')).trim();
+                    int cr = plCri(k) - 1;
+                    if (cr == 2) { out.get(2).add((a1 ? "ANUNCIADO: " : NE) + nm); continue; }
+                    if (!a1) { out.get(cr).add(NE + nm); continue; }
+                    if (!a0) { if (!k.equals("HIPERVISOR")) out.get(cr).add(FA + nm + ": anunciado sem ter sido recebido"); continue; }
+                    if (d != null && (d[2 + g] >> b & 1) == 0) seg++;
+                    Integer t = f1.get(leaf << 16 | g << 8 | b);
+                    if (leaf == 1 && g == 2 && b == 5) { if (m.isEmpty()) out.get(cr).add(FA + nm); else ok[cr]++; }      // provado pelos itens de VT-x
+                    else if (t == null) out.get(cr).add(SP + nm);
+                    else if (t == 0) out.get(cr).add(FA + nm + ": anunciado");
+                    else ok[cr]++;
+                }
+            }
+        }
+        // ---- controles do VT-x que a maquina anuncia (e que se pode ligar ou nao)
+        if (!m.isEmpty()) {
+            int[] ms = {0x48D, 0x48E, 0x48F, 0x490, 0x48B};
+            for (int k = 0; k < 6; k++) {
+                long cap = k < 5 ? m.getOrDefault(ms[k], 0L) : m.getOrDefault(0x48C, 0L);
+                long op = k < 5 ? cap >>> 32 & ~cap & 0xFFFFFFFFL : cap;
+                for (int b = 0; b < 64; b++) {
+                    if ((op >>> b & 1) == 0) continue;
+                    String n0 = b < PL_CN[k].length && !PL_CN[k][b].isEmpty() ? PL_CN[k][b] : "bit " + b;
+                    String nm = "VT-x " + PL_CT[k] + " " + n0;
+                    int cr = plCri("V:" + n0) - 1;
+                    if (cr == 2) { out.get(2).add("ANUNCIADO: " + nm); continue; }
+                    Integer t = p.get((long) (b << 8 | k));
+                    if (t == null) out.get(cr).add(SP + nm);
+                    else if (t == 1) ok[cr]++;
+                    else out.get(cr).add(FA + nm + ": " + pd.getOrDefault((long) (b << 8 | k), "a instrucao falhou"));
+                }
+            }
+            for (int i = 0; i < PL_G.length; i++) {
+                int cr = plCri("G" + i) - 1;
+                if (cr == 2) { out.get(2).add("NAO CONFERIDO: VT-x: " + PL_G[i]); continue; }
+                Integer t = p.get((long) (i << 8 | 0xF0));
+                if (t == null) out.get(cr).add(SP + "VT-x: " + PL_G[i] + " (a prova nao chegou a rodar)");
+                else if (t == 1) ok[cr]++;
+                else out.get(cr).add(FA + "VT-x: " + PL_G[i] + ": " + pd.get((long) (i << 8 | 0xF0)));
+            }
+        }
+        for (int i = 0; i < PL_Q.length; i++) {
+            int cr = plCri("Q" + i) - 1;
+            Boolean t = q.get(i);
+            if (t == null) { if (i != 0 || !semvmx) out.get(cr).add(SP + PL_Q[i] + " (a prova nao chegou a rodar)"); }
+            else if (t) ok[cr]++;
+            else out.get(cr).add(FA + PL_Q[i]);
+        }
+        if (semvmx) out.get(0).add(NE + "VT-x: a maquina criada nao tem; nao ha como haver outro nivel");
+        else if (!fim) out.get(0).add(FA + "a prova nao chegou ao fim (parada: " + why + ")");
+        for (int i = 0; i < 3; i++) {
+            System.out.println("\nCRI" + (i + 1) + " (" + PL_CRIT[i] + "): " + (i == 2 ? "so informacao, " + out.get(i).size() + " itens" : ok[i] + " certos, " + out.get(i).size() + " pendentes"));
+            for (String x : out.get(i)) System.out.println("  " + x);
+        }
+        int ruim = out.get(0).size() + out.get(1).size();
+        System.out.println("\nPLENO: " + (ruim == 0 ? "SIM" : "NAO") + " (pendentes: cri1 " + out.get(0).size() + ", cri2 " + out.get(1).size() + ")");
+        if (seg != 0) System.out.println("(proximo passo, fora desta conta: " + seg + " recursos desta maquina nao passam por dentro do VT-x dela)");
+        System.out.println("(nao conferidos: o VT-x que o Vm recebe, que o Windows nao deixa ler; disco, rede, som, video, 3D e os outros dispositivos)");
+        return ruim == 0;
+    }
     // pcTest <bin> [-cpu N] [-ram X] [-timeout S] [-v]
     void pcTest(String[] a) throws Exception {
         if (a.length < 2) throw new RuntimeException("uso: y vm pcTest <pc.bin> [-cpu N] [-ram X] [-timeout S] [-v]");
@@ -81947,9 +84387,15 @@ class Vm{
             void start() {
                 Thread t = new Thread(() -> {
                     try {
-                        java.net.Socket s = new java.net.Socket();
-                        s.connect(new java.net.InetSocketAddress(target(dip), dport), 5000);
-                        s.setTcpNoDelay(true);
+                        java.net.Socket s;
+                        if (dip == GW && dport == GLPORT && !no3D && !"0".equals(System.getenv("YVM_GLFAR"))) {      // um Vm dentro do convidado pede 3D (ver GlOps)
+                            s = new GlSock(false);
+                            System.err.println("[vgpu] 3D em cadeia: um Vm dentro desta VM vai desenhar pela placa daqui");
+                        } else {
+                            s = new java.net.Socket();
+                            s.connect(new java.net.InetSocketAddress(target(dip), dport), 5000);
+                            s.setTcpNoDelay(true);
+                        }
                         log("tcp conectado " + key);
                         synchronized (this) {
                             if (state == 5) { s.close(); return; }
@@ -83539,7 +85985,7 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
             case "aehd.sys": return "03e0f9fa171608f25c05c7df9bc8ab717b02f037630efa10ff53113f88afe468";
             case "aehd.inf": return "7d0162ace31044dfd0a0a9866564f831cf8e041d9f6d7f0379cfc5cfd3c9c570";
             case "aehd.cat": return "a5ca8f88fab638c56373686471a096aa431d6842bef66b5baff5e5afd30a658c";
-            case "yvm.dll": return "ad18e9bbd4318fa689b33bec8d98e0b747528ee97b1c2cde2a7cd2887fba218d";
+            case "yvm.dll": return "bccbb24c34efd9596cdc5f0fab1bfbd86f228459a48e6863e0b496b22ff8f8f3";
             case "ovmf-code.fd": return "ff08218269c64d2a8868190cf414e2ffe3e096b3ef10e05d6185a0e9160c28c0";
             case "ovmf-vars.fd": return "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e";
             case "smbios-tables.bin": return "d98eb4dbae0c262a50ed9140bf583f569af00be8ef74b87f505fb77ed677f191";
@@ -83672,22 +86118,22 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
         StringBuilder sb = new StringBuilder();
         switch (n) {
             case "yvm.dll":
-                sb.append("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");
-                sb.append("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");
-                sb.append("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");
-                sb.append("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");
-                sb.append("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");
-                sb.append("d21TZXRXaW5kb3dBdHRyaWJ1dGUAAAAAUwBZAFMAVABFAE0AXABDAHUAcgByAGUAbgB0AEMAbwBuAHQAcgBvAGwAUwBlAHQAXABDAG8AbgB0AHIAbwBsAFwAQwBsAGEAcwBzAFwAewA0AEQAMwA2AEUAOQA3ADIALQBFADMAMgA1AC0AMQAxAEMARQAtAEIARgBDADEALQAwADgAMAAwADIAQgBFADEAMAAzADEAOAB9AAAAQwBvAG0AcABvAG4AZQBuAHQASQBkAAAAdABhAHAAMAA5ADAAMQAAAAAAAAB0AGEAcABfAG8AdgBwAG4AYwBvAG4AbgBlAGMAdAAAAE4AZQB0AEMAZgBnAEkAbgBzAHQAYQBuAGMAZQBJAGQAAAAAAAAAAABTAFkAUwBUAEUATQBcAEMAdQByAHIAZQBuAHQAQwBvAG4AdAByAG8AbABTAGUAdABcAEMAbwBuAHQAcgBvAGwAXABOAGUAdAB3AG8AcgBrAFwAewA0AEQAMwA2AEUAOQA3ADIALQBFADMAMgA1AC0AMQAxAEMARQAtAEIARgBDADEALQAwADgAMAAwADIAQgBFADEAMAAzADEAOAB9AAAAJQBsAHMAXAAlAGwAcwBcAEMAbwBuAG4AZQBjAHQAaQBvAG4AAABOAGEAbQBlAAAAXABcAC4AXABHAGwAbwBiAGEAbABcACUAbABzAC4AdABhAHAAAAAlAGwAcwAKACUAbABzAAAAAABhIHBsYWNhIG5hbyBlbnRyZWdhIHF1YWRyb3MgRXRoZXJuZXQAaXBobHBhcGkuZGxsAEdldEFkYXB0ZXJzQWRkcmVzc2VzAABUAEEAUAAtAFcAaQBuAGQAbwB3AHMAAAAlcwAlcwoAAFwATgBwAGMAYQBwAFwAdwBwAGMAYQBwAC4AZABsAGwAAABwY2FwX2NyZWF0ZQBwY2FwX3NldF9zbmFwbGVuAHBjYXBfc2V0X3Byb21pc2MAcGNhcF9zZXRfdGltZW91dABwY2FwX3NldF9idWZmZXJfc2l6ZQBwY2FwX3NldF9pbW1lZGlhdGVfbW9kZQBwY2FwX2FjdGl2YXRlAHBjYXBfZGF0YWxpbmsAcGNhcF9nZXRlcnIAcGNhcF9jb21waWxlAHBjYXBfc2V0ZmlsdGVyAHBjYXBfZnJlZWNvZGUAcGNhcF9uZXh0X2V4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");
-                sb.append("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");
-                sb.append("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SLkAAAAAAABUuQAAAAAAAF65AAAAAAAAaLkAAAAAAAAAAAAAAAAAAHK5AAAAAAAAhLkAAAAAAACYuQAAAAAAAKa5AAAAAAAAtrkAAAAAAADSuQAAAAAAAO65AAAAAAAA/rkAAAAAAAASugAAAAAAAAAAAAAAAAAAZgJSZWdDbG9zZUtleQCFAlJlZ0VudW1LZXlFeFcAjAJSZWdHZXRWYWx1ZVcAAJcCUmVnT3BlbktleUV4VwCDAENhbmNlbElvRXgAAJcAQ2xvc2VIYW5kbGUA1QBDcmVhdGVFdmVudFcAANoAQ3JlYXRlRmlsZUEA2wBDcmVhdGVGaWxlTWFwcGluZ0EAAOIAQ3JlYXRlRmlsZVcAPAFEZXZpY2VJb0NvbnRyb2wAzwFGcmVlTGlicmFyeQA9AkdldEN1cnJlbnRQcm9jZXNzAD4CR2V0Q3VycmVudFByb2Nlc3NJZABBAkdldEN1cnJlbnRUaHJlYWQAAI0CR2V0TGFzdEVycm9yAACjAkdldE1vZHVsZUhhbmRsZUEAAMkCR2V0T3ZlcmxhcHBlZFJlc3VsdADfAkdldFByb2NBZGRyZXNzAADgAkdldFByb2Nlc3NBZmZpbml0eU1hc2sAAOYCR2V0UHJvY2Vzc0hlYXAAABMDR2V0U3lzdGVtRGlyZWN0b3J5VwB+A0hlYXBBbGxvYwCEA0hlYXBGcmVlAAD9A0xvYWRMaWJyYXJ5QQAA/wNMb2FkTGlicmFyeUV4VwAAHARNYXBWaWV3T2ZGaWxlAC0ETXVsdGlCeXRlVG9XaWRlQ2hhcgC2BFJlYWRGaWxlAADmBFJlc2V0RXZlbnQAAIUFU2V0VGhyZWFkQWZmaW5pdHlNYXNrAOYFVW5tYXBWaWV3T2ZGaWxlAP4FVmlydHVhbEFsbG9jAAABBlZpcnR1YWxGcmVlAAQGVmlydHVhbFByb3RlY3QAAAYGVmlydHVhbFF1ZXJ5AAAPBldhaXRGb3JTaW5nbGVPYmplY3QAOwZXaWRlQ2hhclRvTXVsdGlCeXRlAE8GV3JpdGVGaWxlAGwGbHN0cmNhdEEAAHUGbHN0cmNweUEAABgAY2FsbG9jAAAZAGZyZWUAABoAbWFsbG9jAABABG1lbWNweQAASgR3Y3NzdHIAACIAX2V4ZWN1dGVfb25leGl0X3RhYmxlADUAX2luaXRpYWxpemVfb25leGl0X3RhYmxlAAA5AF9pbml0dGVybQA6AF9pbml0dGVybV9lAD4AX3JlZ2lzdGVyX29uZXhpdF9mdW5jdGlvbgBXAGFib3J0AAAAX19hY3J0X2lvYl9mdW5jAAMAX19zdGRpb19jb21tb25fdmZwcmludGYADQBfX3N0ZGlvX2NvbW1vbl92c3ByaW50ZgARAF9fc3RkaW9fY29tbW9uX3Zzd3ByaW50ZgAAXwBfd2NzaWNtcAAAZABfd2NzbHdyAKAAbWVtc2V0AAC4AHdjc2NhdAAAHgBDYWxsTmV4dEhvb2tFeAAAugBEaXNwYXRjaE1lc3NhZ2VBAAAIAUVudW1XaW5kb3dzAC4BR2V0Q2xhc3NOYW1lQQDvAUdldFdpbmRv");
-                sb.append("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");
+                sb.append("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");
+                sb.append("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");
+                sb.append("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");
+                sb.append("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");
+                sb.append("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");
+                sb.append("/yU6bQgAkJD/JSptCACQkP8lGm0IAJCQ/yUKbQgAkJD/JfpsCACQkP8l6mwIAJCQ/yXabAgAkJD/JcpsCACQkP8lumwIAJCQ/yWqbAgAkJD/JZpsCACQkP8limwIAJCQDx+EAAAAAAD/JWpsCACQkP8lWmwIAJCQ/yVKbAgAkJD/JTpsCACQkP8lwm4IAJCQ/yWybggAkJD/JaJuCACQkP8lkm4IAJCQ/yWCbggAkJD/JXJuCACQkP8lYm4IAJCQ/yVSbggAkJD/JUJuCACQkA8fhAAAAAAA6VvL//+QkJCQkJCQkJCQkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGzN4gIAAAAAAAAAAAAAAIBEzeICAAAAAAAAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAGtlcm5lbGJhc2UuZGxsAFZpcnR1YWxBbGxvYzIATWFwVmlld09mRmlsZTMAVW5tYXBWaWV3T2ZGaWxlMgBTdW5Bd3QAeXZtdmsuZGxsAE1hcFZpZXdPZkZpbGUAVW5tYXBWaWV3T2ZGaWxlAGtlcm5lbDMyLmRsbABHZXRTeXN0ZW1DcHVTZXRJbmZvcm1hdGlvbgBkd21hcGkuZGxsAER3bVNldFdpbmRvd0F0dHJpYnV0ZQAAAABTAFkAUwBUAEUATQBcAEMAdQByAHIAZQBuAHQAQwBvAG4AdAByAG8AbABTAGUAdABcAEMAbwBuAHQAcgBvAGwAXABDAGwAYQBzAHMAXAB7ADQARAAzADYARQA5ADcAMgAtAEUAMwAyADUALQAxADEAQwBFAC0AQgBGAEMAMQAtADAAOAAwADAAMgBCAEUAMQAwADMAMQA4AH0AAABDAG8AbQBwAG8AbgBlAG4AdABJAGQAAAB0AGEAcAAwADkAMAAxAAAAAAAAAHQAYQBwAF8AbwB2AHAAbgBjAG8AbgBuAGUAYwB0AAAATgBlAHQAQwBmAGcASQBuAHMAdABhAG4AYwBlAEkAZAAAAAAAAAAAAFMAWQBTAFQARQBNAFwAQwB1AHIAcgBlAG4AdABDAG8AbgB0AHIAbwBsAFMAZQB0AFwAQwBvAG4AdAByAG8AbABcAE4AZQB0AHcAbwByAGsAXAB7ADQARAAzADYARQA5ADcAMgAtAEUAMwAyADUALQAxADEAQwBFAC0AQgBGAEMAMQAtADAAOAAwADAAMgBCAEUAMQAwADMAMQA4AH0AAAAlAGwAcwBcACUAbABzAFwAQwBvAG4AbgBlAGMAdABpAG8AbgAAAE4AYQBtAGUAAABcAFwALgBcAEcAbABvAGIAYQBsAFwAJQBsAHMALgB0AGEAcAAAACUAbABzAAoAJQBsAHMAAAAAAGEgcGxhY2EgbmFvIGVudHJlZ2EgcXVhZHJvcyBFdGhlcm5ldABpcGhscGFwaS5kbGwAR2V0QWRhcHRlcnNBZGRyZXNzZXMAAFQAQQBQAC0AVwBpAG4AZABvAHcAcwAAACVzACVzCgAAXABOAHAAYwBhAHAAXAB3AHAAYwBhAHAALgBkAGwAbAAAAHBjYXBfY3JlYXRlAHBjYXBfc2V0X3NuYXBsZW4AcGNhcF9zZXRfcHJvbWlzYwBwY2FwX3NldF90aW1lb3V0AHBjYXBfc2V0X2J1ZmZlcl9zaXplAHBjYXBfc2V0X2ltbWVkaWF0ZV9tb2RlAHBjYXBfYWN0aXZhdGUAcGNhcF9kYXRhbGluawBwY2FwX2dldGVycgBwY2FwX2NvbXBpbGUAcGNhcF9zZXRmaWx0ZXIAcGNhcF9mcmVlY29kZQBwY2FwX25leHRfZXgAcGNhcF9zZW5kcGFja2V0AHBjYXBfY2xvc2UAcGNhcF9zZW5kcXVldWVfYWxsb2MAcGNhcF9zZW5kcXVldWVfZGVzdHJveQBwY2FwX3NlbmRxdWV1ZV9xdWV1ZQBwY2FwX3NlbmRxdWV1ZV90cmFuc21pdABcRGV2aWNlXE5QRl8lcwAlcyAoJWQpAHl2bWdsLmRsbABKYXZhX1l2bV8AZ2xJbml0ACgpSQBnbEVycm9yACgpTGphdmEvbGFuZy9TdHJpbmc7AGdsSW5mbwBnbENsb3NlACgpVgBnbENhcEluZm8AKElbSSlWAGdsQ2FwcwAoSUlbQilWAGdsUmVzQ3JlYXRlAChbSSlJAGdsUmVzVW5yZWYAKEkpVgBnbEF0dGFjaAAoSVtKSSlJAGdsRGV0YWNoAGdsQ3R4Q3JlYXRlAChJW0JJKUkAZ2xDdHhEZXN0cm95AGdsQ3R4UmVzAChJSVopVgBnbFN1Ym1pdAAoSVtCSUkpSQBnbFhmZXIAKElbSUopSQBnbFJlYWRTY2FuAChJW0lJSSlJAGdsUmVzZXQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADkZM3iAgAAAOtkzeICAAAA72TN4gIAAAD3ZM3iAgAAAAxlzeICAAAA92TN4gIAAAATZc3iAgAAABtlzeICAAAAH2XN4gIAAAApZc3iAgAAADBlzeICAAAAN2XN4gIAAAA/Zc3iAgAAAEtlzeICAAAAUWXN4gIAAABcZc3iAgAAAGFlzeICAAAAamXN4gIAAAByZc3iAgAAAFxlzeICAAAAe2XN4gIAAACHZc3iAgAAAI9lzeICAAAAXGXN4gIAAACcZc3iAgAAAKVlzeICAAAArGXN4gIAAAC1Zc3iAgAAAL5lzeICAAAAxWXN4gIAAADNZc3iAgAAANhlzeICAAAA4WXN4gIAAAAbZc3iAgAAAAAAAAAAAAAAAAAAAAAAAABNaW5ndy13NjQgcnVudGltZSBmYWlsdXJlOgoAAAAAAEFkZHJlc3MgJXAgaGFzIG5vIGltYWdlLXNlY3Rpb24AICBWaXJ0dWFsUXVlcnkgZmFpbGVkIGZvciAlZCBieXRlcyBhdCBhZGRyZXNzICVwAAAAAAAAAAAgIFZpcnR1YWxQcm90ZWN0IGZhaWxlZCB3aXRoIGNvZGUgMHgleAAAICBVbmtub3duIHBzZXVkbyByZWxvY2F0aW9uIHByb3RvY29sIHZlcnNpb24gJWQuCgAAAAAAAAAgIFVua25vd24gcHNldWRvIHJlbG9jYXRpb24gYml0IHNpemUgJWQuCgAAAAAAAAAlZCBiaXQgcHNldWRvIHJlbG9jYXRpb24gYXQgJXAgb3V0IG9mIHJh");
+                sb.append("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");
+                sb.append("AQUCAAUyATABBgMABsICMAFgAAABGwwAG2ggABMBQwAMMAtgCnAJUAjABtAE4ALwAQQBAARCAAABBgMABkICMAFgAAABBgMABmICMAFgAAABBgMABqICMAFgAAABEwlFEwMOcgowCWAIcAfABdAD4AFQAAABAAAAAQAAAAEAAAABCAUACIIEMANgAnABUAAAAQgFAAiCBDADYAJwAVAAAAEHBAAHcgMwAmABcAEHBAAHUgMwAmABcAEAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANbjNmsAAAAAkKEIAAEAAAAkAAAAJAAAACigCAC4oAgASKEIAOAdAABAOgAAgDYAAOAuAABQNwAA8DcAAIA4AAAgJgAAwBsAAAAkAAAAJgAAAB4AAJA7AAAwJgAA8BsAAGAjAABgIAAAQB8AAOAeAAAAIAAAMBsAALAjAADgIwAAgCMAAFAmAAAgHgAAoCIAAKAeAABwHgAAYC4AANAmAADAKwAAEC0AAKAgAAAwIgAAgDoAAJihCACnoQgAuKEIAMqhCADaoQgA6qEIAPuhCAANoggAG6IIACqiCAA7oggATqIIAFyiCABsoggAfKIIAIuiCACcoggAraIIAL2iCADRoggA46IIAPGiCAD/oggADKMIABqjCAApowgAPKMIAEyjCABdowgAbqMIAICjCACRowgAoqMIALSjCADEowgA06MIAAAAAQACAAMABAAFAAYABwAIAAkACgALAAwADQAOAA8AEAARABIAEwAUABUAFgAXABgAGQAaABsAHAAdAB4AHwAgACEAIgAjAHl2bS5kbGwASmF2YV9WbV9uQWxsb2MASmF2YV9WbV9uQnJDbG9zZQBKYXZhX1ZtX25CckZpbHRlcgBKYXZhX1ZtX25Cck9wZW4ASmF2YV9WbV9uQnJSZWFkAEphdmFfVm1fbkJyV3JpdGUASmF2YV9WbV9uQnJXcml0ZU4ASmF2YV9WbV9uQ2FsbABKYXZhX1ZtX25DbG9zZQBKYXZhX1ZtX25DcHVTZXRzAEphdmFfVm1fbkV4ZWNBbGxvYwBKYXZhX1ZtX25GcmVlAEphdmFfVm1fbkdsQmluZABKYXZhX1ZtX25IZWxwZXIASmF2YV9WbV9uSW9jdGwASmF2YV9WbV9uTWlyRnJlZQBKYXZhX1ZtX25NaXJKb2luAEphdmFfVm1fbk1pck1hcABKYXZhX1ZtX25NaXJSZXNlcnZlAEphdmFfVm1fbk1pclVubWFwAEphdmFfVm1fbk9wZW4ASmF2YV9WbV9uUGVlawBKYXZhX1ZtX25QaW4ASmF2YV9WbV9uUG9rZQBKYXZhX1ZtX25Sb3VuZABKYXZhX1ZtX25TZWNDcmVhdGUASmF2YV9WbV9uU2VjRHVwAEphdmFfVm1fblNlY0ZyZWUASmF2YV9WbV9uU2VjVmlldwBKYXZhX1ZtX25UYXBDbG9zZQBKYXZhX1ZtX25UYXBPcGVuAEphdmFfVm1fblRhcFJlYWQASmF2YV9WbV9uVGFwV3JpdGUASmF2YV9WbV9uVmtIb29rAEphdmFfVm1fblZrU2VjAEphdmFfVm1fbldpbktleQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALiwCAAAAAAAAAAAADi7CABYswgA4LAIAAAAAAAAAAAA9LsIAICzCABAsggAAAAAAAAAAAAQvAgA4LQIAGCyCAAAAAAAAAAAADi8CAAAtQgAeLIIAAAAAAAAAAAAdLwIABi1CACwsggAAAAAAAAAAACovAgAULUIANiyCAAAAAAAAAAAANy8CAB4tQgACLMIAAAAAAAAAAAAJL0IAKi1CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD4tQgAAAAAAAa2CAAAAAAAFrYIAAAAAAAmtggAAAAAAAAAAAAAAAAANrYIAAAAAABQtggAAAAAAGi2CAAAAAAAdrYIAAAAAACEtggAAAAAAJS2CAAAAAAAorYIAAAAAAC4tggAAAAAAMa2CAAAAAAA2LYIAAAAAADqtggAAAAAAPi2CAAAAAAADLcIAAAAAAAitwgAAAAAADa3CAAAAAAARrcIAAAAAABatwgAAAAAAHC3CAAAAAAAgrcIAAAAAACctwgAAAAAAK63CAAAAAAAxLcIAAAAAADQtwgAAAAAANy3CAAAAAAA7LcIAAAAAAD+twgAAAAAAA64CAAAAAAAJLgIAAAAAAAyuAgAAAAAAD64CAAAAAAAWLgIAAAAAABwuAgAAAAAAH64CAAAAAAAlrgIAAAAAACouAgAAAAAALi4CAAAAAAAxrgIAAAAAADYuAgAAAAAAOi4CAAAAAAA/rgIAAAAAAAUuQgAAAAAACC5CAAAAAAALLkIAAAAAAAAAAAAAAAAADi5CAAAAAAAQrkIAAAAAABKuQgAAAAAAAAAAAAAAAAAVLkIAAAAAABeuQgAAAAAAAAAAAAAAAAAaLkIAAAAAACAuQgAAAAAAJy5CAAAAAAAqLkIAAAAAAC2uQgAAAAAANK5CAAAAAAAAAAAAAAAAADauQgAAAAAAOy5CAAAAAAABroIAAAAAAAguggAAAAAAAAAAAAAAAAAPLoIAAAAAABIuggAAAAAAFK6CAAAAAAAXLoIAAAAAABmuggAAAAAAAAAAAAAAAAAcLoIAAAAAACCuggAAAAAAJa6CAAAAAAApLoIAAAAAAC0uggAAAAAANC6CAAAAAAA7LoIAAAAAAD8uggAAAAAABC7CAAAAAAAAAAAAAAAAAD4tQgAAAAAAAa2CAAAAAAAFrYIAAAAAAAmtggAAAAAAAAAAAAAAAAANrYIAAAAAABQtggAAAAAAGi2CAAAAAAAdrYIAAAAAACEtggAAAAAAJS2CAAAAAAAorYIAAAAAAC4tggAAAAAAMa2CAAAAAAA2LYIAAAAAADqtggAAAAAAPi2CAAAAAAADLcIAAAAAAAitwgAAAAAADa3CAAAAAAARrcIAAAAAABatwgAAAAAAHC3CAAAAAAAgrcIAAAAAACctwgAAAAAAK63CAAAAAAAxLcIAAAAAADQtwgAAAAAANy3CAAAAAAA7LcIAAAAAAD+twgAAAAAAA64CAAAAAAAJLgIAAAAAAAyuAgAAAAAAD64CAAAAAAAWLgIAAAAAABwuAgAAAAAAH64CAAAAAAAlrgIAAAAAACouAgAAAAAALi4CAAAAAAAxrgIAAAAAADYuAgAAAAAAOi4CAAAAAAA/rgIAAAAAAAUuQgAAAAAACC5CAAAAAAALLkIAAAAAAAAAAAAAAAAADi5CAAAAAAAQrkIAAAAAABKuQgAAAAAAAAAAAAAAAAAVLkIAAAAAABeuQgAAAAAAAAAAAAAAAAAaLkIAAAAAACAuQgAAAAAAJy5CAAAAAAAqLkIAAAAAAC2uQgAAAAAANK5CAAAAAAAAAAAAAAAAADauQgAAAAAAOy5CAAAAAAABroIAAAAAAAguggAAAAAAAAAAAAAAAAAPLoIAAAAAABIuggAAAAAAFK6CAAAAAAAXLoIAAAAAABmuggAAAAAAAAAAAAAAAAAcLoIAAAAAACCuggAAAAAAJa6CAAAAAAA");
+                sb.append("pLoIAAAAAAC0uggAAAAAANC6CAAAAAAA7LoIAAAAAAD8uggAAAAAABC7CAAAAAAAAAAAAAAAAABmAlJlZ0Nsb3NlS2V5AIUCUmVnRW51bUtleUV4VwCMAlJlZ0dldFZhbHVlVwAAlwJSZWdPcGVuS2V5RXhXAAAAQWNxdWlyZVNSV0xvY2tFeGNsdXNpdmUAAQBBY3F1aXJlU1JXTG9ja1NoYXJlZAAAgwBDYW5jZWxJb0V4AACXAENsb3NlSGFuZGxlANUAQ3JlYXRlRXZlbnRXAADaAENyZWF0ZUZpbGVBANsAQ3JlYXRlRmlsZU1hcHBpbmdBAADiAENyZWF0ZUZpbGVXADwBRGV2aWNlSW9Db250cm9sAEoBRHVwbGljYXRlSGFuZGxlAM8BRnJlZUxpYnJhcnkAPQJHZXRDdXJyZW50UHJvY2VzcwA+AkdldEN1cnJlbnRQcm9jZXNzSWQAQQJHZXRDdXJyZW50VGhyZWFkAACNAkdldExhc3RFcnJvcgAAowJHZXRNb2R1bGVIYW5kbGVBAADJAkdldE92ZXJsYXBwZWRSZXN1bHQA3wJHZXRQcm9jQWRkcmVzcwAA4AJHZXRQcm9jZXNzQWZmaW5pdHlNYXNrAADmAkdldFByb2Nlc3NIZWFwAAATA0dldFN5c3RlbURpcmVjdG9yeVcAfgNIZWFwQWxsb2MAhANIZWFwRnJlZQAA/QNMb2FkTGlicmFyeUEAAP8DTG9hZExpYnJhcnlFeFcAABwETWFwVmlld09mRmlsZQAtBE11bHRpQnl0ZVRvV2lkZUNoYXIATgRPcGVuUHJvY2VzcwC2BFJlYWRGaWxlAADQBFJlbGVhc2VTUldMb2NrRXhjbHVzaXZlANEEUmVsZWFzZVNSV0xvY2tTaGFyZWQAAOYEUmVzZXRFdmVudAAAhQVTZXRUaHJlYWRBZmZpbml0eU1hc2sA5gVVbm1hcFZpZXdPZkZpbGUA/gVWaXJ0dWFsQWxsb2MAAAEGVmlydHVhbEZyZWUABAZWaXJ0dWFsUHJvdGVjdAAABgZWaXJ0dWFsUXVlcnkAAA8GV2FpdEZvclNpbmdsZU9iamVjdAA7BldpZGVDaGFyVG9NdWx0aUJ5dGUATwZXcml0ZUZpbGUAbAZsc3RyY2F0QQAAdQZsc3RyY3B5QQAAGABjYWxsb2MAABkAZnJlZQAAGgBtYWxsb2MAAEAEbWVtY3B5AABKBHdjc3N0cgAAIgBfZXhlY3V0ZV9vbmV4aXRfdGFibGUANQBfaW5pdGlhbGl6ZV9vbmV4aXRfdGFibGUAADkAX2luaXR0ZXJtADoAX2luaXR0ZXJtX2UAPgBfcmVnaXN0ZXJfb25leGl0X2Z1bmN0aW9uAFcAYWJvcnQAAABfX2FjcnRfaW9iX2Z1bmMAAwBfX3N0ZGlvX2NvbW1vbl92ZnByaW50ZgANAF9fc3RkaW9fY29tbW9uX3ZzcHJpbnRmABEAX19zdGRpb19jb21tb25fdnN3cHJpbnRmAABfAF93Y3NpY21wAABkAF93Y3Nsd3IAoABtZW1zZXQAAKMAc3RyY21wAAC4AHdjc2NhdAAAHgBDYWxsTmV4dEhvb2tFeAAAugBEaXNwYXRjaE1lc3NhZ2VBAAAIAUVudW1XaW5kb3dzAC4BR2V0Q2xhc3NOYW1lQQDvAUdldFdpbmRvd1RocmVhZFByb2Nlc3NJZAAAfQJNc2dXYWl0Rm9yTXVsdGlwbGVPYmplY3RzAJQCUGVla01lc3NhZ2VBAABpA1NldFdpbmRvd3NIb29rRXhBAJgDVW5ob29rV2luZG93c0hvb2tFeAAAAACwCAAAsAgAALAIAACwCABBRFZBUEkzMi5kbGwAAAAAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIABSwCAAUsAgAFLAIAEtFUk5FTDMyLmRsbAAAAAAosAgAKLAIACiwCABhcGktbXMtd2luLWNydC1oZWFwLWwxLTEtMC5kbGwAADywCAA8sAgAYXBpLW1zLXdpbi1jcnQtcHJpdmF0ZS1sMS0xLTAuZGxsAAAAULAIAFCwCABQsAgAULAIAFCwCABQsAgAYXBpLW1zLXdpbi1jcnQtcnVudGltZS1sMS0xLTAuZGxsAAAAZLAIAGSwCABksAgAZLAIAGFwaS1tcy13aW4tY3J0LXN0ZGlvLWwxLTEtMC5kbGwAeLAIAHiwCAB4sAgAeLAIAHiwCABhcGktbXMtd2luLWNydC1zdHJpbmctbDEtMS0wLmRsbAAAAACMsAgAjLAIAIywCACMsAgAjLAIAIywCACMsAgAjLAIAIywCABVU0VSMzIuZGxsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAwAAAAAoBCgAGAAAGAAAAAApgimEKYYpiCmKKYwpjimQKZIplCmWKZgpmimcKZ4poCmiKaQppimoKaoprCmuKbApsim0KbYpuCm6KbwpvimAKcIp4CokKigqLCowKjQqOCo8KgAqRisAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
                 break;
         }
         return sb.toString();
     }
     // fontes que nao sao Java (DLL nativa, scripts de build e de teste): y vm fontes PASTA
     String[] srcNames() {
-        return new String[]{"native/yvmjni.c", "native/yvmgl.c", "native/vm_agent_tools.c", "native/vk/yvmvk.c", "native/vk/venus-win.patch", "native/vk/config.h", "native/vk/virgl-version.h", "native/vk/compat/yvm_posix.h", "native/vk/compat/dlfcn.h", "native/vk/compat/virtgpu_drm.h", "native/vk/compat/sys/mman.h", "native/vk/compat/sys/resource.h", "tools/build-native.ps1", "tools/build-gl.ps1", "tools/build-vk.ps1", "tools/build-agent.ps1", "tools/gen-blobs.ps1", "tools/build-test.ps1", "tools/capture.ps1", "tools/capture-extract.ps1", "tools/test/pc.S", "tools/test/dump.S"};
+        return new String[]{"native/yvmjni.c", "native/yvmgl.c", "native/vm_agent_tools.c", "native/vk/yvmvk.c", "native/vk/venus-win.patch", "native/vk/config.h", "native/vk/virgl-version.h", "native/vk/compat/yvm_posix.h", "native/vk/compat/dlfcn.h", "native/vk/compat/virtgpu_drm.h", "native/vk/compat/sys/mman.h", "native/vk/compat/sys/resource.h", "tools/build-native.ps1", "tools/build-gl.ps1", "tools/build-vk.ps1", "tools/build-agent.ps1", "tools/gen-blobs.ps1", "tools/build-test.ps1", "tools/capture.ps1", "tools/capture-extract.ps1", "tools/test/pc.S", "tools/test/dump.S", "tools/test/pleno.S"};
     }
     String srcText(String n) {
         switch (n) {
@@ -83804,6 +86250,98 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 {
                     if (!yvm_mir_init()) return -1;
                     return yvm_uv2(GetCurrentProcess(), (PVOID)(intptr_t)addr, 0x00000002 /* MEM_PRESERVE_PLACEHOLDER */) ? 0 : -(jint)GetLastError();
+                }
+
+                /* junta pedacos vizinhos sem vista da reserva (addr..addr+len tem de cobrir pedacos inteiros). 0 = ok */
+                JNIEXPORT jint JNICALL Java_Vm_nMirJoin(JNIEnv *env, jobject self, jlong addr, jlong len)
+                {
+                    return VirtualFree((LPVOID)(intptr_t)addr, (SIZE_T)len, MEM_RELEASE | 0x00000001 /* MEM_COALESCE_PLACEHOLDERS */) ? 0 : -(jint)GetLastError();
+                }
+
+                /* Vulkan em cadeia (ajudante glserve): a yvmvk.dll fecha a secao de cada memoria logo depois de mapear e so devolve o endereco. O Vm de fora
+                 * precisa da secao para por a mesma memoria no convidado de dentro. As chamadas MapViewOfFile / UnmapViewOfFile DELA (tabela de importacao)
+                 * passam por aqui: guarda uma copia do handle por endereco. */
+                #define YVM_NVS 32768
+                static struct { void *p; HANDLE h; } yvm_vs[YVM_NVS];
+                static SRWLOCK yvm_vsl = SRWLOCK_INIT;
+                static int yvm_vsn, yvm_vsok;
+                static LPVOID WINAPI yvm_hk_map(HANDLE h, DWORD acc, DWORD hi, DWORD lo, SIZE_T len)
+                {
+                    LPVOID p = MapViewOfFile(h, acc, hi, lo, len);
+                    HANDLE d = NULL;
+                    if (p && !hi && !lo && DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                        int i;
+                        AcquireSRWLockExclusive(&yvm_vsl);
+                        for (i = 0; i < yvm_vsn && yvm_vs[i].p; i++);
+                        if (i < YVM_NVS) { yvm_vs[i].p = p; yvm_vs[i].h = d; d = NULL; if (i == yvm_vsn) yvm_vsn++; }
+                        ReleaseSRWLockExclusive(&yvm_vsl);
+                        if (d) CloseHandle(d);
+                    }
+                    return p;
+                }
+                static BOOL WINAPI yvm_hk_unmap(LPCVOID p)
+                {
+                    HANDLE d = NULL;
+                    int i;
+                    if (p) {
+                        AcquireSRWLockExclusive(&yvm_vsl);
+                        for (i = 0; i < yvm_vsn; i++) if (yvm_vs[i].p == p) { d = yvm_vs[i].h; yvm_vs[i].p = NULL; yvm_vs[i].h = NULL; break; }
+                        ReleaseSRWLockExclusive(&yvm_vsl);
+                        if (d) CloseHandle(d);
+                    }
+                    return UnmapViewOfFile(p);
+                }
+                JNIEXPORT jint JNICALL Java_Vm_nVkHook(JNIEnv *env, jobject self)
+                {
+                    unsigned char *m = (unsigned char *)GetModuleHandleA("yvmvk.dll");
+                    IMAGE_NT_HEADERS64 *nt;
+                    IMAGE_IMPORT_DESCRIPTOR *d;
+                    DWORD rva, old;
+                    int n = 0;
+                    if (yvm_vsok) return 0;
+                    if (!m) return -1;
+                    nt = (IMAGE_NT_HEADERS64 *)(m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
+                    rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+                    if (!rva) return -2;
+                    for (d = (IMAGE_IMPORT_DESCRIPTOR *)(m + rva); d->Name; d++) {
+                        IMAGE_THUNK_DATA64 *o = (IMAGE_THUNK_DATA64 *)(m + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk)), *f = (IMAGE_THUNK_DATA64 *)(m + d->FirstThunk);
+                        for (; o->u1.AddressOfData; o++, f++) {
+                            const char *s;
+                            void *hk;
+                            if (o->u1.Ordinal & IMAGE_ORDINAL_FLAG64) continue;
+                            s = (const char *)((IMAGE_IMPORT_BY_NAME *)(m + o->u1.AddressOfData))->Name;
+                            hk = !strcmp(s, "MapViewOfFile") ? (void *)yvm_hk_map : !strcmp(s, "UnmapViewOfFile") ? (void *)yvm_hk_unmap : NULL;
+                            if (!hk) continue;
+                            if (!VirtualProtect(&f->u1.Function, 8, PAGE_READWRITE, &old)) return -3;
+                            f->u1.Function = (ULONGLONG)(intptr_t)hk;
+                            VirtualProtect(&f->u1.Function, 8, old, &old);
+                            n++;
+                        }
+                    }
+                    if (n != 2) return -10 - n;
+                    yvm_vsok = 1;
+                    return 0;
+                }
+                JNIEXPORT jlong JNICALL Java_Vm_nVkSec(JNIEnv *env, jobject self, jlong ptr)
+                {
+                    jlong r = 0;
+                    int i;
+                    AcquireSRWLockShared(&yvm_vsl);
+                    for (i = 0; i < yvm_vsn; i++) if (yvm_vs[i].p == (void *)(intptr_t)ptr) { r = (jlong)(intptr_t)yvm_vs[i].h; break; }
+                    ReleaseSRWLockShared(&yvm_vsl);
+                    return r;
+                }
+                /* copia para este processo a secao h do processo pid (um ajudante que ele abriu): handle (>0) ou -GetLastError() */
+                JNIEXPORT jlong JNICALL Java_Vm_nSecDup(JNIEnv *env, jobject self, jlong pid, jlong h)
+                {
+                    HANDLE p, d = NULL;
+                    jlong r;
+                    if (!h) return -(jlong)ERROR_INVALID_HANDLE;
+                    p = OpenProcess(PROCESS_DUP_HANDLE, FALSE, (DWORD)pid);
+                    if (!p) return -(jlong)GetLastError();
+                    r = DuplicateHandle(p, (HANDLE)(intptr_t)h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS) ? (jlong)(intptr_t)d : -(jlong)GetLastError();
+                    CloseHandle(p);
+                    return r;
                 }
 
                 JNIEXPORT void JNICALL Java_Vm_nMirFree(JNIEnv *env, jobject self, jlong addr)
@@ -88190,6 +90728,1505 @@ volatile boolean sndMute;          // som calado pelo botao da barra (o convidad
                 Copy-Item 'C:\\qemuVhdx\\share\\edk2-x86_64-code.fd' "$bin\\ovmf-code.fd" -Force
                 Copy-Item 'C:\\qemuVhdx\\share\\edk2-i386-vars.fd' "$bin\\ovmf-vars.fd" -Force
                 Get-ChildItem $bin | ForEach-Object { '{0,9}  {1}' -f $_.Length, $_.Name }
+                """;
+            case "tools/test/pleno.S": return """
+                // Programa de prova do "Vm -test": roda sem sistema, direto na maquina criada pelo Vm (carregado em 0x7c00).
+                // Nivel de fora (1): lista CPUID e capacidades do VT-x e prova cada recurso. Depois monta um convidado de dentro (2) com o VT-x da
+                // maquina, repete a MESMA lista e as MESMAS provas la dentro e confere cada controle do VT-x. So escreve fatos; quem julga e o Vm.
+                // Linhas (serial 0x3f8):  C nivel folha sub eax ebx ecx edx | F nivel chave ok excecao | M msr valor | Q n ok |
+                //                         P id veio esperado qual esperado pos | fim
+                // Montar (msys2): gcc -c -x assembler-with-cpp pleno.S -o pleno.o ; objcopy -O binary -j .text pleno.o pleno.bin
+                #define B 0x7c00
+                #define A(x) (x - _start + B)
+                #define V 0x20C000
+                #define REASON (V+0x80)
+                #define QUAL (V+0x88)
+                #define CUR (V+0x90)
+                #define VMP (V+0x98)
+                #define XONP (V+0xA0)
+                #define REV (V+0xA8)
+                #define EXN (V+0xB0)
+                #define LASTV (V+0xB8)
+                #define CR4S (V+0xC0)
+                #define EFERS (V+0xC8)
+                #define FP (V+0xD0)
+                #define CPIN (V+0xD8)
+                #define CPROC (V+0xE0)
+                #define CEXIT (V+0xE8)
+                #define CENTRY (V+0xF0)
+                #define CPROC2 (V+0xF8)
+                #define INVD (V+0x100)
+                #define LVL (V+0x120)
+                #define RES (V+0x128)
+                #define POST (V+0x130)
+                #define PATS (V+0x138)
+                #define LEAF (V+0x140)
+                #define SUB (V+0x148)
+                #define LMAX (V+0x150)
+                #define XS (V+0x160)
+                #define HAVE (V+0x170)
+                #define NST (V+0x178)
+                #define NSP (V+0x180)
+                #define APIC 0xFEE00000
+                #define NINT (V+0x188)
+                #define NNMI (V+0x190)
+                #define BUF 0x20E000
+                #define PATV 0x0007040500070406
+                #define HRSP 0x211000
+                #define GRSP 0x213000
+
+                .text
+                .globl _start
+                _start:
+                .code16
+                    jmp 1f
+                    .balign 4
+                pula: .long 0                       // byte 4: o Vm poe aqui quantas provas da tabela pular (retomada depois de travar)
+                1:  cli
+                    lgdtl A(gdtr)
+                    movl %cr0, %eax
+                    orb $1, %al
+                    movl %eax, %cr0
+                    ljmpl $8, $A(pm32)
+                .code32
+                pm32:
+                    movw $0x10, %ax
+                    movw %ax, %ds
+                    movw %ax, %es
+                    movw %ax, %ss
+                    movw %ax, %fs
+                    movw %ax, %gs
+                    movl $0x7000, %esp
+                    cld
+                    movl $0x200000, %edi
+                    xorl %eax, %eax
+                    movl $0x5000, %ecx
+                    rep stosl
+                    movl $0x400000, %edi            // paginas de VMCS: 128
+                    movl $0x20000, %ecx
+                    rep stosl
+                    movl $0x201003, 0x200000
+                    movl $0x202003, 0x201000
+                    movl $0x202000, %edi            // 1 GiB identidade, paginas de 2 MiB
+                    movl $0x83, %eax
+                    movl $512, %ecx
+                1:  movl %eax, (%edi)
+                    addl $0x200000, %eax
+                    addl $8, %edi
+                    loop 1b
+                    movl %cr4, %eax
+                    orl $0x620, %eax
+                    movl %eax, %cr4
+                    movl $0x200000, %eax
+                    movl %eax, %cr3
+                    movl $0xC0000080, %ecx
+                    rdmsr
+                    orl $0x100, %eax
+                    wrmsr
+                    movl %cr0, %eax
+                    andl $0x9FFFFFF3, %eax          // sem CD/NW/EM/TS
+                    orl $0x80000022, %eax           // PG, NE, MP
+                    movl %eax, %cr0
+                    ljmpl $0x18, $A(lm)
+                .code64
+                .macro say str
+                    jmp 9f
+                8:  .asciz "\\str"
+                9:  movq $(8b - _start + B), %rsi
+                    call puts
+                .endm
+                .macro vmwi enc, imm
+                    movq $\\enc, %rbx
+                    movq $\\imm, %rax
+                    vmwrite %rax, %rbx
+                .endm
+                .macro vmwr enc
+                    movq $\\enc, %rbx
+                    vmwrite %rax, %rbx
+                .endm
+                .macro idt vec, lbl
+                    movl $\\vec, %ecx
+                    movq $(\\lbl - _start + B), %rax
+                    call gate
+                .endm
+                .macro hnd n
+                h\\n: movq $\\n, LASTV
+                    jmp rec
+                .endm
+                .macro trapcr4 bitn                 // liga um bit do CR4 e confere que ficou
+                    movq %cr4, %rax
+                    btsq $\\bitn, %rax
+                    movq %rax, %cr4
+                    movq %cr4, %rax
+                    btq $\\bitn, %rax
+                    jnc nao
+                    ret
+                .endm
+                .macro trapefer bitn
+                    movl $0xC0000080, %ecx
+                    rdmsr
+                    btsl $\\bitn, %eax
+                    wrmsr
+                    rdmsr
+                    btl $\\bitn, %eax
+                    jnc nao
+                    ret
+                .endm
+                .macro lemsr n
+                    movl $\\n, %ecx
+                    rdmsr
+                    ret
+                .endm
+
+                lm: movl $255, %r8d
+                1:  movl %r8d, %ecx
+                    movq $A(hx), %rax
+                    call gate
+                    decl %r8d
+                    jns 1b
+                    idt 0, h0
+                    idt 1, h1
+                    idt 3, h3
+                    idt 6, h6
+                    idt 7, h7
+                    idt 8, h8
+                    idt 10, h10
+                    idt 11, h11
+                    idt 12, h12
+                    idt 13, h13
+                    idt 14, h14
+                    idt 16, h16
+                    idt 17, h17
+                    idt 19, h19
+                    idt 0x30, hirq
+                    idt 0x31, hext
+                    idt 2, hnmi
+                    movl $0xC000009B, %eax           // 4o GiB (APIC), sem cache
+                    movq %rax, 0x201018
+                    lidt A(idtr)
+                    movw $0x20, %ax
+                    ltr %ax
+                    fninit
+                    movl $0x277, %ecx
+                    rdmsr
+                    shlq $32, %rdx
+                    orq %rdx, %rax
+                    movq %rax, PATS
+                    movq $'1', LVL
+                    say "inicio\\n"
+                    cmpl $0, A(pula)
+                    jne 1f
+                    call dump                       // CPUID do nivel de fora
+                    call fbat                       // provas dos recursos no nivel de fora
+                    call fbat
+                1:
+
+                    // --- Q1: MSR que nao existe da #GP
+                    movq $0, RES
+                    movq %rsp, %r14
+                    movq $A(q1x), %r15
+                    movl $0x12345, %ecx
+                    rdmsr
+                    jmp 1f
+                q1x: cmpq $13, LASTV
+                    jne 1f
+                    movq $1, RES
+                1:  movl $1, %ebx
+                    call qline
+
+                    movl $1, %eax                   // tem VT-x?
+                    cpuid
+                    btl $5, %ecx
+                    jnc semvmx
+                    movq %rsp, %r14
+                    movq $A(semvmx), %r15
+                    // capacidades do VT-x
+                    movl $0x480, %r12d
+                1:  movl %r12d, %ecx
+                    rdmsr
+                    shlq $32, %rdx
+                    orq %rdx, %rax
+                    movq %rax, %r13
+                    say "M "
+                    movq %r12, %rax
+                    call hex
+                    movq %r13, %rax
+                    call hex
+                    call nl
+                    incl %r12d
+                    cmpl $0x490, %r12d
+                    jbe 1b
+                    movl $0x480, %ecx
+                    rdmsr
+                    andl $0x7FFFFFFF, %eax
+                    movl %eax, REV
+                    movl $0x48D, %ecx               // base = o que e obrigatorio + o minimo para rodar
+                    rdmsr
+                    movl %eax, CPIN
+                    movl $0x48E, %ecx
+                    rdmsr
+                    orl $0x92000000, %eax           // secundarios, mapa de MSR, mapa de E/S
+                    movl %eax, CPROC
+                    movl $0x48F, %ecx
+                    rdmsr
+                    orl $0x204, %eax                // hospedeiro de 64 bits, guarda DR7
+                    movl %eax, CEXIT
+                    movl $0x490, %ecx
+                    rdmsr
+                    orl $0x204, %eax                // convidado IA-32e, carrega DR7
+                    movl %eax, CENTRY
+                    movl $0x48B, %ecx
+                    rdmsr
+                    andl $0x04101008, %edx          // sem estes o convidado leva #UD em RDTSCP/RDPID, INVPCID, XSAVES e TPAUSE: liga os que houver
+                    orl %edx, %eax
+                    orl $2, %eax                    // EPT
+                    movl %eax, CPROC2
+                    movl $0x3A, %ecx                // IA32_FEATURE_CONTROL: numa maquina de verdade pode vir destravado
+                    rdmsr
+                    btl $0, %eax
+                    jc 1f
+                    orl $5, %eax
+                    wrmsr
+                1:  movq %cr4, %rax
+                    orq $0x2000, %rax
+                    movq %rax, %cr4
+                    movq $0, RES                    // Q0: o CR4 le de volta o VMXE
+                    movq %cr4, %rax
+                    btq $13, %rax
+                    jnc 1f
+                    movq $1, RES
+                1:  xorl %ebx, %ebx
+                    call qline
+                    movl REV, %eax
+                    movl %eax, 0x204000
+                    movq $0x204000, %rax
+                    movq %rax, XONP
+                    vmxon XONP
+                    jbe semvmx
+                    // EPT: 1 GiB identidade, com 3 paginas de 2 MiB especiais
+                    movl $0x206007, 0x205000
+                    movl $0x207007, 0x206000
+                    movl $0x207000, %edi
+                    movl $0xB7, %eax
+                    movl $512, %ecx
+                1:  movq %rax, (%rdi)
+                    addq $0x200000, %rax
+                    addq $8, %rdi
+                    loop 1b
+                    movq $0, 0x207000 + 64*8            // 0x8000000: sem mapa
+                    movq $0x90000B2, %rax
+                    movq %rax, 0x207000 + 72*8          // 0x9000000: configuracao invalida (escrita sem leitura)
+                    movq $0xA0000B5, %rax
+                    movq %rax, 0x207000 + 80*8          // 0xA000000: so leitura
+                    movl $0x210007, 0x208000           // EPT com pagina de 1 GiB: PML4 em 0x208000, PDPT em 0x210000
+                    movl $0xB7, 0x210000
+                    movb $0x20, 0x20902E                // leitura do 175 sai
+                    movb $0x40, 0x20982E                // escrita do 176 sai
+                    movb $0x06, 0x20A010                // portas 0x81 (canal) e 0x82 saem
+
+                    // INVEPT / INVVPID (capacidades do MSR 48C)
+                    movl $0x48C, %ecx
+                    rdmsr
+                    shlq $32, %rdx
+                    orq %rdx, %rax
+                    movq %rax, HAVE
+                    movq $0x20501E, %rax
+                    movq %rax, INVD
+                    movq $0, INVD+8
+                    movl $1, %eax
+                    movl $25, %ebx
+                    call tinvept
+                    movl $2, %eax
+                    movl $26, %ebx
+                    call tinvept
+                    movl $2, %eax
+                    movl $20, %ebx
+                    call tinvept
+                    movq $1, INVD
+                    movq $0x200000, %rax
+                    movq %rax, INVD+8
+                    xorl %eax, %eax
+                    movl $40, %ebx
+                    call tinvvpid
+                    movl $1, %eax
+                    movl $41, %ebx
+                    call tinvvpid
+                    movl $2, %eax
+                    movl $42, %ebx
+                    call tinvvpid
+                    movl $3, %eax
+                    movl $43, %ebx
+                    call tinvvpid
+                    movl $2, %eax
+                    movl $32, %ebx
+                    call tinvvpid
+
+                    // provas pela tabela
+                    movq $0x400000, %rax
+                    movq %rax, VMP
+                    movl A(pula), %eax
+                    imulq $80, %rax, %rax
+                    addq $A(ptab), %rax
+                    movq %rax, CUR
+                ploop:
+                    movq CUR, %rbp
+                    cmpq $-1, (%rbp)
+                    je pfim
+                    movq $0, EXN
+                    movzbl (%rbp), %r8d
+                    movzbl 1(%rbp), %ecx
+                    cmpl $5, %r8d
+                    jae 2f
+                    movl $1, %r9d                   // controle que a maquina nao anuncia: nao ha o que provar
+                    shll %cl, %r9d
+                    movl A(wmsr)(,%r8,4), %ecx
+                    rdmsr
+                    testl %r9d, %edx
+                    jz pnext
+                    jmp 3f
+                2:  xorl %r9d, %r9d
+                3:  say "T "                        // vai comecar esta prova: posicao na tabela e identificacao
+                    movq CUR, %rax
+                    subq $A(ptab), %rax
+                    xorl %edx, %edx
+                    movl $80, %ecx
+                    divq %rcx
+                    call hex
+                    movzwl (%rbp), %eax
+                    call hex
+                    call nl
+                    call newvmcs
+                    jmp golaunch
+                pnext:
+                    addq $80, CUR
+                    jmp ploop
+                pfim:
+                    vmxoff
+                    // Q2: VMREAD de campo que nao existe falha; ja medido na tabela. Fim.
+                    say "fim\\n"
+                    jmp acaba
+                semvmx:
+                    say "semvmx\\n"
+                acaba:
+                    lidt A(idt0)                    // IDT vazia + int3 = falha tripla: o Vm para
+                    int3
+                1:  hlt
+                    jmp 1b
+
+                tinvept:                            // eax = tipo, ebx = bit
+                    btq %rbx, HAVE
+                    jnc 9f
+                    movq %rax, %rcx
+                    movq $0, RES
+                    movq %rsp, %r14
+                    movq $A(1f), %r15
+                    invept INVD, %rcx
+                    jbe 1f
+                    movq $1, RES
+                1:  call capline
+                9:  ret
+                tinvvpid:
+                    btq %rbx, HAVE
+                    jnc 9f
+                    movq %rax, %rcx
+                    movq $0, RES
+                    movq %rsp, %r14
+                    movq $A(1f), %r15
+                    invvpid INVD, %rcx
+                    jbe 1f
+                    movq $1, RES
+                1:  call capline
+                9:  ret
+                capline:                            // prova direta de um bit do 48C: escreve como P
+                    say "P "
+                    movq %rbx, %rax
+                    shlq $8, %rax
+                    orq $5, %rax
+                    call hex
+                    movq RES, %rax
+                    call hex
+                    movq $1, %rax
+                    call hex
+                    xorl %eax, %eax
+                    call hex
+                    movq $-1, %rax
+                    call hex
+                    movq $1, %rax
+                    call hex
+                    call nl
+                    ret
+                qline:
+                    say "Q "
+                    movl %ebx, %eax
+                    call hex
+                    movq RES, %rax
+                    call hex
+                    call nl
+                    ret
+
+                // VMCS nova (pagina propria por prova), com a base e o que a entrada da tabela (rbp) pede. r8 = palavra, r9 = bit
+                newvmcs:
+                    movq VMP, %rdi
+                    movl REV, %eax
+                    movl %eax, (%rdi)
+                    vmclear VMP
+                    vmptrld VMP
+                    movq $A(vtab), %rsi
+                1:  movq (%rsi), %rbx
+                    cmpq $-1, %rbx
+                    je 2f
+                    movq 8(%rsi), %rax
+                    vmwrite %rax, %rbx
+                    addq $16, %rsi
+                    jmp 1b
+                2:  movq %cr0, %rax
+                    vmwr 0x6C00
+                    vmwr 0x6800
+                    movq %cr3, %rax
+                    vmwr 0x6C02
+                    vmwr 0x6802
+                    movq %cr4, %rax
+                    vmwr 0x6C04
+                    vmwr 0x6804
+                    movq 72(%rbp), %r10             // marcas: 1 = sem mapa de E/S, 2 = IF ligado, 4 = NMI virtual, 8 = espera #PF injetado
+                    movl CPIN, %eax
+                    testl $4, %r10d
+                    jz 3f
+                    orl $0x28, %eax
+                3:  testl $32, %r10d
+                    jz 3f
+                    orl $1, %eax
+                3:  cmpl $0, %r8d
+                    jne 4f
+                    orl %r9d, %eax
+                4:  vmwr 0x4000
+                    movl CPROC, %eax
+                    testl $1, %r10d
+                    jz 5f
+                    andl $0xFDFFFFFF, %eax
+                5:  cmpl $1, %r8d
+                    jne 6f
+                    orl %r9d, %eax
+                6:  vmwr 0x4002
+                    movl CEXIT, %eax
+                    cmpl $2, %r8d
+                    jne 7f
+                    orl %r9d, %eax
+                7:  vmwr 0x400C
+                    movl CENTRY, %eax
+                    cmpl $3, %r8d
+                    jne 8f
+                    orl %r9d, %eax
+                8:  vmwr 0x4012
+                    movl CPROC2, %eax
+                    cmpl $4, %r8d
+                    jne 1f
+                    orl %r9d, %eax
+                1:  vmwr 0x401E
+                    movl $2, %eax
+                    testl $2, %r10d
+                    jz 2f
+                    orl $0x200, %eax
+                2:  vmwr 0x6820
+                    movq 16(%rbp), %rax
+                    vmwr 0x681E
+                    movq 24(%rbp), %rbx             // campo proprio da prova, por ultimo
+                    cmpq $-1, %rbx
+                    je 3f
+                    movq 32(%rbp), %rax
+                    vmwrite %rax, %rbx
+                3:  cmpw $0x0AF0, (%rbp)            // as duas injecoes precisam de mais campos
+                    jne 4f
+                    vmwi 0x4016, 0x80000030
+                4:  cmpw $0x0BF0, (%rbp)
+                    jne 5f
+                    vmwi 0x4018, 2
+                    vmwi 0x4016, 0x80000B0E
+                5:  ret
+
+                hext:                               // interrupcao 0x31 no nivel de fora: so encerra
+                    pushq %rax
+                    movl $(APIC + 0xB0), %eax
+                    movl $0, (%rax)
+                    popq %rax
+                    incq NINT
+                    iretq
+                hnmi: cmpq $1, NST                  // 1a NMI: pede outra (fica presa, NMI bloqueada) e vai entrar no convidado sem iret
+                    jne 1f
+                    movq $2, NST
+                    call sendnmi
+                    movq NSP, %rsp
+                    jmp golaunch2
+                1:  incq NNMI
+                    iretq
+                sendnmi:
+                    pushq %rax
+                    pushq %rbx
+                    movl $(APIC + 0x20), %ebx
+                    movl (%rbx), %eax
+                    movl %eax, 0x2F0(%rbx)
+                    movl $0x4400, 0x2E0(%rbx)
+                    popq %rbx
+                    popq %rax
+                    ret
+                golaunch:
+                    testl $80, %r10d
+                    jz golaunch2
+                    movl $(APIC + 0xF0), %ebx
+                    movl $0x1FF, (%rbx)
+                    testl $64, %r10d
+                    jnz 2f
+                    movl $0x44031, 0x210(%rbx)      // interrupcao 0x31 para si mesmo: presa, IF desligado
+                    jmp golaunch2
+                2:  movq %rsp, NSP
+                    movq $1, NST
+                    call sendnmi
+                    movl $1000000, %ecx
+                3:  pause
+                    loop 3b
+                golaunch2:    movq $0x1234000, %rax           // CR2 e XMM que o convidado tem de ver
+                    movq %rax, %cr2
+                    movq $0x1111, %rax
+                    movq %rax, %xmm5
+                    movq $0, LASTV
+                    movq $'2', LVL
+                    movq $(GRSP - 64), %r14
+                    movq $A(l2exc), %r15
+                    testl $8, %r10d
+                    jz 1f
+                    movq $A(l2pf), %r15
+                1:  vmlaunch
+                    movq $0xE0FF, %rdx              // nao entrou: E0 + numero do erro (FF = VMfailInvalid)
+                    jc 1f
+                    movq $0x4400, %rbx
+                    vmread %rbx, %rdx
+                    addq $0xE000, %rdx
+                1:  movq %rdx, REASON
+                    movq $0, QUAL
+                    jmp record
+
+                vmexit:
+                    movq %rax, V
+                    movq %rbx, V+8
+                    movq %rcx, V+16
+                    movq %rdx, V+24
+                    movq %rsi, V+32
+                    movq %rdi, V+40
+                    movq %rbp, V+48
+                    movq %r8, V+56
+                    movq %r9, V+64
+                    movq %r10, V+72
+                    movq %r11, V+80
+                    movq %r12, V+88
+                    movq %r13, V+96
+                    movq %r14, V+104
+                    movq %r15, V+112
+                    incq EXN
+                    movl $0x4402, %ebx
+                    vmread %rbx, %rax
+                    movq %rax, REASON
+                    movl $0x6400, %ebx
+                    vmread %rbx, %rcx
+                    movq %rcx, QUAL
+                    cmpq $2000000, EXN
+                    ja record
+                    cmpl $1, %eax                   // interrupcao externa / fatia de tempo: so volta (menos na prova dela)
+                    jne 1f
+                    movq CUR, %rdx
+                    testl $16, 72(%rdx)
+                    jz resume
+                    jmp record
+                1:
+                    cmpl $10, %eax
+                    jne 1f
+                    cmpl $0x12345678, V
+                    je record
+                    movl V, %eax                    // CPUID: responde o que esta maquina responde a mim (nada filtrado)
+                    movl V+16, %ecx
+                    cpuid
+                    movq %rax, V
+                    movq %rbx, V+8
+                    movq %rcx, V+16
+                    movq %rdx, V+24
+                    movl $0x681E, %ebx
+                    vmread %rbx, %rax
+                    movl $0x440C, %ebx
+                    vmread %rbx, %rcx
+                    addq %rcx, %rax
+                    movl $0x681E, %ebx
+                    vmwrite %rax, %rbx
+                    jmp resume
+                1:  cmpl $55, %eax                  // XSETBV sempre sai: faz aqui e segue
+                    jne 1f
+                    movq %cr4, %rax
+                    btsq $18, %rax
+                    movq %rax, %cr4
+                    movl V, %eax
+                    movl V+16, %ecx
+                    movl V+24, %edx
+                    xsetbv
+                    movl $0x681E, %ebx
+                    vmread %rbx, %rax
+                    movl $0x440C, %ebx
+                    vmread %rbx, %rcx
+                    addq %rcx, %rax
+                    movl $0x681E, %ebx
+                    vmwrite %rax, %rbx
+                    jmp resume
+                1:  cmpl $48, %eax
+                    jne 2f
+                    movl $0x2400, %ebx              // falta na EPT: interessa o endereco
+                    vmread %rbx, %rcx
+                    movq %rcx, QUAL
+                    jmp record
+                2:  cmpl $30, %eax
+                    jne record
+                    shrq $16, %rcx                  // E/S: interessa a porta
+                    andl $0xFFFF, %ecx
+                    movq %rcx, QUAL
+                    cmpl $0x81, %ecx                // canal: a prova chegou ao fim la dentro; al = resultado (1 certo, 2 excecao, 3 valor errado)
+                    jne record
+                    movzbl V, %eax
+                    addq $0xFF, %rax
+                    movq %rax, REASON
+                    jmp record
+                resume:
+                    movq V+8, %rbx
+                    movq V+16, %rcx
+                    movq V+24, %rdx
+                    movq V+32, %rsi
+                    movq V+40, %rdi
+                    movq V+48, %rbp
+                    movq V+56, %r8
+                    movq V+64, %r9
+                    movq V+72, %r10
+                    movq V+80, %r11
+                    movq V+88, %r12
+                    movq V+96, %r13
+                    movq V+104, %r14
+                    movq V+112, %r15
+                    movq V, %rax
+                    vmresume
+                    movq $0xE1FF, REASON
+                    movq $0, QUAL
+
+                record:
+                    cld
+                    movq %cr2, %rax
+                    movq %rax, XS
+                    movq %xmm5, %rax
+                    movq %rax, XS+8
+                    movq CUR, %rbp
+                    movq $1, POST
+                    movq 40(%rbp), %rcx             // conferencia depois da saida: 1 campo da VMCS, 2 MSR, 3 CR2, 4 XMM5
+                    movq 48(%rbp), %rbx
+                    cmpl $1, %ecx
+                    jne 1f
+                    vmread %rbx, %rax
+                    jmp 5f
+                1:  cmpl $2, %ecx
+                    jne 2f
+                    movl %ebx, %ecx
+                    rdmsr
+                    shlq $32, %rdx
+                    orq %rdx, %rax
+                    jmp 5f
+                2:  cmpl $3, %ecx
+                    jne 3f
+                    movq XS, %rax
+                    jmp 5f
+                3:  cmpl $4, %ecx
+                    jne 6f
+                    movq XS+8, %rax
+                5:  cmpq 56(%rbp), %rax
+                    je 6f
+                    movq $0, POST
+                6:  testl $80, 72(%rbp)
+                    jz 7f
+                    sti                             // recebe o que tenha ficado preso e encerra
+                    nop
+                    nop
+                    cli
+                    movl $(APIC + 0xB0), %eax
+                    movl $0, (%rax)
+                    testl $64, 72(%rbp)
+                    jz 7f
+                    movq %rsp, %rax                 // iret: libera as NMI
+                    pushq $0x10
+                    pushq %rax
+                    pushfq
+                    pushq $0x18
+                    pushq $A(7f)
+                    iretq
+                7:  say "I "
+                    movq NINT, %rax
+                    call hex
+                    movq NNMI, %rax
+                    call hex
+                    call nl
+                    movl $0x277, %ecx               // devolve o PAT e o EFER de antes
+                    movl PATS, %eax
+                    movl PATS+4, %edx
+                    wrmsr
+                    movl $0xC0000080, %ecx
+                    movl $0x500, %eax
+                    xorl %edx, %edx
+                    wrmsr
+                    movq $'1', LVL
+                    say "P "
+                    movzwl (%rbp), %eax
+                    call hex
+                    movq REASON, %rax
+                    call hex
+                    movq 8(%rbp), %rax
+                    call hex
+                    movq QUAL, %rax
+                    call hex
+                    movq 64(%rbp), %rax
+                    call hex
+                    movq POST, %rax
+                    call hex
+                    call nl
+                    vmclear VMP
+                    addq $0x1000, VMP
+                    jmp pnext
+
+                // ---- lista de CPUID do nivel em que se esta ----
+                dump:
+                    xorl %eax, %eax
+                    xorl %ecx, %ecx
+                    cpuid
+                    movl %eax, LMAX
+                    movq $0, LEAF
+                    call dfaixa
+                    movl $0x80000000, %eax
+                    xorl %ecx, %ecx
+                    cpuid
+                    movl %eax, LMAX
+                    movl $0x80000000, LEAF
+                    call dfaixa
+                    ret
+                dfaixa:
+                1:  movl LEAF, %eax
+                    cmpl LMAX, %eax
+                    ja dfim
+                    movq $0, SUB
+                2:  movl LEAF, %eax
+                    movl SUB, %ecx
+                    cpuid
+                    movl %eax, %r8d
+                    movl %ebx, %r9d
+                    movl %ecx, %r10d
+                    movl %edx, %r11d
+                    say "C "
+                    movb LVL, %al
+                    call putc
+                    movb $' ', %al
+                    call putc
+                    movl LEAF, %eax
+                    call hex
+                    movl SUB, %eax
+                    call hex
+                    movl %r8d, %eax
+                    call hex
+                    movl %r9d, %eax
+                    call hex
+                    movl %r10d, %eax
+                    call hex
+                    movl %r11d, %eax
+                    call hex
+                    call nl
+                    incl SUB
+                    cmpl $7, LEAF
+                    je 3f
+                    cmpl $0xD, LEAF
+                    jne 4f
+                3:  cmpl $2, SUB
+                    jb 2b
+                4:  incl LEAF
+                    jmp 1b
+                dfim: ret
+
+                // ---- provas de recursos do processador ----
+                fbat:
+                    movq $A(ftab), %rax
+                    movq %rax, FP
+                1:  movq FP, %rbx
+                    cmpq $-1, (%rbx)
+                    je ffim
+                    movq %cr4, %rax
+                    movq %rax, CR4S
+                    movl $0xC0000080, %ecx
+                    rdmsr
+                    movl %eax, EFERS
+                    movq $0xFF, LASTV
+                    movq $0, RES
+                    movq %rsp, %r14
+                    movq $A(2f), %r15
+                    movq FP, %rbx
+                    call *8(%rbx)
+                    movq $1, RES
+                2:  cld
+                    movq %cr4, %rax
+                    cmpq CR4S, %rax
+                    je 3f
+                    movq CR4S, %rax
+                    movq %rax, %cr4
+                3:  movl $0xC0000080, %ecx
+                    rdmsr
+                    cmpl EFERS, %eax
+                    je 4f
+                    movl EFERS, %eax
+                    wrmsr
+                4:  say "F "
+                    movb LVL, %al
+                    call putc
+                    movb $' ', %al
+                    call putc
+                    movq FP, %rbx
+                    movq (%rbx), %rax
+                    call hex
+                    movq RES, %rax
+                    call hex
+                    movq LASTV, %rax
+                    call hex
+                    call nl
+                    addq $16, FP
+                    jmp 1b
+                ffim: ret
+                nao: movq $0xFE, LASTV                  // rodou mas o valor saiu errado
+                    movq %r14, %rsp
+                    jmp *%r15
+
+                f_ok: ret
+                f_fpu: fninit
+                    fld1
+                    fstpl BUF
+                    movq $0x3FF0000000000000, %rax
+                    cmpq %rax, BUF
+                    jne nao
+                    ret
+                f_vme: trapcr4 0
+                f_de: trapcr4 3
+                f_pse: trapcr4 4
+                f_mce: trapcr4 6
+                f_pge: trapcr4 7
+                f_smep: trapcr4 20
+                f_smap: trapcr4 21
+                f_pcid: trapcr4 17
+                f_umip: trapcr4 11
+                f_tsc: rdtsc
+                    ret
+                f_msr: lemsr 0x1B
+                f_cx8: movl $5, BUF
+                    movl $0, BUF+4
+                    movl $5, %eax
+                    xorl %edx, %edx
+                    movl $9, %ebx
+                    xorl %ecx, %ecx
+                    cmpxchg8b BUF
+                    cmpl $9, BUF
+                    jne nao
+                    ret
+                f_sep: lemsr 0x174
+                f_mtrr: lemsr 0xFE
+                f_acap: lemsr 0x10A
+                f_1g: movl $0x83, 0x201008            // segundo GiB = pagina de 1 GiB apontando para o endereco 0
+                    movq %cr3, %rax
+                    movq %rax, %cr3
+                    movl $(0x40000000 + B), %ebx
+                    movl (%rbx), %eax
+                    cmpl B, %eax
+                    jne nao
+                    ret
+                f_x2: cmpq $'1', LVL                  // liga o modo x2APIC, le a versao do APIC por MSR e volta ao modo comum
+                    jne nao
+                    movl $0x1B, %ecx
+                    rdmsr
+                    orl $0xC00, %eax
+                    wrmsr
+                    movl $0x803, %ecx
+                    rdmsr
+                    movl %eax, %r8d
+                    movl $0x1B, %ecx
+                    rdmsr
+                    andl $0xFFFFF3FF, %eax
+                    wrmsr
+                    orl $0x800, %eax
+                    wrmsr
+                    testb $0x10, %r8b
+                    jz nao
+                    ret
+                f_apic: movl $0x1B, %ecx
+                    rdmsr
+                    btl $11, %eax
+                    jnc nao
+                    ret
+                f_htt: movl $1, %eax
+                    cpuid
+                    testl $0xFF0000, %ebx
+                    jz nao
+                    ret
+                f_mca: lemsr 0x179
+                f_pat: lemsr 0x277
+                f_cmov: xorl %eax, %eax
+                    movl $3, %ecx
+                    cmpl %eax, %eax
+                    cmovel %ecx, %eax
+                    cmpl $3, %eax
+                    jne nao
+                    ret
+                f_clflush: clflush BUF
+                    ret
+                f_mmx: movl $7, %eax
+                    movd %eax, %mm0
+                    paddb %mm0, %mm0
+                    movd %mm0, %eax
+                    emms
+                    cmpl $14, %eax
+                    jne nao
+                    ret
+                f_fxsr: fxsave BUF
+                    fxrstor BUF
+                    ret
+                f_sse: xorps %xmm0, %xmm0
+                    ret
+                f_sse2: movl $3, %eax
+                    movd %eax, %xmm0
+                    paddd %xmm0, %xmm0
+                    movd %xmm0, %eax
+                    cmpl $6, %eax
+                    jne nao
+                    ret
+                f_sse3: haddps %xmm0, %xmm0
+                    ret
+                f_pclmul: movl $3, %eax
+                    movd %eax, %xmm0
+                    pclmulqdq $0, %xmm0, %xmm0
+                    movd %xmm0, %eax
+                    cmpl $5, %eax
+                    jne nao
+                    ret
+                f_ssse3: pshufb %xmm0, %xmm0
+                    ret
+                f_fma: call avxon
+                    vfmadd213ps %xmm0, %xmm0, %xmm0
+                    ret
+                f_cx16: movq $5, BUF
+                    movq $0, BUF+8
+                    movl $5, %eax
+                    xorl %edx, %edx
+                    movl $9, %ebx
+                    xorl %ecx, %ecx
+                    cmpxchg16b BUF
+                    cmpq $9, BUF
+                    jne nao
+                    ret
+                f_sse41: ptest %xmm0, %xmm0
+                    ret
+                f_sse42: pcmpgtq %xmm0, %xmm0
+                    ret
+                f_movbe: movl $0x01020304, BUF
+                    movbe BUF, %eax
+                    cmpl $0x04030201, %eax
+                    jne nao
+                    ret
+                f_popcnt: movl $0xFF, %eax
+                    popcntl %eax, %eax
+                    cmpl $8, %eax
+                    jne nao
+                    ret
+                f_tscdl: lemsr 0x6E0
+                f_aes: aesenc %xmm0, %xmm0
+                    ret
+                f_xsave: movq %cr4, %rax
+                    btsq $18, %rax
+                    movq %rax, %cr4
+                    xorl %ecx, %ecx
+                    xgetbv
+                    ret
+                f_avx: call avxon
+                    vaddps %ymm0, %ymm0, %ymm0
+                    ret
+                avxon: movq %cr4, %rax
+                    btsq $18, %rax
+                    movq %rax, %cr4
+                    xorl %ecx, %ecx
+                    xgetbv
+                    orl $7, %eax
+                    xsetbv
+                    ret
+                f_f16c: call avxon
+                    vcvtph2ps %xmm0, %xmm1
+                    ret
+                f_rdrand: rdrand %eax
+                    ret
+                f_fsgs: movq %cr4, %rax
+                    btsq $16, %rax
+                    movq %rax, %cr4
+                    rdfsbase %rax
+                    ret
+                f_tscadj: lemsr 0x3B
+                f_bmi1: movl $5, %eax
+                    movl $7, %ecx
+                    andn %ecx, %eax, %edx
+                    cmpl $2, %edx
+                    jne nao
+                    ret
+                f_avx2: call avxon
+                    vpaddd %ymm0, %ymm0, %ymm0
+                    ret
+                f_bmi2: movl $3, %eax
+                    movl $2, %ecx
+                    shlx %ecx, %eax, %edx
+                    cmpl $12, %edx
+                    jne nao
+                    ret
+                f_erms: movl $BUF, %esi
+                    movl $(BUF+512), %edi
+                    movl $256, %ecx
+                    rep movsb
+                    ret
+                f_invpcid: movq $0, BUF
+                    movq $0, BUF+8
+                    movl $2, %eax
+                    invpcid BUF, %rax
+                    ret
+                f_rdseed: rdseed %eax
+                    ret
+                f_adx: xorl %eax, %eax
+                    adcx %eax, %eax
+                    ret
+                f_clflushopt: clflushopt BUF
+                    ret
+                f_clwb: clwb BUF
+                    ret
+                f_sha: sha1msg1 %xmm0, %xmm0
+                    ret
+                f_pku: movq %cr4, %rax
+                    btsq $22, %rax
+                    movq %rax, %cr4
+                    xorl %ecx, %ecx
+                    rdpkru
+                    ret
+                f_gfni: gf2p8mulb %xmm0, %xmm0
+                    ret
+                f_rdpid: rdpid %rax
+                    ret
+                f_movdiri: movdiri %eax, BUF
+                    ret
+                f_lahf: lahf
+                    ret
+                f_lzcnt: movl $1, %eax
+                    lzcntl %eax, %eax
+                    cmpl $31, %eax
+                    jne nao
+                    ret
+                f_prefw: prefetchw BUF
+                    ret
+                f_syscall: trapefer 0
+                f_nx: trapefer 11
+                f_rdtscp: rdtscp
+                    ret
+
+                // ---- pedacos que rodam no nivel de dentro ----
+                l2ok: movb $1, %al
+                    outb %al, $0x81
+                1:  hlt
+                    jmp 1b
+                l2mau: movb $3, %al
+                    outb %al, $0x81
+                1:  hlt
+                    jmp 1b
+                l2exc: movb $2, %al
+                    outb %al, $0x81
+                1:  hlt
+                    jmp 1b
+                l2pf: cmpq $14, LASTV
+                    jne l2mau
+                    cmpq $2, XS+8
+                    jne l2mau
+                    movq %cr2, %rax
+                    cmpq $0x1234000, %rax
+                    jne l2mau
+                    jmp l2ok
+                hirq: jmp l2ok
+                g_bat: call dump
+                    call fbat
+                    call fbat
+                    jmp l2ok
+                g_hlt: hlt
+                    jmp l2ok
+                g_invlpg: invlpg BUF
+                    jmp l2ok
+                g_mwait: xorl %eax, %eax
+                    xorl %ecx, %ecx
+                    mwait
+                    jmp l2ok
+                g_monitor: movl $BUF, %eax
+                    xorl %ecx, %ecx
+                    xorl %edx, %edx
+                    monitor
+                    jmp l2ok
+                g_rdpmc: xorl %ecx, %ecx
+                    rdpmc
+                    jmp l2ok
+                g_rdtsc: rdtsc
+                    jmp l2ok
+                g_tscoff: rdtsc
+                    testl $0x40000, %edx
+                    jz l2mau
+                    jmp l2ok
+                g_rdtscp: rdtscp
+                    jmp l2ok
+                g_invpcid: call f_invpcid
+                    jmp l2ok
+                g_cr3l: movq %cr3, %rax
+                    movq %rax, %cr3
+                    jmp l2ok
+                g_cr3s: movq %cr3, %rax
+                    jmp l2ok
+                g_cr8l: movl $5, %eax
+                    movq %rax, %cr8
+                    jmp l2ok
+                g_cr8s: movq %cr8, %rax
+                    jmp l2ok
+                g_dr: movq %dr0, %rax
+                    jmp l2ok
+                g_io80: outb %al, $0x80
+                    jmp l2ok
+                g_io82: outb %al, $0x82
+                    jmp l2ok
+                g_rdm: movl $0x175, %ecx
+                    rdmsr
+                    jmp l2ok
+                g_wrm: movl $0x176, %ecx
+                    xorl %eax, %eax
+                    xorl %edx, %edx
+                    wrmsr
+                    jmp l2ok
+                g_pause: pause
+                    jmp l2ok
+                g_spin: rdtsc                         // espera ate ~100 ms (300 milhoes de ciclos) pela saida
+                    movl %eax, %ebx
+                1:  pause
+                    rdtsc
+                    subl %ebx, %eax
+                    cmpl $300000000, %eax
+                    jb 1b
+                    jmp l2ok
+                g_nop: nop
+                    nop
+                    jmp l2ok
+                g_patr: movl $0x277, %ecx
+                    rdmsr
+                    shlq $32, %rdx
+                    orq %rdx, %rax
+                    movq $PATV, %rcx
+                    cmpq %rcx, %rax
+                    jne l2mau
+                    jmp l2ok
+                g_patw: movl $0x277, %ecx
+                    movl $(PATV & 0xFFFFFFFF), %eax
+                    movl $(PATV >> 32), %edx
+                    wrmsr
+                    jmp l2ok
+                g_eferr: movl $0xC0000080, %ecx
+                    rdmsr
+                    btl $0, %eax
+                    jnc l2mau
+                    jmp l2ok
+                g_eferw: movl $0xC0000080, %ecx
+                    rdmsr
+                    orl $1, %eax
+                    wrmsr
+                    jmp l2ok
+                g_cpuid: movl $0x12345678, %eax
+                    xorl %ecx, %ecx
+                    cpuid
+                    jmp l2ok
+                g_vmcall: vmcall
+                    jmp l2ok
+                g_invd: invd
+                    jmp l2ok
+                g_vmread: movl $0x4402, %ebx
+                    vmread %rbx, %rax
+                    jmp l2ok
+                g_ept: movl $0x8000010, %ebx
+                    movq (%rbx), %rax
+                    jmp l2ok
+                g_eptm: movl $0x9000010, %ebx
+                    movq (%rbx), %rax
+                    jmp l2ok
+                g_eptw: movl $0xA000010, %ebx
+                    movq %rax, (%rbx)
+                    jmp l2ok
+                g_cr2r: movq %cr2, %rax
+                    cmpq $0x1234000, %rax
+                    jne l2mau
+                    jmp l2ok
+                g_cr2w: movl $0x5678000, %eax
+                    movq %rax, %cr2
+                    jmp l2ok
+                g_dr7r: movq %dr7, %rax
+                    cmpq $0x700, %rax
+                    jne l2mau
+                    jmp l2ok
+                g_dr7w: movl $0x700, %eax
+                    movq %rax, %dr7
+                    jmp l2ok
+                g_triple: lidt A(idt0)
+                    ud2
+                g_kgs: movl $0xC0000102, %ecx
+                    movl $0x5A5A000, %eax
+                    xorl %edx, %edx
+                    wrmsr
+                    jmp l2ok
+                g_xmmr: movq %xmm5, %rax
+                    cmpq $0x1111, %rax
+                    jne l2mau
+                    jmp l2ok
+                g_xmmw: movl $0x2222, %eax
+                    movq %rax, %xmm5
+                    jmp l2ok
+                g_msrx: movq $A(1f), %r15               // MSR que nao existe: o certo e #GP
+                    movl $0x12345, %ecx
+                    rdmsr
+                    jmp l2mau
+                1:  cmpq $13, LASTV
+                    jne l2mau
+                    jmp l2ok
+                g_nowr: movl $0x12345678, %ecx
+                    jmp l2ok
+
+                // ---- apoio ----
+                gate:                               // ecx = vetor, rax = rotina
+                    movl %ecx, %edi
+                    shll $4, %edi
+                    addl $0x203000, %edi
+                    movw %ax, (%rdi)
+                    movw $0x18, 2(%rdi)
+                    movw $0x8E00, 4(%rdi)
+                    shrq $16, %rax
+                    movw %ax, 6(%rdi)
+                    shrq $16, %rax
+                    movl %eax, 8(%rdi)
+                    movl $0, 12(%rdi)
+                    ret
+                    hnd 0
+                    hnd 1
+                    hnd 3
+                    hnd 6
+                    hnd 7
+                    hnd 8
+                    hnd 10
+                    hnd 11
+                    hnd 12
+                    hnd 13
+                h14: popq XS+8
+                    movq $14, LASTV
+                    jmp rec
+                    hnd 16
+                    hnd 17
+                    hnd 19
+                hx: movq $0xFD, LASTV
+                rec: movq %r14, %rsp
+                    jmp *%r15
+                putc: pushq %rdx
+                    movw $0x3F8, %dx
+                    outb %al, %dx
+                    popq %rdx
+                    ret
+                nl: movb $10, %al
+                    jmp putc
+                puts: lodsb
+                    testb %al, %al
+                    jz 1f
+                    call putc
+                    jmp puts
+                1:  ret
+                hex:                                // rax em hexa, sem zeros a esquerda, e um espaco
+                    pushq %rcx
+                    pushq %rbx
+                    pushq %rdx
+                    movq %rax, %rbx
+                    movl $16, %ecx
+                    xorl %edx, %edx
+                1:  rolq $4, %rbx
+                    movb %bl, %al
+                    andb $15, %al
+                    orb %al, %dl
+                    jnz 2f
+                    cmpl $1, %ecx
+                    jne 4f
+                2:  addb $'0', %al
+                    cmpb $'9', %al
+                    jbe 3f
+                    addb $7, %al
+                3:  call putc
+                    movb $1, %dl
+                4:  decl %ecx
+                    jnz 1b
+                    movb $' ', %al
+                    call putc
+                    popq %rdx
+                    popq %rbx
+                    popq %rcx
+                    ret
+
+                .balign 8
+                gdt: .quad 0
+                    .quad 0x00CF9A000000FFFF        // 08 codigo 32
+                    .quad 0x00CF92000000FFFF        // 10 dados
+                    .quad 0x00AF9A000000FFFF        // 18 codigo 64
+                    .quad 0x00008920D0000067        // 20 TSS em 0x20D000
+                    .quad 0
+                gdtr: .word 47
+                    .long A(gdt)
+                idtr: .word 4095
+                    .quad 0x203000
+                idt0: .word 0
+                    .quad 0
+                .balign 8
+                wmsr: .long 0x48D, 0x48E, 0x48F, 0x490, 0x48B
+
+                // campos fixos da VMCS
+                vtab:
+                    .quad 0x4004, 0, 0x4006, 0, 0x4008, 0, 0x400A, 0, 0x400E, 0, 0x4010, 0, 0x4014, 0, 0x4016, 0, 0x4018, 0, 0x401A, 0
+                    .quad 0x6000, 0, 0x6002, 0, 0x6004, 0, 0x6006, 0, 0x2010, 0, 0x2800, -1, 0x2000, 0x20A000, 0x2002, 0x20B000, 0x2004, 0x209000, 0x201A, 0x20501E
+                    .quad 0xC00, 0x10, 0xC02, 0x18, 0xC04, 0x10, 0xC06, 0x10, 0xC08, 0x10, 0xC0A, 0x10, 0xC0C, 0x20
+                    .quad 0x4C00, 0, 0x6C10, 0, 0x6C12, 0, 0x6C06, 0, 0x6C08, 0, 0x6C0A, 0x20D000, 0x6C0C, A(gdt), 0x6C0E, 0x203000, 0x6C14, HRSP, 0x6C16, A(vmexit)
+                    .quad 0x800, 0x10, 0x802, 0x18, 0x804, 0x10, 0x806, 0x10, 0x808, 0x10, 0x80A, 0x10, 0x80C, 0, 0x80E, 0x20
+                    .quad 0x6806, 0, 0x6808, 0, 0x680A, 0, 0x680C, 0, 0x680E, 0, 0x6810, 0, 0x6812, 0, 0x6814, 0x20D000, 0x6816, A(gdt), 0x6818, 0x203000
+                    .quad 0x4800, 0xFFFFFFFF, 0x4802, 0xFFFFFFFF, 0x4804, 0xFFFFFFFF, 0x4806, 0xFFFFFFFF, 0x4808, 0xFFFFFFFF, 0x480A, 0xFFFFFFFF, 0x480C, 0, 0x480E, 0x67, 0x4810, 47, 0x4812, 4095
+                    .quad 0x4814, 0xC093, 0x4816, 0xA09B, 0x4818, 0xC093, 0x481A, 0xC093, 0x481C, 0xC093, 0x481E, 0xC093, 0x4820, 0x10000, 0x4822, 0x8B
+                    .quad 0x4824, 0, 0x4826, 0, 0x482A, 0, 0x6824, 0, 0x6826, 0, 0x6822, 0, 0x681A, 0x400, 0x681C, GRSP - 64
+                    .quad -1
+
+                // palavra | bit << 8, resposta certa (motivo de saida; 0x100 = chegou ao fim com valor certo), pedaco, campo, valor,
+                // conferencia (1 campo, 2 MSR, 3 CR2, 4 XMM5), qual, valor, qualificacao certa (-1 = tanto faz), marcas
+                #define P(w, b, r, s, e, v, k, i, x, q, m) .quad (w) | (b) << 8, r, A(s), e, v, k, i, x, q, m
+                ptab:
+                    P(0xF1, 0, 0x100, g_bat, -1, 0, 0, 0, 0, -1, 0)
+                    P(0, 0, 1, g_spin, -1, 0, 0, 0, 0, -1, 16)
+                    P(2, 15, 1, g_spin, -1, 0, 1, 0x4404, 0x80000031, -1, 48)
+                    P(0, 3, 0, g_spin, -1, 0, 1, 0x4404, 0x80000202, -1, 64)
+                    P(1, 2, 7, g_nop, -1, 0, 0, 0, 0, -1, 2)
+                    P(1, 3, 0x100, g_tscoff, 0x2010, 0x4000000000000, 0, 0, 0, -1, 0)
+                    P(1, 7, 12, g_hlt, -1, 0, 0, 0, 0, -1, 0)
+                    P(1, 11, 15, g_rdpmc, -1, 0, 0, 0, 0, -1, 0)
+                    P(1, 15, 28, g_cr3l, -1, 0, 0, 0, 0, 0x3, 0)
+                    P(1, 16, 28, g_cr3s, -1, 0, 0, 0, 0, 0x13, 0)
+                    P(1, 19, 28, g_cr8l, -1, 0, 0, 0, 0, 0x8, 0)
+                    P(1, 22, 8, g_nop, -1, 0, 0, 0, 0, -1, 4)
+                    P(1, 23, 29, g_dr, -1, 0, 0, 0, 0, 0x10, 0)
+                    P(1, 25, 30, g_io82, -1, 0, 0, 0, 0, 0x82, 0)
+                    P(1, 31, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(2, 2, 0x100, g_dr7w, -1, 0, 1, 0x681A, 0x700, -1, 0)
+                    P(2, 9, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(2, 18, 0x100, g_patw, -1, 0, 1, 0x2804, PATV, -1, 0)
+                    P(2, 19, 0x100, g_nop, 0x2C00, PATV, 2, 0x277, PATV, -1, 0)
+                    P(2, 20, 0x100, g_eferw, -1, 0, 1, 0x2806, 0x501, -1, 0)
+                    P(2, 21, 0x100, g_nop, 0x2C02, 0x501, 2, 0xC0000080, 0x501, -1, 0)
+                    P(3, 2, 0x100, g_dr7r, 0x681A, 0x700, 0, 0, 0, -1, 0)
+                    P(3, 9, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(3, 14, 0x100, g_patr, 0x2804, PATV, 0, 0, 0, -1, 0)
+                    P(3, 15, 0x100, g_eferr, 0x2806, 0x501, 0, 0, 0, -1, 0)
+                    P(4, 1, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(4, 3, 0x100, g_rdtscp, -1, 0, 0, 0, 0, -1, 0)
+                    P(4, 5, 0x100, g_nop, 0, 1, 0, 0, 0, -1, 0)
+                    P(4, 12, 0x100, g_invpcid, -1, 0, 0, 0, 0, -1, 0)
+                    P(5, 6, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(5, 8, 0x100, g_nop, 0x201A, 0x205018, 0, 0, 0, -1, 0)
+                    P(5, 14, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(5, 16, 0x100, g_nop, -1, 0, 0, 0, 0, -1, 0)
+                    P(5, 17, 0x100, g_nop, 0x201A, 0x20801E, 0, 0, 0, -1, 0)
+                    P(0xF0, 0, 10, g_cpuid, -1, 0, 0, 0, 0, -1, 0)
+                    P(0xF0, 4, 48, g_ept, -1, 0, 0, 0, 0, 0x8000010, 0)
+                    P(0xF0, 5, 0x100, g_cr2r, -1, 0, 0, 0, 0, -1, 0)
+                    P(0xF0, 6, 0x100, g_cr2w, -1, 0, 3, 0, 0x5678000, -1, 0)
+                    P(0xF0, 7, 0x100, g_dr7r, 0x681A, 0x700, 0, 0, 0, -1, 0)
+                    P(0xF0, 8, 0x100, g_dr7w, -1, 0, 1, 0x681A, 0x700, -1, 0)
+                    P(0xF0, 10, 0x100, l2mau, -1, 0, 0, 0, 0, -1, 2)
+                    P(0xF0, 11, 0x100, l2mau, -1, 0, 0, 0, 0, -1, 8)
+                    P(0xF0, 12, 2, g_triple, -1, 0, 0, 0, 0, -1, 0)
+                    P(0xF0, 13, 49, g_eptm, -1, 0, 0, 0, 0, -1, 0)
+                    P(0xF0, 14, 48, g_eptw, -1, 0, 0, 0, 0, 0xA000010, 0)
+                    P(0xF0, 15, 0x100, g_kgs, -1, 0, 2, 0xC0000102, 0x5A5A000, -1, 0)
+                    P(0xF0, 16, 0x100, g_xmmr, -1, 0, 0, 0, 0, -1, 0)
+                    P(0xF0, 17, 0x100, g_xmmw, -1, 0, 4, 0, 0x2222, -1, 0)
+                    P(0xF0, 19, 0x100, g_msrx, -1, 0, 0, 0, 0, -1, 0)
+                    .quad -1
+
+                // folha << 16 | registrador (0 a, 1 b, 2 c, 3 d) << 8 | bit, pedaco
+                #define F(l, r, b, s) .quad (l) << 16 | (r) << 8 | (b), A(s)
+                ftab:
+                    F(1, 3, 0, f_fpu)
+                    F(1, 3, 1, f_vme)
+                    F(1, 3, 2, f_de)
+                    F(1, 3, 3, f_pse)
+                    F(1, 3, 4, f_tsc)
+                    F(1, 3, 5, f_msr)
+                    F(1, 3, 6, f_ok)
+                    F(1, 3, 7, f_mce)
+                    F(1, 3, 8, f_cx8)
+                    F(1, 3, 9, f_apic)
+                    F(1, 3, 28, f_htt)
+                    F(1, 3, 17, f_ok)
+                    F(1, 3, 27, f_ok)
+                    F(1, 2, 21, f_x2)
+                    F(0x80000001, 3, 26, f_1g)
+                    F(0x80000007, 3, 8, f_ok)
+                    F(1, 2, 31, f_ok)
+                    F(7, 3, 29, f_acap)
+                    F(1, 3, 11, f_sep)
+                    F(1, 3, 12, f_mtrr)
+                    F(1, 3, 13, f_pge)
+                    F(1, 3, 14, f_mca)
+                    F(1, 3, 15, f_cmov)
+                    F(1, 3, 16, f_pat)
+                    F(1, 3, 19, f_clflush)
+                    F(1, 3, 23, f_mmx)
+                    F(1, 3, 24, f_fxsr)
+                    F(1, 3, 25, f_sse)
+                    F(1, 3, 26, f_sse2)
+                    F(1, 2, 0, f_sse3)
+                    F(1, 2, 1, f_pclmul)
+                    F(1, 2, 9, f_ssse3)
+                    F(1, 2, 13, f_cx16)
+                    F(1, 2, 17, f_pcid)
+                    F(1, 2, 19, f_sse41)
+                    F(1, 2, 20, f_sse42)
+                    F(1, 2, 22, f_movbe)
+                    F(1, 2, 23, f_popcnt)
+                    F(1, 2, 25, f_aes)
+                    F(1, 2, 30, f_rdrand)
+                    F(7, 1, 0, f_fsgs)
+                    F(7, 1, 1, f_tscadj)
+                    F(7, 1, 3, f_bmi1)
+                    F(7, 1, 7, f_smep)
+                    F(7, 1, 8, f_bmi2)
+                    F(7, 1, 9, f_erms)
+                    F(7, 1, 10, f_invpcid)
+                    F(7, 1, 18, f_rdseed)
+                    F(7, 1, 19, f_adx)
+                    F(7, 1, 20, f_smap)
+                    F(7, 1, 23, f_clflushopt)
+                    F(7, 1, 24, f_clwb)
+                    F(7, 1, 29, f_sha)
+                    F(7, 2, 2, f_umip)
+                    F(7, 2, 3, f_pku)
+                    F(7, 2, 8, f_gfni)
+                    F(7, 2, 22, f_rdpid)
+                    F(7, 2, 27, f_movdiri)
+                    F(0x80000001, 2, 0, f_lahf)
+                    F(0x80000001, 2, 5, f_lzcnt)
+                    F(0x80000001, 2, 8, f_prefw)
+                    F(0x80000001, 3, 11, f_syscall)
+                    F(0x80000001, 3, 20, f_nx)
+                    F(0x80000001, 3, 27, f_rdtscp)
+                    F(0x80000001, 3, 29, f_ok)
+                    .quad -1
                 """;
             case "tools/test/pc.S": return """
                 # Convidado de teste da Fase 3 (real mode, carregado em 0x7c00). Saida pela serial COM1 (0x3f8).
