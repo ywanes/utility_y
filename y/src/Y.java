@@ -72826,7 +72826,27 @@ class Vm{
                 if (verbose) System.err.println("[disco] partida: " + (out ? "fim do firmware, disco agora so no AHCI" : "firmware voltou a usar o disco pv") + " aos " + (System.nanoTime() - t0) / 1000000 + " ms; leituras=" + nRd + " escritas=" + nWr);
             }
 
-            VirtioBlk(int slot, Blk d) {
+            // 02/01/2027 MSI-X (YVM_VBLKMSIX=0 desliga): com INTx cada pedido custava 4 idas (aviso, ISR deste disco e os ISR das placas que dividem a linha, porque
+            // o PIIX3 so tem 2 IRQs para os 4 PIRQ); com MSI-X fica so o aviso. 2 vetores (configuracao e fila), tabela no BAR1 (0 = tabela, 0x800 = pendentes).
+            // Com MSI-X ligado a interface legada ganha os vetores em 20 e 22 e a configuracao do disco passa a comecar em 24. Uma rota de MSI (msiN) por disco.
+            final int msiN;
+            final int[] mt = {0, 0, 0, 1, 0, 0, 0, 1};
+            final Object ml = new Object();
+            volatile int vecC = 0xFFFF, vecQ = 0xFFFF;
+            int pba;
+            boolean mxOn() { return pd.msixCap != 0 && (pd.cfg[pd.msixCap + 3] & 0x80) != 0; }
+            void mxSend(int vec) {
+                if (vec < 0 || vec > 1) return;
+                synchronized (ml) {
+                    if ((mt[vec * 4 + 3] & 1) != 0 || (pd.cfg[pd.msixCap + 3] & 0x40) != 0) { pba |= 1 << vec; return; }
+                    pba &= ~(1 << vec);
+                    sendMsi(msiN, mt[vec * 4], mt[vec * 4 + 1], mt[vec * 4 + 2]);
+                }
+            }
+            void mxFlush() { if (pba != 0 && mxOn()) for (int k = 0; k < 2; k++) if ((pba & (1 << k)) != 0) mxSend(k); }
+
+            VirtioBlk(int slot, Blk d) { this(slot, d, false); }
+            VirtioBlk(int slot, Blk d, boolean mx) {
                 disk = d;
                 slotN = slot;
                 pd = new PciDev(0x1AF4, 0x1001, 0x010000, 0, 0);
@@ -72835,6 +72855,31 @@ class Vm{
                 pd.setBar(0, bl, 1);
                 pd.cfg[0x3d] = 1;
                 bar = 0; len = bl; io = true;
+                msiN = mx && !tcg && !"0".equals(System.getenv("YVM_VBLKMSIX")) && msiNext < msiRoute.length ? msiNext++ : -1;
+                if (msiN >= 0) {
+                    pd.setBar(1, 4096, 0);
+                    pd.cfg[6] |= 0x10; pd.cfg[0x34] = 0x40;
+                    pd.cfg[0x40] = 0x11; pd.cfg[0x42] = 1;                       // MSI-X, 2 vetores
+                    le(pd.cfg).putInt(0x44, 1); le(pd.cfg).putInt(0x48, 0x800 | 1);   // tabela e pendentes no BAR1
+                    pd.msixCap = 0x40; pd.roLo = 0x40; pd.roHi = 0x4C;
+                    pd.onCfg = () -> { if (mxOn() && pd.intx) synchronized (lock) { isr = 0; pd.intx = false; updateIntx(); } mxFlush(); };
+                    final VirtioBlk me = this;
+                    BarDev mb = new BarDev() {
+                        int rd(long off, int size) {
+                            if (off >= 0x800) return off == 0x800 ? me.pba : 0;
+                            int k = (int) off >> 2;
+                            return k < 8 ? me.mt[k] >>> (8 * ((int) off & 3)) : 0;
+                        }
+                        void wr(long off, int size, int v) {
+                            int k = (int) off >> 2;
+                            if (off >= 0x800 || k >= 8 || (off & 3) != 0) return;
+                            synchronized (me.ml) { me.mt[k] = (k & 3) == 0 ? v & ~3 : (k & 3) == 3 ? v & 1 : v; }
+                            if ((k & 3) == 3) me.mxFlush();
+                        }
+                    };
+                    mb.pd = pd; mb.bar = 1; mb.len = 4096; mb.io = false;
+                    barDevs.add(mb);
+                }
                 pci[slot << 3] = pd;
                 barDevs.add(this);
                 String jp = System.getenv("YVM_VBLKLOG");
@@ -72881,6 +72926,11 @@ class Vm{
                 if (o == 13) return qsel == 0 ? QS >> 8 : 0;
                 if (o == 18) return status & 255;
                 if (o == 19) { synchronized (lock) { int v = isr; isr = 0; pd.intx = false; updateIntx(); return v; } }
+                if (msiN >= 0 && mxOn()) {
+                    if (o >= 20 && o < 24) return ((o < 22 ? vecC : vecQ) >>> (8 * (o & 1))) & 255;
+                    o -= 4;
+                    if (o < 20) return 0;
+                }
                 if (o >= 20 && o < 84) {
                     byte[] c = new byte[64];
                     java.nio.ByteBuffer cb = le(c);
@@ -72915,12 +72965,14 @@ class Vm{
                         break;
                     case 14: qsel = v & 0xFFFF; break;
                     case 16: synchronized (wl) { kick = true; wl.notifyAll(); } break;
+                    case 20: if (msiN >= 0 && mxOn()) vecC = (v & 0xFFFF) < 2 ? v & 0xFFFF : 0xFFFF; break;
+                    case 22: if (msiN >= 0 && mxOn() && qsel == 0) vecQ = (v & 0xFFFF) < 2 ? v & 0xFFFF : 0xFFFF; break;
                     case 18: {
                         final int era = status;
                         synchronized (ql) {
                             if (jl != null) jlog("STATUS " + Integer.toHexString(v & 255) + " (era " + Integer.toHexString(status) + ") last=" + lastAvail);
                             status = v & 255;
-                            if (status == 0) { qpfn = 0; lastAvail = 0; broken = false; synchronized (lock) { isr = 0; pd.intx = false; updateIntx(); } }
+                            if (status == 0) { qpfn = 0; lastAvail = 0; broken = false; vecC = 0xFFFF; vecQ = 0xFFFF; synchronized (ml) { pba = 0; } synchronized (lock) { isr = 0; pd.intx = false; updateIntx(); } }
                         }
                         if (boot != null) { if (status == 0 && (era & 4) != 0) bootSwap(true); else if (status != 0 && bootOut) bootSwap(false); }
                         break;
@@ -72969,7 +73021,7 @@ class Vm{
                         lastAvail = (lastAvail + 1) & 0xFFFF;
                         boolean irq = (u16(avail) & 1) == 0;
                         if (vtrace && vtn < 20000) System.err.println("[pv-blk] done n=" + n + " irq=" + irq);
-                        if (irq) { synchronized (lock) { isr |= 1; pd.intx = true; updateIntx(); } }
+                        if (irq) { if (msiN >= 0 && mxOn()) mxSend(vecQ); else synchronized (lock) { isr |= 1; pd.intx = true; updateIntx(); } }
                     }
                 }
             }
@@ -75629,9 +75681,11 @@ class Vm{
             if (netModel.equals("virtio")) vnets.add(new VirtioNet(slot, n));
             else { E1000 e = new E1000(slot, n); e1ks.add(e); if (!netLink) e.linkSet(); }
         }
+        int msiNext = 3;      // rotas de MSI 0..2 = video; 3 em diante = discos virtio
         void initDisks() {
             boolean ah = diskCtl.equals("ahci");
             int slot = 3;
+            msiNext = 3;
             // mais de uma rede (-tap/-bridge no Linux): placas a partir do slot 3, antes dos discos, como no QEMU: ens3 = internet, ens4 = TAP ou
             // bridge (com os dois: ens4 = TAP, ens5 = bridge)
             final java.util.List<NetBack> nets = nets();
@@ -75650,7 +75704,7 @@ class Vm{
                 if ((cdrom != null || cdAlways) && port < a1.NP) { cdAhci = a1; cdPort = port; a1.attach(port++, cdrom, true); }
                 a1.start();
             }
-            if (!ah) for (Blk d : diskList) new VirtioBlk(slot++, d);
+            if (!ah) for (Blk d : diskList) new VirtioBlk(slot++, d, true);
             String vx = System.getenv("YVM_VBLKX");   // diagnostico: disco virtio-blk extra junto do AHCI (para o Windows instalar o viostor)
             if (ah && vx != null && !vx.isEmpty()) {
                 try { new VirtioBlk(slot++, vx.toLowerCase().endsWith(".vhdx") ? new BlkVhdx(vx, true) : new BlkRaw(vx, true)); System.out.println("[yvm] disco pv extra: " + vx); }
